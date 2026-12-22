@@ -1,0 +1,13 @@
+[package]
+name = "rushhush-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "RushHush desktop client core (Phase 0 zero-dependency skeleton; Tauri v2 deps wired in Phase 2)"
+
+[lib]
+name = "rushhush_desktop_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rushhush-desktop"
+path = "src/main.rs"
