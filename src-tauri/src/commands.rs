@@ -268,6 +268,69 @@ impl AppRuntime {
         guard.native_audio.start(cfg)
     }
 
+    pub fn native_audio_start_call(
+        &self,
+        cfg: NativeAudioConfig,
+    ) -> Result<
+        (
+            NativeAudioMetrics,
+            tokio::sync::mpsc::UnboundedReceiver<[f32; crate::audio_dsp::FRAME_SAMPLES]>,
+            Arc<Mutex<crate::native_audio::PeerMixer>>,
+        ),
+        String,
+    > {
+        let mut guard = self.inner.lock().map_err(|_| "runtime lock poisoned".to_string())?;
+        guard.native_audio.start_call(cfg)
+    }
+
+    pub fn native_audio_set_muted(&self, muted: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.native_audio.set_muted(muted);
+        }
+    }
+
+    pub fn native_audio_set_deafened(&self, deafened: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.native_audio.set_deafened(deafened);
+        }
+    }
+
+    pub fn native_audio_set_cues_enabled(&self, enabled: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.native_audio.set_cues_enabled(enabled);
+        }
+    }
+
+    pub fn native_audio_play_cue(&self, cue: crate::native_audio::AudioCue) {
+        if let Ok(guard) = self.inner.lock() {
+            guard.native_audio.play_cue(cue);
+        }
+    }
+
+    pub fn native_audio_set_input_gain(&self, pct: u32) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.native_audio.set_input_gain(pct);
+        }
+    }
+
+    pub fn native_audio_set_output_volume(&self, pct: u32) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.native_audio.set_output_volume(pct);
+        }
+    }
+
+    pub fn native_audio_set_peer_gain(&self, user_id: String, gain: f32) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.native_audio.set_peer_gain(user_id, gain);
+        }
+    }
+
+    pub fn native_audio_remove_peer(&self, user_id: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.native_audio.remove_peer(user_id);
+        }
+    }
+
     pub fn native_audio_update(&self, cfg: NativeAudioConfig) -> Result<NativeAudioMetrics, String> {
         let mut guard = self.inner.lock().map_err(|_| "runtime lock poisoned".to_string())?;
         Ok(guard.native_audio.update_config(cfg))

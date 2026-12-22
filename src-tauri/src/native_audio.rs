@@ -1,9 +1,11 @@
-//! Native OS audio capture & loopback engine built on `cpal 0.18`.
+//! Native OS audio capture, multi-peer playback mixer, and DSP engine built on `cpal 0.18`.
 //!
 //! Runs RushHush's Rust `DspChain` (`80Hz HPF -> RNNoise / DeepFilterNet3 -> VAD Gate`)
 //! on a dedicated worker thread so heavy neural inference never blocks the OS audio callback.
+//! Supports both standalone microphone loopback tests AND live SFU voice calls (feeding
+//! denoised 48kHz 10ms frames to Opus/WebRTC and mixing decoded remote peers at 0–200% volume).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -11,10 +13,51 @@ use std::thread::{self, JoinHandle};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 use crate::audio_dsp::{
     create_suppressor, DspChain, DspConfig, NoiseMode, FRAME_SAMPLES, SAMPLE_RATE_HZ,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioCue {
+    Join,
+    Leave,
+    Mute,
+    Unmute,
+    Deafen,
+}
+
+/// Synthesizes a short, soft PCM cue chime at `out_rate` Hz (mono `f32`, bounded within `[-1, 1]`).
+pub fn synthesize_cue_pcm(cue: AudioCue, out_rate: u32) -> Vec<f32> {
+    let rate = out_rate.max(8000) as f32;
+    let segments: &[(f32, f32)] = match cue {
+        AudioCue::Join => &[(523.25, 0.065), (783.99, 0.090)],   // C5 -> G5
+        AudioCue::Leave => &[(783.99, 0.060), (523.25, 0.095)],  // G5 -> C5
+        AudioCue::Mute => &[(420.0, 0.045), (300.0, 0.060)],     // short down tick
+        AudioCue::Unmute => &[(380.0, 0.045), (560.0, 0.060)],   // short up tick
+        AudioCue::Deafen => &[(320.0, 0.055), (240.0, 0.075)],   // muted double low tone
+    };
+    let mut out = Vec::new();
+    let amp = 0.16f32;
+    for &(freq, dur_s) in segments {
+        let len = (rate * dur_s).round() as usize;
+        let fade = (len / 5).max(1);
+        for i in 0..len {
+            let t = i as f32 / rate;
+            let env = if i < fade {
+                i as f32 / fade as f32
+            } else if i + fade >= len {
+                (len - i) as f32 / fade as f32
+            } else {
+                1.0
+            };
+            let s = (2.0 * std::f32::consts::PI * freq * t).sin() * amp * env;
+            out.push(s.clamp(-1.0, 1.0));
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,12 +143,82 @@ pub struct NativeAudioMetrics {
     pub last_error: Option<String>,
 }
 
+/// Multi-peer playback mixer holding per-user jitter queues (at output device rate) and local gains (0.0..=2.0).
+pub struct PeerMixer {
+    out_rate: u32,
+    peers: HashMap<String, VecDeque<f32>>,
+    gains: HashMap<String, f32>,
+}
+
+impl PeerMixer {
+    pub fn new(out_rate: u32) -> Self {
+        Self {
+            out_rate: out_rate.max(8000),
+            peers: HashMap::new(),
+            gains: HashMap::new(),
+        }
+    }
+
+    pub fn set_output_rate(&mut self, out_rate: u32) {
+        self.out_rate = out_rate.max(8000);
+    }
+
+    pub fn set_gain(&mut self, user_id: String, gain: f32) {
+        self.gains.insert(user_id, gain.clamp(0.0, 2.0));
+    }
+
+    pub fn remove_peer(&mut self, user_id: &str) {
+        self.peers.remove(user_id);
+    }
+
+    /// Pushes decoded 48kHz mono PCM samples from a remote SFU track into this peer's playback queue.
+    pub fn push_peer_pcm_48k(&mut self, user_id: &str, pcm_48k: &[f32]) {
+        if pcm_48k.is_empty() {
+            return;
+        }
+        let resampled = resample_linear(pcm_48k, SAMPLE_RATE_HZ as u32, self.out_rate);
+        let max_samples = (self.out_rate as usize * 180) / 1000;
+        let q = self
+            .peers
+            .entry(user_id.to_string())
+            .or_insert_with(|| VecDeque::with_capacity(max_samples));
+        while q.len() + resampled.len() > max_samples {
+            q.pop_front();
+        }
+        q.extend(resampled);
+    }
+
+    /// Pops one mixed sample across all active remote peers with soft limiting.
+    pub fn next_mixed_sample(&mut self) -> f32 {
+        let mut sum = 0.0f32;
+        for (uid, q) in self.peers.iter_mut() {
+            if let Some(s) = q.pop_front() {
+                let g = *self.gains.get(uid).unwrap_or(&1.0);
+                sum += s * g;
+            }
+        }
+        if sum.abs() > 0.95 {
+            sum.tanh()
+        } else {
+            sum
+        }
+    }
+
+    pub fn clear_queues(&mut self) {
+        self.peers.clear();
+    }
+}
+
 struct SharedMetrics {
     rms_bits: AtomicU32,
     vad_bits: AtomicU32,
     gate_open: AtomicBool,
     active: AtomicBool,
     loopback: AtomicBool,
+    muted: AtomicBool,
+    deafened: AtomicBool,
+    input_gain_pct: AtomicU32,
+    output_volume_pct: AtomicU32,
 }
 
 impl SharedMetrics {
@@ -116,6 +229,10 @@ impl SharedMetrics {
             gate_open: AtomicBool::new(false),
             active: AtomicBool::new(false),
             loopback: AtomicBool::new(loopback),
+            muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            input_gain_pct: AtomicU32::new(100),
+            output_volume_pct: AtomicU32::new(100),
         }
     }
 }
@@ -126,6 +243,9 @@ struct ActiveSession {
     metrics: Arc<SharedMetrics>,
     in_queue_notify: Arc<(Mutex<VecDeque<f32>>, Condvar)>,
     mode: Arc<Mutex<NoiseMode>>,
+    mixer: Arc<Mutex<PeerMixer>>,
+    cue_queue: Arc<Mutex<VecDeque<f32>>>,
+    out_rate: Arc<AtomicU32>,
     input_name: String,
     output_name: String,
     last_error: Arc<Mutex<Option<String>>>,
@@ -146,6 +266,12 @@ impl ActiveSession {
 pub struct NativeAudioEngine {
     session: Option<ActiveSession>,
     last_config: NativeAudioConfig,
+    saved_gains: HashMap<String, f32>,
+    muted: bool,
+    deafened: bool,
+    cues_enabled: bool,
+    input_gain_pct: u32,
+    output_volume_pct: u32,
 }
 
 impl Default for NativeAudioEngine {
@@ -159,6 +285,12 @@ impl NativeAudioEngine {
         Self {
             session: None,
             last_config: NativeAudioConfig::default(),
+            saved_gains: HashMap::new(),
+            muted: false,
+            deafened: false,
+            cues_enabled: true,
+            input_gain_pct: 100,
+            output_volume_pct: 100,
         }
     }
 
@@ -213,6 +345,40 @@ impl NativeAudioEngine {
     }
 
     pub fn start(&mut self, cfg: NativeAudioConfig) -> Result<NativeAudioMetrics, String> {
+        let (metrics, _, _) = self.start_internal(cfg, false)?;
+        Ok(metrics)
+    }
+
+    /// Starts native audio capture & playback in live call mode, returning the outbound
+    /// denoised 48kHz 10ms frame stream and the shared multi-peer playback mixer.
+    pub fn start_call(
+        &mut self,
+        cfg: NativeAudioConfig,
+    ) -> Result<
+        (
+            NativeAudioMetrics,
+            mpsc::UnboundedReceiver<[f32; FRAME_SAMPLES]>,
+            Arc<Mutex<PeerMixer>>,
+        ),
+        String,
+    > {
+        let (metrics, rx_opt, mixer) = self.start_internal(cfg, true)?;
+        let rx = rx_opt.ok_or_else(|| "missing outbound audio channel".to_string())?;
+        Ok((metrics, rx, mixer))
+    }
+
+    fn start_internal(
+        &mut self,
+        cfg: NativeAudioConfig,
+        with_outbound: bool,
+    ) -> Result<
+        (
+            NativeAudioMetrics,
+            Option<mpsc::UnboundedReceiver<[f32; FRAME_SAMPLES]>>,
+            Arc<Mutex<PeerMixer>>,
+        ),
+        String,
+    > {
         self.stop();
         self.last_config = cfg.clone();
 
@@ -234,9 +400,34 @@ impl NativeAudioEngine {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let pending_cfg = Arc::new(Mutex::new(None));
         let metrics = Arc::new(SharedMetrics::new(cfg.loopback));
-        let in_queue_notify = Arc::new((Mutex::new(VecDeque::<f32>::with_capacity(9600)), Condvar::new()));
+        metrics.muted.store(self.muted, Ordering::Relaxed);
+        metrics.deafened.store(self.deafened, Ordering::Relaxed);
+        metrics
+            .input_gain_pct
+            .store(self.input_gain_pct, Ordering::Relaxed);
+        metrics
+            .output_volume_pct
+            .store(self.output_volume_pct, Ordering::Relaxed);
+
+        let in_queue_notify =
+            Arc::new((Mutex::new(VecDeque::<f32>::with_capacity(9600)), Condvar::new()));
         let mode = Arc::new(Mutex::new(cfg.noise_mode));
         let last_error = Arc::new(Mutex::new(None));
+
+        let mut mixer_inner = PeerMixer::new(SAMPLE_RATE_HZ as u32);
+        for (uid, g) in &self.saved_gains {
+            mixer_inner.set_gain(uid.clone(), *g);
+        }
+        let mixer = Arc::new(Mutex::new(mixer_inner));
+        let cue_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(16384)));
+        let out_rate = Arc::new(AtomicU32::new(SAMPLE_RATE_HZ as u32));
+
+        let (tx, rx) = if with_outbound {
+            let (t, r) = mpsc::unbounded_channel();
+            (Some(t), Some(r))
+        } else {
+            (None, None)
+        };
 
         let worker = spawn_audio_worker(
             in_dev,
@@ -247,6 +438,10 @@ impl NativeAudioEngine {
             Arc::clone(&metrics),
             Arc::clone(&in_queue_notify),
             Arc::clone(&mode),
+            Arc::clone(&mixer),
+            Arc::clone(&cue_queue),
+            Arc::clone(&out_rate),
+            tx,
             Arc::clone(&last_error),
         );
 
@@ -256,13 +451,16 @@ impl NativeAudioEngine {
             metrics,
             in_queue_notify,
             mode,
+            mixer: Arc::clone(&mixer),
+            cue_queue,
+            out_rate,
             input_name,
             output_name,
             last_error,
             worker: Some(worker),
         });
 
-        Ok(self.metrics())
+        Ok((self.metrics(), rx, mixer))
     }
 
     pub fn update_config(&mut self, cfg: NativeAudioConfig) -> NativeAudioMetrics {
@@ -275,6 +473,79 @@ impl NativeAudioEngine {
             sess.in_queue_notify.1.notify_all();
         }
         self.metrics()
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(sess) = self.session.as_ref() {
+            sess.metrics.muted.store(muted, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_deafened(&mut self, deafened: bool) {
+        self.deafened = deafened;
+        if let Some(sess) = self.session.as_ref() {
+            sess.metrics.deafened.store(deafened, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_cues_enabled(&mut self, enabled: bool) {
+        self.cues_enabled = enabled;
+    }
+
+    pub fn play_cue(&self, cue: AudioCue) {
+        if !self.cues_enabled {
+            return;
+        }
+        if let Some(sess) = self.session.as_ref() {
+            let rate = sess.out_rate.load(Ordering::Relaxed);
+            let samples = synthesize_cue_pcm(cue, rate);
+            if let Ok(mut q) = sess.cue_queue.lock() {
+                let max_len = (rate as usize) / 2;
+                while q.len() + samples.len() > max_len {
+                    q.pop_front();
+                }
+                q.extend(samples);
+            }
+        }
+    }
+
+    pub fn set_input_gain(&mut self, pct: u32) {
+        let clamped = pct.min(150);
+        self.input_gain_pct = clamped;
+        if let Some(sess) = self.session.as_ref() {
+            sess.metrics
+                .input_gain_pct
+                .store(clamped, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_output_volume(&mut self, pct: u32) {
+        let clamped = pct.min(100);
+        self.output_volume_pct = clamped;
+        if let Some(sess) = self.session.as_ref() {
+            sess.metrics
+                .output_volume_pct
+                .store(clamped, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_peer_gain(&mut self, user_id: String, gain: f32) {
+        let clamped = gain.clamp(0.0, 2.0);
+        self.saved_gains.insert(user_id.clone(), clamped);
+        if let Some(sess) = self.session.as_ref() {
+            if let Ok(mut m) = sess.mixer.lock() {
+                m.set_gain(user_id, clamped);
+            }
+        }
+    }
+
+    pub fn remove_peer(&mut self, user_id: &str) {
+        if let Some(sess) = self.session.as_ref() {
+            if let Ok(mut m) = sess.mixer.lock() {
+                m.remove_peer(user_id);
+            }
+        }
     }
 
     pub fn stop(&mut self) {
@@ -360,6 +631,10 @@ fn spawn_audio_worker(
     metrics: Arc<SharedMetrics>,
     in_queue_notify: Arc<(Mutex<VecDeque<f32>>, Condvar)>,
     mode_state: Arc<Mutex<NoiseMode>>,
+    mixer: Arc<Mutex<PeerMixer>>,
+    cue_queue: Arc<Mutex<VecDeque<f32>>>,
+    out_rate_slot: Arc<AtomicU32>,
+    outbound_tx: Option<mpsc::UnboundedSender<[f32; FRAME_SAMPLES]>>,
     last_error: Arc<Mutex<Option<String>>>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -387,7 +662,12 @@ fn spawn_audio_worker(
         let in_ch = in_cfg.channels as usize;
         let out_ch = out_cfg.channels as usize;
 
-        let out_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(19200)));
+        out_rate_slot.store(out_rate, Ordering::Relaxed);
+        if let Ok(mut m) = mixer.lock() {
+            m.set_output_rate(out_rate);
+        }
+
+        let loopback_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(19200)));
 
         let in_stream = build_input_stream(
             &in_dev,
@@ -402,7 +682,9 @@ fn spawn_audio_worker(
             &out_cfg,
             out_fmt,
             out_ch,
-            Arc::clone(&out_queue),
+            Arc::clone(&loopback_queue),
+            Arc::clone(&mixer),
+            Arc::clone(&cue_queue),
             Arc::clone(&metrics),
         );
 
@@ -429,21 +711,14 @@ fn spawn_audio_worker(
 
         let mut frame = [0.0f32; FRAME_SAMPLES];
         while !stop_flag.load(Ordering::Relaxed) {
-            // Check live hot-switch config updates without dropping streams.
             if let Some(next) = pending_cfg.lock().ok().and_then(|mut g| g.take()) {
-                let mode_changed = next.noise_mode != cur_cfg.noise_mode;
                 cur_cfg = next;
                 if let Ok(mut m) = mode_state.lock() {
                     *m = cur_cfg.noise_mode;
                 }
-                if mode_changed {
-                    chain = DspChain::new(to_dsp_config(&cur_cfg), create_suppressor(cur_cfg.noise_mode));
-                } else {
-                    chain = DspChain::new(to_dsp_config(&cur_cfg), create_suppressor(cur_cfg.noise_mode));
-                }
+                chain = DspChain::new(to_dsp_config(&cur_cfg), create_suppressor(cur_cfg.noise_mode));
             }
 
-            // Wait until at least 480 mono 48kHz samples are available.
             let got_frame = {
                 let (lock, cvar) = &*in_queue_notify;
                 let mut q = lock.lock().unwrap();
@@ -467,6 +742,21 @@ fn spawn_audio_worker(
                 continue;
             }
 
+            let is_muted = metrics.muted.load(Ordering::Relaxed);
+            if is_muted && !metrics.loopback.load(Ordering::Relaxed) {
+                metrics.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                metrics.vad_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                metrics.gate_open.store(false, Ordering::Relaxed);
+                continue;
+            }
+
+            let in_gain = metrics.input_gain_pct.load(Ordering::Relaxed) as f32 / 100.0;
+            if (in_gain - 1.0).abs() > 0.001 {
+                for s in frame.iter_mut() {
+                    *s = (*s * in_gain).clamp(-1.0, 1.0);
+                }
+            }
+
             let (vad, open) = chain.process_frame(&mut frame);
             let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
             let norm_rms = (rms * 3.5).clamp(0.0, 1.0);
@@ -474,10 +764,15 @@ fn spawn_audio_worker(
             metrics.vad_bits.store(vad.to_bits(), Ordering::Relaxed);
             metrics.gate_open.store(open, Ordering::Relaxed);
 
+            if !is_muted {
+                if let Some(tx) = &outbound_tx {
+                    let _ = tx.send(frame);
+                }
+            }
+
             if metrics.loopback.load(Ordering::Relaxed) {
                 let resampled = resample_linear(&frame, SAMPLE_RATE_HZ as u32, out_rate);
-                if let Ok(mut oq) = out_queue.lock() {
-                    // Cap loopback queue to ~160ms to prevent drift buildup.
+                if let Ok(mut oq) = loopback_queue.lock() {
                     let max_samples = (out_rate as usize * 160) / 1000;
                     while oq.len() + resampled.len() > max_samples {
                         oq.pop_front();
@@ -489,6 +784,9 @@ fn spawn_audio_worker(
 
         drop(in_stream);
         drop(out_stream);
+        if let Ok(mut m) = mixer.lock() {
+            m.clear_queues();
+        }
         metrics.active.store(false, Ordering::SeqCst);
         metrics.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         metrics.vad_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -539,7 +837,6 @@ where
             let at_48k = resample_linear(&mono, in_rate, SAMPLE_RATE_HZ as u32);
             let (lock, cvar) = &*queue_notify;
             if let Ok(mut q) = lock.lock() {
-                // Cap input backlog to ~200ms (9600 samples @ 48kHz).
                 while q.len() + at_48k.len() > 9600 {
                     q.pop_front();
                 }
@@ -559,15 +856,57 @@ fn build_output_stream(
     cfg: &StreamConfig,
     fmt: SampleFormat,
     channels: usize,
-    out_queue: Arc<Mutex<VecDeque<f32>>>,
+    loopback_queue: Arc<Mutex<VecDeque<f32>>>,
+    mixer: Arc<Mutex<PeerMixer>>,
+    cue_queue: Arc<Mutex<VecDeque<f32>>>,
     metrics: Arc<SharedMetrics>,
 ) -> Result<cpal::Stream, cpal::Error> {
     match fmt {
-        SampleFormat::F32 => build_out_typed::<f32>(dev, cfg, channels, out_queue, metrics),
-        SampleFormat::I16 => build_out_typed::<i16>(dev, cfg, channels, out_queue, metrics),
-        SampleFormat::I32 => build_out_typed::<i32>(dev, cfg, channels, out_queue, metrics),
-        SampleFormat::U16 => build_out_typed::<u16>(dev, cfg, channels, out_queue, metrics),
-        _ => build_out_typed::<f32>(dev, cfg, channels, out_queue, metrics),
+        SampleFormat::F32 => build_out_typed::<f32>(
+            dev,
+            cfg,
+            channels,
+            loopback_queue,
+            mixer,
+            cue_queue,
+            metrics,
+        ),
+        SampleFormat::I16 => build_out_typed::<i16>(
+            dev,
+            cfg,
+            channels,
+            loopback_queue,
+            mixer,
+            cue_queue,
+            metrics,
+        ),
+        SampleFormat::I32 => build_out_typed::<i32>(
+            dev,
+            cfg,
+            channels,
+            loopback_queue,
+            mixer,
+            cue_queue,
+            metrics,
+        ),
+        SampleFormat::U16 => build_out_typed::<u16>(
+            dev,
+            cfg,
+            channels,
+            loopback_queue,
+            mixer,
+            cue_queue,
+            metrics,
+        ),
+        _ => build_out_typed::<f32>(
+            dev,
+            cfg,
+            channels,
+            loopback_queue,
+            mixer,
+            cue_queue,
+            metrics,
+        ),
     }
 }
 
@@ -575,7 +914,9 @@ fn build_out_typed<T>(
     dev: &Device,
     cfg: &StreamConfig,
     channels: usize,
-    out_queue: Arc<Mutex<VecDeque<f32>>>,
+    loopback_queue: Arc<Mutex<VecDeque<f32>>>,
+    mixer: Arc<Mutex<PeerMixer>>,
+    cue_queue: Arc<Mutex<VecDeque<f32>>>,
     metrics: Arc<SharedMetrics>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
@@ -585,20 +926,32 @@ where
     dev.build_output_stream(
         cfg.clone(),
         move |data: &mut [T], _| {
-            let play = metrics.loopback.load(Ordering::Relaxed);
-            if !play {
-                for s in data.iter_mut() {
-                    *s = Sample::EQUILIBRIUM;
-                }
-                return;
-            }
-            if let Ok(mut q) = out_queue.lock() {
-                for frame in data.chunks_mut(ch) {
-                    let sample = (q.pop_front().unwrap_or(0.0) * 0.85).clamp(-1.0, 1.0);
-                    let converted = T::from_sample(sample);
-                    for s in frame.iter_mut() {
-                        *s = converted;
+            let deafened = metrics.deafened.load(Ordering::Relaxed);
+            let loopback = metrics.loopback.load(Ordering::Relaxed);
+            let out_vol = metrics.output_volume_pct.load(Ordering::Relaxed) as f32 / 100.0;
+            let mut lb_q = loopback_queue.lock().ok();
+            let mut mx = mixer.lock().ok();
+            let mut cq = cue_queue.lock().ok();
+            for frame in data.chunks_mut(ch) {
+                let mut sample = 0.0f32;
+                if loopback {
+                    if let Some(q) = lb_q.as_deref_mut() {
+                        sample += q.pop_front().unwrap_or(0.0) * 0.85;
                     }
+                }
+                if !deafened {
+                    if let Some(m) = mx.as_deref_mut() {
+                        sample += m.next_mixed_sample() * out_vol;
+                    }
+                }
+                if let Some(q) = cq.as_deref_mut() {
+                    if let Some(c) = q.pop_front() {
+                        sample += c * out_vol.max(0.25);
+                    }
+                }
+                let converted = T::from_sample(sample.clamp(-1.0, 1.0));
+                for s in frame.iter_mut() {
+                    *s = converted;
                 }
             }
         },
@@ -636,5 +989,31 @@ mod tests {
         let up = resample_linear(&vec![0.25; 441], 44100, 48000);
         assert_eq!(up.len(), 480);
         assert!((up[240] - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn peer_mixer_applies_gain_and_limits() {
+        let mut mixer = PeerMixer::new(48000);
+        mixer.set_gain("u_a".to_string(), 1.5);
+        mixer.push_peer_pcm_48k("u_a", &[0.2, 0.4]);
+        let s1 = mixer.next_mixed_sample();
+        let s2 = mixer.next_mixed_sample();
+        assert!((s1 - 0.3).abs() < 1e-4);
+        assert!((s2 - 0.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cue_synthesis_produces_bounded_pcm() {
+        for cue in [
+            AudioCue::Join,
+            AudioCue::Leave,
+            AudioCue::Mute,
+            AudioCue::Unmute,
+            AudioCue::Deafen,
+        ] {
+            let pcm = synthesize_cue_pcm(cue, 48000);
+            assert!(pcm.len() > 2000, "cue {:?} too short", cue);
+            assert!(pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        }
     }
 }

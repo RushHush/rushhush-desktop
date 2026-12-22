@@ -1,7 +1,13 @@
+pub mod api_client;
 pub mod audio_dsp;
 pub mod audio_frame;
+pub mod audio_quality;
 pub mod commands;
+pub mod config_store;
 pub mod jitter_buffer;
 pub mod native_audio;
+pub mod p2p_bridge;
 pub mod p2p_engine;
+pub mod ptt;
+pub mod sfu_client;
 pub mod sidecar;
