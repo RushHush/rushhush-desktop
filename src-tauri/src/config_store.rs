@@ -68,6 +68,8 @@ pub struct AppConfig {
     pub overlay_max_members: u8,
     pub overlay_toggle_hotkey: String,
     pub overlay_lock_hotkey: String,
+
+    pub disabled_plugins: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -110,6 +112,7 @@ impl Default for AppConfig {
             overlay_max_members: 8,
             overlay_toggle_hotkey: "Alt+F9".to_string(),
             overlay_lock_hotkey: "Alt+F10".to_string(),
+            disabled_plugins: Vec::new(),
         }
     }
 }
@@ -209,6 +212,14 @@ impl AppConfig {
                 last_username: self.last_username.clone(),
             });
         }
+        let mut deduped = Vec::with_capacity(self.disabled_plugins.len());
+        for raw in self.disabled_plugins.drain(..) {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() && !deduped.contains(&trimmed) {
+                deduped.push(trimmed);
+            }
+        }
+        self.disabled_plugins = deduped;
     }
 }
 
@@ -320,6 +331,12 @@ mod tests {
         cfg.overlay_lock_hotkey = "Alt+L".to_string();
         cfg.send_bitrate_pref = UserBitratePref::Low;
         cfg.adaptive_bitrate = true;
+        cfg.disabled_plugins = vec![
+            " rushhush.easytier ".to_string(),
+            "".to_string(),
+            "rushhush.easytier".to_string(),
+            "com.example.demo".to_string(),
+        ];
 
         save_config_to(&path, &cfg).expect("save config");
         let loaded = load_config_from(&path);
@@ -347,6 +364,10 @@ mod tests {
         assert_eq!(loaded.overlay_lock_hotkey, "Alt+L");
         assert_eq!(loaded.send_bitrate_pref, UserBitratePref::Low);
         assert!(loaded.adaptive_bitrate);
+        assert_eq!(
+            loaded.disabled_plugins,
+            vec!["rushhush.easytier".to_string(), "com.example.demo".to_string()]
+        );
         assert!(loaded.servers.iter().any(|s| s.name == "My Squad"));
 
         if let Some(p) = path.parent() {

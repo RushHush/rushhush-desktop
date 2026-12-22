@@ -1,0 +1,18 @@
+{
+  "id": "rushhush.easytier",
+  "name": "EasyTier Mesh",
+  "version": "0.1.0",
+  "description": "Isolated EasyTier sidecar plugin providing P2P voice mesh and Game LAN TUN sessions.",
+  "apiVersion": 1,
+  "capabilities": ["mesh.easytier", "game.lan"],
+  "uiSlots": ["SettingsPluginPanel", "VoiceDockAction", "OverlayBadge"],
+  "autoStart": true,
+  "entrypoints": {
+    "windows-x86_64": "rushhush-plugin-easytier.exe",
+    "windows-aarch64": "rushhush-plugin-easytier.exe",
+    "linux-x86_64": "rushhush-plugin-easytier",
+    "linux-aarch64": "rushhush-plugin-easytier",
+    "macos-aarch64": "rushhush-plugin-easytier",
+    "macos-x86_64": "rushhush-plugin-easytier"
+  }
+}

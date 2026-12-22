@@ -29,16 +29,29 @@ use rushhush_desktop_core::api_client::{
 use rushhush_desktop_core::audio_dsp::{NoiseMode, FRAME_SAMPLES};
 use rushhush_desktop_core::audio_quality::{AudioTier, UserBitratePref};
 use rushhush_desktop_core::commands::{
-    resolve_sidecar_binary, AppRuntime, GameLanSettingsInput, MeshTicketInput, SidecarStatus,
+    resolve_sidecar_binary, AppRuntime, GameLanSettingsInput, MeshTicketInput,
 };
 use rushhush_desktop_core::config_store::{self, AppConfig, SavedServer};
+use rushhush_desktop_core::easytier_config::{
+    load_easytier_config, EasyTierUserConfig, IpAssignMode, SUPPORTED_COMPRESSIONS,
+    SUPPORTED_ENCRYPTION_ALGORITHMS, SUPPORTED_LOG_LEVELS, SUPPORTED_PROTOCOLS,
+};
 use rushhush_desktop_core::native_audio::{
     AudioCue, NativeAudioConfig, NativeAudioDeviceInfo, NativeAudioMetrics,
 };
 use rushhush_desktop_core::overlay::{self, OverlayAnchor};
 use rushhush_desktop_core::p2p_bridge::{P2PBridgeConfig, P2PBridgeHandle, P2PBridgeStatus};
+use rushhush_desktop_core::plugin_host::{
+    EasyTierPluginStatus, HostEvent, PluginHost, PluginRuntimeState, PluginStatusSnapshot,
+    CAP_MESH_EASYTIER, EASYTIER_PLUGIN_ID,
+};
+use rushhush_desktop_core::plugin_manifest::PluginSource;
+use rushhush_desktop_core::plugin_ui::{
+    PluginSlot, PluginUiDrafts, UiButtonStyle, UiNode, UiTone,
+};
 use rushhush_desktop_core::ptt;
 use rushhush_desktop_core::sfu_client::SfuClientHandle;
+use rushhush_desktop_core::sidecar::PortForward;
 use ui_theme as th;
 
 const APP_ICON_RGBA: &[u8] = include_bytes!("../icons/icon_64.rgba");
@@ -82,6 +95,12 @@ enum CenterTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GameLanSubTab {
+    Console,
+    Config,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemberCtxSubmenu {
     None,
     Move,
@@ -112,6 +131,7 @@ enum SettingsTab {
     Audio,
     PttWindow,
     Overlay,
+    Plugins,
     Servers,
     About,
 }
@@ -236,13 +256,36 @@ struct RushHushApp {
     image_preview: Option<ImagePreviewState>,
     notice: Option<String>,
 
-    // Tabs & Game LAN
+    // Tabs, Plugins & Game LAN
     center_tab: CenterTab,
     settings_tab: SettingsTab,
-    sidecar_status: SidecarStatus,
+    plugin_host: PluginHost,
+    plugin_ui_drafts: PluginUiDrafts,
+    plugin_snapshots: Vec<PluginStatusSnapshot>,
+    disabled_plugins: Vec<String>,
+    easytier_status: EasyTierPluginStatus,
+    last_has_mesh_easytier: bool,
+    show_voice_logs: bool,
+    show_game_lan_logs: bool,
     game_ticket: Option<MeshTicketInput>,
     game_toml: String,
     game_msg: String,
+    game_lan_tab: GameLanSubTab,
+    et_saved_cfg: EasyTierUserConfig,
+    et_draft_cfg: EasyTierUserConfig,
+    et_cfg_warnings: Vec<String>,
+    et_cfg_error: Option<String>,
+    et_sec_nat_open: bool,
+    et_sec_nic_open: bool,
+    et_sec_tools_open: bool,
+    et_new_peer: String,
+    et_new_listener: String,
+    et_new_subnet: String,
+    et_new_pf_proto: String,
+    et_new_pf_local: String,
+    et_new_pf_remote: String,
+    et_cli_preview: String,
+    et_restart_after_save: bool,
 
     // Native Rust Audio, DSP, PTT & UX options
     muted: bool,
@@ -408,10 +451,48 @@ enum Message {
     SettingsTabChanged(SettingsTab),
     RefreshSidecar,
     StopSidecar,
+    OpenPluginsSettings,
+    EasyTierStatusUpdated(Result<EasyTierPluginStatus, String>),
+    GameLanStatusUpdated(Result<EasyTierPluginStatus, String>),
+    GameLanTomlExported(Result<String, String>),
     JoinGameLan,
     GameLanJoined(Result<MeshTicketInput, String>),
     StartGameLanTun,
+    StopGameLanTun,
     ExportGameLanToml,
+    ToggleVoiceLogs,
+    ToggleGameLanLogs,
+    TogglePluginEnabled(String, bool),
+    ReloadPlugin(String),
+    PluginUiButton {
+        plugin_id: String,
+        slot: PluginSlot,
+        control_id: String,
+    },
+    PluginUiToggle {
+        plugin_id: String,
+        slot: PluginSlot,
+        control_id: String,
+        value: bool,
+    },
+    PluginUiSlider {
+        plugin_id: String,
+        slot: PluginSlot,
+        control_id: String,
+        value: f32,
+    },
+    PluginUiSelect {
+        plugin_id: String,
+        slot: PluginSlot,
+        control_id: String,
+        value: String,
+    },
+    PluginUiText {
+        plugin_id: String,
+        slot: PluginSlot,
+        control_id: String,
+        value: String,
+    },
 
     NoiseModeChanged(UiNoiseOption),
     HighPassToggled(bool),
@@ -520,6 +601,67 @@ enum Message {
     CloseEditMemberNick,
     SubmitEditMemberNick,
     AdminUpdateUserDone(Result<(User, bool), String>),
+
+    // EasyTier Configuration (channel-synced)
+    GameLanSubTabChanged(GameLanSubTab),
+    EtConfigLoaded(Result<EasyTierUserConfig, String>),
+    EtToggleSecNat,
+    EtToggleSecNic,
+    EtToggleSecTools,
+    EtHostnameChanged(String),
+    EtIpModeChanged(IpAssignMode),
+    EtStaticIpv4Changed(String),
+    EtNewPeerChanged(String),
+    EtAddPeer,
+    EtRemovePeer(usize),
+    EtUdpBroadcastToggled(bool),
+    EtLatencyFirstToggled(bool),
+    EtKcpProxyToggled(bool),
+    EtQuicProxyToggled(bool),
+    EtDisableKcpInputToggled(bool),
+    EtDisableQuicInputToggled(bool),
+    EtDefaultProtocolChanged(String),
+    EtCompressionChanged(String),
+    EtDisableP2pToggled(bool),
+    EtP2pOnlyToggled(bool),
+    EtDisableUdpHpToggled(bool),
+    EtDisableTcpHpToggled(bool),
+    EtDisableSymHpToggled(bool),
+    EtDisableUpnpToggled(bool),
+    EtDisableIpv6Toggled(bool),
+    EtDisableEncryptionToggled(bool),
+    EtEncryptionAlgChanged(String),
+    EtNoTunToggled(bool),
+    EtDevNameChanged(String),
+    EtMtuChanged(u16),
+    EtMultiThreadToggled(bool),
+    EtMultiThreadCountChanged(u8),
+    EtSmoltcpToggled(bool),
+    EtBindDeviceToggled(bool),
+    EtNoListenerToggled(bool),
+    EtNewListenerChanged(String),
+    EtAddListener,
+    EtRemoveListener(usize),
+    EtNewSubnetChanged(String),
+    EtAddSubnet,
+    EtRemoveSubnet(usize),
+    EtNewPfProtoChanged(String),
+    EtNewPfLocalChanged(String),
+    EtNewPfRemoteChanged(String),
+    EtAddPortForward,
+    EtRemovePortForward(usize),
+    EtSocks5PortChanged(String),
+    EtAcceptDnsToggled(bool),
+    EtCustomBinaryChanged(String),
+    EtPickCustomBinary,
+    EtCustomBinaryPicked(Option<PathBuf>),
+    EtLogLevelChanged(String),
+    EtPreviewCliArgs,
+    EtDiscardConfig,
+    EtSaveConfig { restart: bool },
+    EtConfigSaved(Result<(EasyTierUserConfig, Vec<String>), String>),
+    EtResetConfig,
+    EtConfigResetDone(Result<EasyTierUserConfig, String>),
 }
 
 impl RushHushApp {
@@ -533,7 +675,25 @@ impl RushHushApp {
         let initial_overlay_enabled = cfg.overlay_enabled || cfg.overlay_compact;
         let _ = runtime.set_overlay_enabled(initial_overlay_enabled);
 
-        let sidecar_status = runtime.status();
+        let plugin_host = PluginHost::new(cfg.disabled_plugins.clone());
+        let start_plugins_task = if tokio::runtime::Handle::try_current().is_ok() {
+            plugin_host.start_enabled_plugins();
+            Task::none()
+        } else {
+            let host = plugin_host.clone();
+            Task::perform(
+                async move {
+                    host.start_enabled_plugins();
+                },
+                |_| Message::RefreshSidecar,
+            )
+        };
+        let plugin_snapshots = plugin_host.snapshots();
+        let easytier_status = plugin_host.easytier_cached_status();
+        let last_has_mesh_easytier = plugin_host.has_capability(CAP_MESH_EASYTIER);
+        let disabled_plugins = cfg.disabled_plugins.clone();
+        let et_saved_cfg = load_easytier_config();
+        let et_cfg_warnings = et_saved_cfg.validate().unwrap_or_default();
         let native_metrics = runtime.native_audio_metrics();
         let (input_devices, output_devices) = load_device_choices(&runtime);
         let selected_input = input_devices
@@ -621,10 +781,33 @@ impl RushHushApp {
 
             center_tab: CenterTab::Voice,
             settings_tab: SettingsTab::Audio,
-            sidecar_status,
+            plugin_host,
+            plugin_ui_drafts: PluginUiDrafts::new(),
+            plugin_snapshots,
+            disabled_plugins,
+            easytier_status,
+            last_has_mesh_easytier,
+            show_voice_logs: false,
+            show_game_lan_logs: false,
             game_ticket: None,
             game_toml: String::new(),
             game_msg: String::new(),
+            game_lan_tab: GameLanSubTab::Console,
+            et_draft_cfg: et_saved_cfg.clone(),
+            et_saved_cfg,
+            et_cfg_warnings,
+            et_cfg_error: None,
+            et_sec_nat_open: false,
+            et_sec_nic_open: false,
+            et_sec_tools_open: false,
+            et_new_peer: String::new(),
+            et_new_listener: String::new(),
+            et_new_subnet: String::new(),
+            et_new_pf_proto: "udp".to_string(),
+            et_new_pf_local: String::new(),
+            et_new_pf_remote: String::new(),
+            et_cli_preview: String::new(),
+            et_restart_after_save: false,
 
             muted: false,
             deafened: false,
@@ -726,6 +909,7 @@ impl RushHushApp {
 
         let mut tasks = vec![
             open_main_task.map(|id| Message::WindowOpened(Some(id))),
+            start_plugins_task,
             Task::perform(
                 api_client::fetch_server_info(server_url.clone()),
                 Message::ServerInfoLoaded,
@@ -831,6 +1015,7 @@ impl RushHushApp {
         self.config.overlay_max_members = self.overlay_max_members;
         self.config.overlay_toggle_hotkey = self.overlay_toggle_hotkey.clone();
         self.config.overlay_lock_hotkey = self.overlay_lock_hotkey.clone();
+        self.config.disabled_plugins = self.disabled_plugins.clone();
         if let Some(u) = &self.user {
             self.config.last_username = u.username.clone();
             self.config.last_display_name = u.display_name.clone();
@@ -838,7 +1023,1042 @@ impl RushHushApp {
         let _ = config_store::save_config(&self.config);
     }
 
-    fn teardown_voice_media(&mut self) {
+    fn refresh_easytier_task(&self) -> Task<Message> {
+        let host = self.plugin_host.clone();
+        Task::perform(
+            async move { host.easytier_refresh_status().await },
+            Message::EasyTierStatusUpdated,
+        )
+    }
+
+    fn stop_voice_easytier_task(&self) -> Task<Message> {
+        let host = self.plugin_host.clone();
+        Task::perform(
+            async move { host.easytier_stop_voice().await },
+            Message::EasyTierStatusUpdated,
+        )
+    }
+
+    fn stop_all_easytier_task(&self) -> Task<Message> {
+        let host = self.plugin_host.clone();
+        Task::perform(
+            async move { host.easytier_stop_all().await },
+            Message::EasyTierStatusUpdated,
+        )
+    }
+
+    fn fallback_to_sfu_local(&mut self) {
+        self.route_to_p2p.store(false, Ordering::SeqCst);
+        self.p2p = None;
+        self.p2p_status = P2PBridgeStatus::default();
+        self.active_transport = "sfu".to_string();
+        self.active_rtt_ms = None;
+    }
+
+    fn refresh_et_cfg_validation(&mut self) {
+        match self.et_draft_cfg.validate() {
+            Ok(warnings) => {
+                self.et_cfg_error = None;
+                self.et_cfg_warnings = warnings;
+            }
+            Err(err) => {
+                self.et_cfg_error = Some(err);
+            }
+        }
+    }
+
+    fn view_easytier_config_tab(&self) -> Element<'_, Message> {
+        let et_switch_row = |title: String,
+                             desc: String,
+                             badge: Option<(&'static str, iced::Color, iced::Color)>,
+                             checked: bool,
+                             on_toggle: fn(bool) -> Message|
+         -> Element<'_, Message> {
+            let mut title_row = row![text(title).size(12).color(th::TEXT_PRIMARY)]
+                .spacing(6)
+                .align_y(Alignment::Center);
+            if let Some((b_label, b_bg, b_fg)) = badge {
+                title_row = title_row.push(pill(b_label, b_bg, b_fg));
+            }
+            container(
+                row![
+                    column![title_row, text(desc).size(10).color(th::TEXT_MUTED)]
+                        .spacing(2)
+                        .width(Length::Fill),
+                    button(text(if checked { "开" } else { "关" }).size(10).color(iced::Color::WHITE))
+                        .padding([3, 10])
+                        .style(th::btn_switch(checked))
+                        .on_press(on_toggle(!checked)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 6.0))
+            .into()
+        };
+
+        let mut col = column![].spacing(12);
+
+        // Group 1: Basic (channel-synced)
+        let ro_net = self
+            .game_ticket
+            .as_ref()
+            .map(|t| t.network_name.clone())
+            .or_else(|| self.active_mesh_ticket.as_ref().map(|t| t.network_name.clone()))
+            .unwrap_or_else(|| "加入语音频道或获取票据后自动同步".to_string());
+        let ro_ip = self
+            .game_ticket
+            .as_ref()
+            .map(|t| t.virtual_ipv4.clone())
+            .or_else(|| self.active_mesh_ticket.as_ref().map(|t| t.virtual_ipv4.clone()))
+            .unwrap_or_else(|| "—".to_string());
+        let ro_peers = self
+            .game_ticket
+            .as_ref()
+            .or(self.active_mesh_ticket.as_ref())
+            .map(|t| {
+                if t.bootstrap_peers.is_empty() {
+                    "—".to_string()
+                } else {
+                    t.bootstrap_peers.join(", ")
+                }
+            })
+            .unwrap_or_else(|| "—".to_string());
+
+        let ip_seg = row(IpAssignMode::ALL.iter().copied().map(|mode| {
+            let active = self.et_draft_cfg.ip_mode == mode;
+            button(
+                container(text(mode.label()).size(11))
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 8])
+            .style(th::btn_secondary(active))
+            .on_press(Message::EtIpModeChanged(mode))
+            .into()
+        }))
+        .spacing(6);
+
+        let mut peer_chips = row![].spacing(6);
+        for (idx, p) in self.et_draft_cfg.extra_peers.iter().enumerate() {
+            peer_chips = peer_chips.push(
+                button(text(format!("{p}  ×")).size(10).font(th::MONO_FONT))
+                    .padding([3, 8])
+                    .style(th::btn_secondary(false))
+                    .on_press(Message::EtRemovePeer(idx)),
+            );
+        }
+
+        let mut g1_body = column![
+            row![
+                text("1. 基础联机设置（房间名与密钥跟随当前频道）")
+                    .size(14)
+                    .color(th::TEXT_PRIMARY),
+                container("").width(Length::Fill),
+                pill("默认展开 · 只读房间隔离", th::BG_RECESSED, th::TEXT_MUTED),
+            ]
+            .align_y(Alignment::Center),
+            container(
+                row![
+                    text(format!("网络：{ro_net}"))
+                        .size(11)
+                        .font(th::MONO_FONT)
+                        .color(th::TEXT_SECONDARY),
+                    text(format!("票据 IP：{ro_ip}"))
+                        .size(11)
+                        .font(th::MONO_FONT)
+                        .color(th::STATUS_P2P),
+                    text(format!("引导节点：{ro_peers}"))
+                        .size(11)
+                        .font(th::MONO_FONT)
+                        .color(th::TEXT_MUTED),
+                ]
+                .spacing(16),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 6.0)),
+            row![
+                column![
+                    text("成员名 / 主机名 (--hostname)")
+                        .size(11)
+                        .color(th::TEXT_MUTED),
+                    text_input("留空默认使用当前昵称", &self.et_draft_cfg.hostname)
+                        .on_input(Message::EtHostnameChanged)
+                        .padding([7, 10])
+                        .size(12)
+                        .style(th::input_style),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(2)),
+                column![
+                    text("虚拟 IP 分配方式").size(11).color(th::TEXT_MUTED),
+                    ip_seg,
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(3)),
+            ]
+            .spacing(12),
+        ]
+        .spacing(10);
+
+        if self.et_draft_cfg.ip_mode == IpAssignMode::Static {
+            g1_body = g1_body.push(
+                column![
+                    text("静态 IPv4 地址（CIDR 格式）")
+                        .size(11)
+                        .color(th::TEXT_MUTED),
+                    text_input("10.144.20.5/24", &self.et_draft_cfg.static_ipv4)
+                        .on_input(Message::EtStaticIpv4Changed)
+                        .padding([7, 10])
+                        .size(12)
+                        .font(th::MONO_FONT)
+                        .style(th::input_style),
+                ]
+                .spacing(4),
+            );
+        }
+
+        g1_body = g1_body.push(
+            column![
+                text("追加公共 / 中继节点 (peers)")
+                    .size(11)
+                    .color(th::TEXT_MUTED),
+                row![
+                    text_input("tcp://relay.example.com:11010", &self.et_new_peer)
+                        .on_input(Message::EtNewPeerChanged)
+                        .on_submit(Message::EtAddPeer)
+                        .padding([7, 10])
+                        .size(12)
+                        .font(th::MONO_FONT)
+                        .style(th::input_style),
+                    button(text("+ 添加").size(12))
+                        .padding([7, 14])
+                        .style(th::btn_secondary(false))
+                        .on_press(Message::EtAddPeer),
+                ]
+                .spacing(8),
+                scrollable(peer_chips).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                )),
+            ]
+            .spacing(6),
+        );
+
+        col = col.push(
+            container(g1_body)
+                .padding(16)
+                .width(Length::Fill)
+                .style(th::card_style(th::BORDER_SUBTLE)),
+        );
+
+        // Group 2: Game acceleration & LAN broadcast
+        let proto_opts: Vec<String> = SUPPORTED_PROTOCOLS.iter().map(|s| s.to_string()).collect();
+        let comp_opts: Vec<String> = SUPPORTED_COMPRESSIONS.iter().map(|s| s.to_string()).collect();
+        let g2_card = container(
+            column![
+                row![
+                    text("2. 游戏加速与局域网广播")
+                        .size(14)
+                        .color(th::TEXT_PRIMARY),
+                    container("").width(Length::Fill),
+                    pill("默认展开 · 联机高频项", th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    column![
+                        et_switch_row(
+                            "UDP 广播中继".to_string(),
+                            "Minecraft 等局域网自动搜房必备 (--enable-udp-broadcast-relay)".to_string(),
+                            Some(("需管理员权限", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)),
+                            self.et_draft_cfg.enable_udp_broadcast_relay,
+                            Message::EtUdpBroadcastToggled,
+                        ),
+                        et_switch_row(
+                            "启用 KCP 代理".to_string(),
+                            "高丢包网络改善 TCP 联机抖动 (--enable-kcp-proxy)".to_string(),
+                            None,
+                            self.et_draft_cfg.enable_kcp_proxy,
+                            Message::EtKcpProxyToggled,
+                        ),
+                        et_switch_row(
+                            "禁用 KCP 入站".to_string(),
+                            "拒绝其他节点向本机发起 KCP 代理 (--disable-kcp-input)".to_string(),
+                            None,
+                            self.et_draft_cfg.disable_kcp_input,
+                            Message::EtDisableKcpInputToggled,
+                        ),
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                    column![
+                        et_switch_row(
+                            "延迟优先路由".to_string(),
+                            "优先选择最低 RTT 路径转发 (--latency-first)".to_string(),
+                            None,
+                            self.et_draft_cfg.latency_first,
+                            Message::EtLatencyFirstToggled,
+                        ),
+                        et_switch_row(
+                            "启用 QUIC 代理".to_string(),
+                            "建议与 KCP 代理二选一开启 (--enable-quic-proxy)".to_string(),
+                            None,
+                            self.et_draft_cfg.enable_quic_proxy,
+                            Message::EtQuicProxyToggled,
+                        ),
+                        et_switch_row(
+                            "禁用 QUIC 入站".to_string(),
+                            "拒绝其他节点向本机发起 QUIC 代理 (--disable-quic-input)".to_string(),
+                            None,
+                            self.et_draft_cfg.disable_quic_input,
+                            Message::EtDisableQuicInputToggled,
+                        ),
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                ]
+                .spacing(10),
+                row![
+                    column![
+                        text("首选传输协议 (--default-protocol)")
+                            .size(11)
+                            .color(th::TEXT_MUTED),
+                        pick_list(
+                            proto_opts,
+                            Some(self.et_draft_cfg.default_protocol.clone()),
+                            Message::EtDefaultProtocolChanged,
+                        )
+                        .width(Length::Fill)
+                        .padding([6, 10])
+                        .text_size(12),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    column![
+                        text("数据压缩算法 (--compression)")
+                            .size(11)
+                            .color(th::TEXT_MUTED),
+                        pick_list(
+                            comp_opts,
+                            Some(self.et_draft_cfg.compression.clone()),
+                            Message::EtCompressionChanged,
+                        )
+                        .width(Length::Fill)
+                        .padding([6, 10])
+                        .text_size(12),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                ]
+                .spacing(12),
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(th::card_style(th::BORDER_SUBTLE));
+        col = col.push(g2_card);
+
+        // Group 3: NAT traversal, privacy & encryption (collapsible)
+        let mut g3_col = column![button(
+            row![
+                text(if self.et_sec_nat_open { "▾" } else { "▸" })
+                    .size(13)
+                    .color(th::TEXT_MUTED),
+                text("3. NAT 穿透、隐私与加密")
+                    .size(13)
+                    .color(th::TEXT_PRIMARY),
+                text("仅中继/仅 P2P 互斥 · 打洞控制 · UPnP · IPv6 · 加密算法")
+                    .size(11)
+                    .color(th::TEXT_MUTED),
+                container("").width(Length::Fill),
+                pill("9 项", th::BG_RECESSED, th::TEXT_SECONDARY),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 2])
+        .width(Length::Fill)
+        .style(th::btn_channel(false))
+        .on_press(Message::EtToggleSecNat)]
+        .spacing(10);
+
+        if self.et_sec_nat_open {
+            let alg_opts: Vec<String> = SUPPORTED_ENCRYPTION_ALGORITHMS
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            g3_col = g3_col.push(
+                row![
+                    column![
+                        et_switch_row(
+                            "仅中继模式 (禁用 P2P)".to_string(),
+                            "隐藏本机公网 IP (--disable-p2p)，与仅 P2P 直连互斥".to_string(),
+                            None,
+                            self.et_draft_cfg.disable_p2p,
+                            Message::EtDisableP2pToggled,
+                        ),
+                        et_switch_row(
+                            "禁用 UDP 打洞".to_string(),
+                            "(--disable-udp-hole-punching)".to_string(),
+                            None,
+                            self.et_draft_cfg.disable_udp_hole_punching,
+                            Message::EtDisableUdpHpToggled,
+                        ),
+                        et_switch_row(
+                            "禁用对称 NAT 打洞".to_string(),
+                            "防止运营商封锁 NAT4 生日攻击打洞 (--disable-sym-hole-punching)".to_string(),
+                            None,
+                            self.et_draft_cfg.disable_sym_hole_punching,
+                            Message::EtDisableSymHpToggled,
+                        ),
+                        et_switch_row(
+                            "禁用 IPv6".to_string(),
+                            "校园网/宽带 IPv6 异常时推荐开启 (--disable-ipv6)".to_string(),
+                            None,
+                            self.et_draft_cfg.disable_ipv6,
+                            Message::EtDisableIpv6Toggled,
+                        ),
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                    column![
+                        et_switch_row(
+                            "仅 P2P 直连模式".to_string(),
+                            "拒绝中继转发 (--p2p-only)，与仅中继模式互斥".to_string(),
+                            None,
+                            self.et_draft_cfg.p2p_only,
+                            Message::EtP2pOnlyToggled,
+                        ),
+                        et_switch_row(
+                            "禁用 TCP 打洞".to_string(),
+                            "(--disable-tcp-hole-punching)".to_string(),
+                            None,
+                            self.et_draft_cfg.disable_tcp_hole_punching,
+                            Message::EtDisableTcpHpToggled,
+                        ),
+                        et_switch_row(
+                            "禁用 UPnP 映射".to_string(),
+                            "(--disable-upnp)".to_string(),
+                            None,
+                            self.et_draft_cfg.disable_upnp,
+                            Message::EtDisableUpnpToggled,
+                        ),
+                        et_switch_row(
+                            "禁用通信加密".to_string(),
+                            "仅限可信局域网，同频道全部成员必须一致 (--disable-encryption)".to_string(),
+                            Some(("高风险", th::STATUS_DANGER_SOFT, th::STATUS_DANGER)),
+                            self.et_draft_cfg.disable_encryption,
+                            Message::EtDisableEncryptionToggled,
+                        ),
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                ]
+                .spacing(10),
+            );
+            if !self.et_draft_cfg.disable_encryption {
+                g3_col = g3_col.push(
+                    column![
+                        text("加密算法 (--encryption-algorithm)")
+                            .size(11)
+                            .color(th::TEXT_MUTED),
+                        pick_list(
+                            alg_opts,
+                            Some(self.et_draft_cfg.encryption_algorithm.clone()),
+                            Message::EtEncryptionAlgChanged,
+                        )
+                        .width(240)
+                        .padding([6, 10])
+                        .text_size(12),
+                    ]
+                    .spacing(4),
+                );
+            }
+        }
+        col = col.push(
+            container(g3_col)
+                .padding(14)
+                .width(Length::Fill)
+                .style(th::card_style(th::BORDER_SUBTLE)),
+        );
+
+        // Group 4: NIC, subnet proxy & port forward (collapsible)
+        let mut g4_col = column![button(
+            row![
+                text(if self.et_sec_nic_open { "▾" } else { "▸" })
+                    .size(13)
+                    .color(th::TEXT_MUTED),
+                text("4. 虚拟网卡、子网代理与端口转发")
+                    .size(13)
+                    .color(th::TEXT_PRIMARY),
+                text(format!(
+                    "no_tun · MTU {} · 多线程 · smoltcp · 监听器 · 转发 · SOCKS5 · DNS",
+                    self.et_draft_cfg.mtu
+                ))
+                .size(11)
+                .color(th::TEXT_MUTED),
+                container("").width(Length::Fill),
+                pill("11 项", th::BG_RECESSED, th::TEXT_SECONDARY),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 2])
+        .width(Length::Fill)
+        .style(th::btn_channel(false))
+        .on_press(Message::EtToggleSecNic)]
+        .spacing(10);
+
+        if self.et_sec_nic_open {
+            let pf_proto_opts = vec!["udp".to_string(), "tcp".to_string()];
+            let socks_text = self
+                .et_draft_cfg
+                .socks5_port
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+
+            let mut listener_chips = row![].spacing(6);
+            for (i, l) in self.et_draft_cfg.listeners.iter().enumerate() {
+                listener_chips = listener_chips.push(
+                    button(text(format!("{l}  ×")).size(10).font(th::MONO_FONT))
+                        .padding([3, 8])
+                        .style(th::btn_secondary(false))
+                        .on_press(Message::EtRemoveListener(i)),
+                );
+            }
+
+            let mut subnet_chips = row![].spacing(6);
+            for (i, s) in self.et_draft_cfg.extra_subnet_proxies.iter().enumerate() {
+                subnet_chips = subnet_chips.push(
+                    button(text(format!("{s}  ×")).size(10).font(th::MONO_FONT))
+                        .padding([3, 8])
+                        .style(th::btn_secondary(false))
+                        .on_press(Message::EtRemoveSubnet(i)),
+                );
+            }
+
+            let mut pf_list_col = column![].spacing(6);
+            for (i, pf) in self.et_draft_cfg.extra_port_forwards.iter().enumerate() {
+                pf_list_col = pf_list_col.push(
+                    row![
+                        pill(pf.proto.to_uppercase(), th::BG_SURFACE, th::TEXT_SECONDARY),
+                        text(format!("{} -> {}", pf.local_addr, pf.remote_addr))
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::TEXT_PRIMARY),
+                        container("").width(Length::Fill),
+                        button(text("删除").size(10))
+                            .padding([2, 8])
+                            .style(th::btn_danger)
+                            .on_press(Message::EtRemovePortForward(i)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+
+            g4_col = g4_col.push(
+                column![
+                    row![
+                        column![
+                            et_switch_row(
+                                "无 TUN 模式 (--no-tun)".to_string(),
+                                "无管理员权限时可配合端口转发 / SOCKS5 使用".to_string(),
+                                None,
+                                self.et_draft_cfg.no_tun,
+                                Message::EtNoTunToggled,
+                            ),
+                            et_switch_row(
+                                "启用 smoltcp 用户态协议栈".to_string(),
+                                "子网代理与 KCP 代理专用 (--use-smoltcp)".to_string(),
+                                None,
+                                self.et_draft_cfg.use_smoltcp,
+                                Message::EtSmoltcpToggled,
+                            ),
+                            et_switch_row(
+                                "多线程运行时".to_string(),
+                                "多核设备提升高并发转发吞吐 (--multi-thread)".to_string(),
+                                None,
+                                self.et_draft_cfg.multi_thread,
+                                Message::EtMultiThreadToggled,
+                            ),
+                        ]
+                        .spacing(8)
+                        .width(Length::Fill),
+                        column![
+                            et_switch_row(
+                                "绑定物理网卡 (--bind-device)".to_string(),
+                                "避免与系统 VPN / 代理路由冲突".to_string(),
+                                None,
+                                self.et_draft_cfg.bind_device,
+                                Message::EtBindDeviceToggled,
+                            ),
+                            et_switch_row(
+                                "不监听本地端口 (--no-listener)".to_string(),
+                                "仅主动连接引导节点".to_string(),
+                                None,
+                                self.et_draft_cfg.no_listener,
+                                Message::EtNoListenerToggled,
+                            ),
+                            et_switch_row(
+                                "启用魔法 DNS (--accept-dns)".to_string(),
+                                "可用主机名互访，会修改系统 DNS 设置".to_string(),
+                                Some(("系统 DNS", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)),
+                                self.et_draft_cfg.accept_dns,
+                                Message::EtAcceptDnsToggled,
+                            ),
+                        ]
+                        .spacing(8)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(10),
+                    row![
+                        column![
+                            text("自定义虚拟网卡名 (--dev-name)")
+                                .size(11)
+                                .color(th::TEXT_MUTED),
+                            text_input("留空自动生成", &self.et_draft_cfg.dev_name)
+                                .on_input(Message::EtDevNameChanged)
+                                .padding([6, 10])
+                                .size(12)
+                                .style(th::input_style),
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill),
+                        column![
+                            text(format!("MTU 大小：{}", self.et_draft_cfg.mtu))
+                                .size(11)
+                                .color(th::TEXT_MUTED),
+                            slider(1200..=1500, self.et_draft_cfg.mtu, Message::EtMtuChanged),
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill),
+                        column![
+                            text("SOCKS5 本地端口 (--socks5)")
+                                .size(11)
+                                .color(th::TEXT_MUTED),
+                            text_input("留空关闭，如 1080", &socks_text)
+                                .on_input(Message::EtSocks5PortChanged)
+                                .padding([6, 10])
+                                .size(12)
+                                .font(th::MONO_FONT)
+                                .style(th::input_style),
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(12),
+                ]
+                .spacing(10),
+            );
+
+            if self.et_draft_cfg.multi_thread {
+                g4_col = g4_col.push(
+                    column![
+                        text(format!(
+                            "多线程数量：{}（<=2 时使用内核默认值）",
+                            self.et_draft_cfg.multi_thread_count
+                        ))
+                        .size(11)
+                        .color(th::TEXT_MUTED),
+                        slider(
+                            2..=16,
+                            self.et_draft_cfg.multi_thread_count,
+                            Message::EtMultiThreadCountChanged
+                        )
+                        .width(320),
+                    ]
+                    .spacing(4),
+                );
+            }
+
+            if !self.et_draft_cfg.no_listener {
+                g4_col = g4_col.push(
+                    column![
+                        text("自定义监听器 (-l)").size(11).color(th::TEXT_MUTED),
+                        row![
+                            text_input("tcp://0.0.0.0:11010", &self.et_new_listener)
+                                .on_input(Message::EtNewListenerChanged)
+                                .on_submit(Message::EtAddListener)
+                                .padding([6, 10])
+                                .size(12)
+                                .font(th::MONO_FONT)
+                                .style(th::input_style),
+                            button(text("+ 添加").size(12))
+                                .padding([6, 12])
+                                .style(th::btn_secondary(false))
+                                .on_press(Message::EtAddListener),
+                        ]
+                        .spacing(8),
+                        listener_chips,
+                    ]
+                    .spacing(4),
+                );
+            }
+
+            g4_col = g4_col.push(
+                column![
+                    text("追加子网代理 (-n，支持 src->dst)")
+                        .size(11)
+                        .color(th::TEXT_MUTED),
+                    row![
+                        text_input("192.168.1.0/24", &self.et_new_subnet)
+                            .on_input(Message::EtNewSubnetChanged)
+                            .on_submit(Message::EtAddSubnet)
+                            .padding([6, 10])
+                            .size(12)
+                            .font(th::MONO_FONT)
+                            .style(th::input_style),
+                        button(text("+ 添加").size(12))
+                            .padding([6, 12])
+                            .style(th::btn_secondary(false))
+                            .on_press(Message::EtAddSubnet),
+                    ]
+                    .spacing(8),
+                    subnet_chips,
+                ]
+                .spacing(4),
+            );
+
+            g4_col = g4_col.push(
+                column![
+                    text("追加端口转发规则 (--port-forward)")
+                        .size(11)
+                        .color(th::TEXT_MUTED),
+                    row![
+                        pick_list(
+                            pf_proto_opts,
+                            Some(self.et_new_pf_proto.clone()),
+                            Message::EtNewPfProtoChanged,
+                        )
+                        .width(80)
+                        .padding([6, 8])
+                        .text_size(12),
+                        text_input("本地如 127.0.0.1:25565", &self.et_new_pf_local)
+                            .on_input(Message::EtNewPfLocalChanged)
+                            .padding([6, 10])
+                            .size(12)
+                            .font(th::MONO_FONT)
+                            .style(th::input_style),
+                        text_input("目标如 10.144.20.3:25565", &self.et_new_pf_remote)
+                            .on_input(Message::EtNewPfRemoteChanged)
+                            .padding([6, 10])
+                            .size(12)
+                            .font(th::MONO_FONT)
+                            .style(th::input_style),
+                        button(text("+ 添加规则").size(12))
+                            .padding([6, 12])
+                            .style(th::btn_secondary(false))
+                            .on_press(Message::EtAddPortForward),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    pf_list_col,
+                ]
+                .spacing(6),
+            );
+        }
+        col = col.push(
+            container(g4_col)
+                .padding(14)
+                .width(Length::Fill)
+                .style(th::card_style(th::BORDER_SUBTLE)),
+        );
+
+        // Group 5: Core binary, logging & tools (collapsible)
+        let mut g5_col = column![button(
+            row![
+                text(if self.et_sec_tools_open { "▾" } else { "▸" })
+                    .size(13)
+                    .color(th::TEXT_MUTED),
+                text("5. 内核路径、日志与工具")
+                    .size(13)
+                    .color(th::TEXT_PRIMARY),
+                text(format!(
+                    "自定义 easytier-core · 日志 {} · 预览 TOML / 脱敏参数 · 恢复默认",
+                    self.et_draft_cfg.console_log_level
+                ))
+                .size(11)
+                .color(th::TEXT_MUTED),
+                container("").width(Length::Fill),
+                pill("工具区", th::BG_RECESSED, th::TEXT_SECONDARY),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 2])
+        .width(Length::Fill)
+        .style(th::btn_channel(false))
+        .on_press(Message::EtToggleSecTools)]
+        .spacing(10);
+
+        if self.et_sec_tools_open {
+            let log_opts: Vec<String> = SUPPORTED_LOG_LEVELS.iter().map(|s| s.to_string()).collect();
+            g5_col = g5_col.push(
+                column![
+                    text("自定义 easytier-core 路径（留空自动探测，便于自行替换 LGPL-3.0 内核）")
+                        .size(11)
+                        .color(th::TEXT_MUTED),
+                    row![
+                        text_input("自动探测随包/插件目录内核", &self.et_draft_cfg.custom_binary_path)
+                            .on_input(Message::EtCustomBinaryChanged)
+                            .padding([6, 10])
+                            .size(12)
+                            .font(th::MONO_FONT)
+                            .style(th::input_style),
+                        button(text("选择文件").size(12))
+                            .padding([6, 12])
+                            .style(th::btn_secondary(false))
+                            .on_press(Message::EtPickCustomBinary),
+                        button(text("清空").size(12))
+                            .padding([6, 12])
+                            .style(th::btn_secondary(false))
+                            .on_press(Message::EtCustomBinaryChanged(String::new())),
+                    ]
+                    .spacing(8),
+                    column![
+                        text("控制台日志级别 (--console-log-level)")
+                            .size(11)
+                            .color(th::TEXT_MUTED),
+                        pick_list(
+                            log_opts,
+                            Some(self.et_draft_cfg.console_log_level.clone()),
+                            Message::EtLogLevelChanged,
+                        )
+                        .width(200)
+                        .padding([6, 10])
+                        .text_size(12),
+                    ]
+                    .spacing(4),
+                    row![
+                        button(text("预览启动参数（脱敏）").size(12))
+                            .padding([6, 12])
+                            .style(th::btn_secondary(false))
+                            .on_press(Message::EtPreviewCliArgs),
+                        button(text("预览 easytier.toml").size(12))
+                            .padding([6, 12])
+                            .style(th::btn_secondary(false))
+                            .on_press(Message::ExportGameLanToml),
+                        button(text("恢复默认").size(12))
+                            .padding([6, 12])
+                            .style(th::btn_danger)
+                            .on_press(Message::EtResetConfig),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(10),
+            );
+            if !self.et_cli_preview.is_empty() {
+                g5_col = g5_col.push(
+                    container(
+                        text(&self.et_cli_preview)
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::STATUS_P2P),
+                    )
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0)),
+                );
+            }
+            if !self.game_toml.is_empty() {
+                g5_col = g5_col.push(
+                    container(
+                        text(&self.game_toml)
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::TEXT_PRIMARY),
+                    )
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0)),
+                );
+            }
+        }
+        col = col.push(
+            container(g5_col)
+                .padding(14)
+                .width(Length::Fill)
+                .style(th::card_style(th::BORDER_SUBTLE)),
+        );
+
+        // Validation errors / warnings
+        if let Some(err) = &self.et_cfg_error {
+            col = col.push(
+                container(text(format!("校验错误：{err}")).size(12).color(th::STATUS_DANGER))
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 8.0)),
+            );
+        }
+        if !self.et_cfg_warnings.is_empty() {
+            col = col.push(
+                container(
+                    text(self.et_cfg_warnings.join(" · "))
+                        .size(11)
+                        .color(th::STATUS_RELAY),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 8.0)),
+            );
+        }
+
+        // Floating unsaved changes bar
+        if self.et_draft_cfg != self.et_saved_cfg {
+            let mut bar_btns = row![
+                button(text("放弃修改").size(12))
+                    .padding([6, 12])
+                    .style(th::btn_secondary(false))
+                    .on_press(Message::EtDiscardConfig),
+                button(text("保存配置").size(12))
+                    .padding([6, 12])
+                    .style(th::btn_secondary(true))
+                    .on_press(Message::EtSaveConfig { restart: false }),
+            ]
+            .spacing(8);
+            if self.easytier_status.game_lan.running {
+                bar_btns = bar_btns.push(
+                    button(text("保存并重启联机").size(12))
+                        .padding([6, 14])
+                        .style(th::btn_primary)
+                        .on_press(Message::EtSaveConfig { restart: true }),
+                );
+            }
+            col = col.push(
+                container(
+                    row![
+                        text("有未保存的 EasyTier 配置更改（保存后不影响语音 P2P 的 TUN/加密锁定）")
+                            .size(12)
+                            .color(th::TEXT_SECONDARY),
+                        container("").width(Length::Fill),
+                        bar_btns,
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(th::popover_style),
+            );
+        }
+
+        col.into()
+    }
+
+    fn handle_host_events(&mut self) -> Vec<Task<Message>> {
+        let events = self.plugin_host.drain_events();
+        if events.is_empty() {
+            return Vec::new();
+        }
+        let mut tasks = Vec::new();
+        let mut need_refresh_snapshots = false;
+        let mut need_refresh_easytier = false;
+
+        for ev in events {
+            match ev {
+                HostEvent::UiUpdated { plugin_id, slot } => {
+                    if plugin_id == EASYTIER_PLUGIN_ID {
+                        need_refresh_easytier = true;
+                    }
+                    let snaps = self.plugin_host.snapshots();
+                    if let Some(snap) = snaps.iter().find(|s| s.id == plugin_id) {
+                        if let Some(nodes) = snap.ui_specs.get(&slot) {
+                            self.plugin_ui_drafts.prune_missing(&plugin_id, slot, nodes);
+                        }
+                    }
+                    self.plugin_snapshots = snaps;
+                    need_refresh_snapshots = false;
+                }
+                HostEvent::PluginCrashed { plugin_id, error } => {
+                    self.plugin_ui_drafts.clear_plugin(&plugin_id);
+                    need_refresh_snapshots = true;
+                    if plugin_id == EASYTIER_PLUGIN_ID {
+                        need_refresh_easytier = true;
+                    }
+                    self.notice = Some(format!("插件 {plugin_id} 异常退出：{error}"));
+                }
+                HostEvent::CapabilitiesChanged { capabilities } => {
+                    need_refresh_snapshots = true;
+                    need_refresh_easytier = true;
+                    let has_mesh = capabilities.iter().any(|c| c == CAP_MESH_EASYTIER);
+                    let prev_has_mesh = self.last_has_mesh_easytier;
+                    self.last_has_mesh_easytier = has_mesh;
+                    if let Some(ws) = &self.ws {
+                        ws.send_capabilities_update(capabilities.clone());
+                    }
+                    if !has_mesh && prev_has_mesh && self.joined_voice_id.is_some() {
+                        self.fallback_to_sfu_local();
+                        if let (Some(ws), Some(ch_id)) = (&self.ws, &self.joined_voice_id) {
+                            ws.send_transport_status(ch_id, "sfu", 0);
+                        }
+                        self.notice =
+                            Some("EasyTier 插件已停用/异常退出，已无缝回落至 SFU 中转".to_string());
+                    } else if has_mesh
+                        && !prev_has_mesh
+                        && !self.privacy_relay_only
+                        && self.joined_voice_id.is_some()
+                    {
+                        if let (Some(ws), Some(ch_id)) = (&self.ws, &self.joined_voice_id) {
+                            ws.send_request_transport(
+                                ch_id,
+                                Some("auto"),
+                                self.privacy_relay_only,
+                            );
+                        }
+                    }
+                }
+                HostEvent::HostAction { action, .. } => match action.as_str() {
+                    "open_game_lan" => {
+                        self.center_tab = CenterTab::GameLan;
+                        self.game_lan_tab = GameLanSubTab::Console;
+                        tasks.push(self.refresh_easytier_task());
+                    }
+                    "open_easytier_config" => {
+                        self.center_tab = CenterTab::GameLan;
+                        self.game_lan_tab = GameLanSubTab::Config;
+                        let host = self.plugin_host.clone();
+                        tasks.push(Task::perform(
+                            async move { host.easytier_get_config().await },
+                            Message::EtConfigLoaded,
+                        ));
+                    }
+                    "stop_voice" => {
+                        self.fallback_to_sfu_local();
+                        if let (Some(ws), Some(ch_id)) = (&self.ws, &self.joined_voice_id) {
+                            ws.send_transport_status(ch_id, "sfu", 0);
+                        }
+                        tasks.push(self.stop_voice_easytier_task());
+                    }
+                    "stop_game_lan" => {
+                        let host = self.plugin_host.clone();
+                        tasks.push(Task::perform(
+                            async move { host.easytier_stop_game_lan().await },
+                            Message::EasyTierStatusUpdated,
+                        ));
+                    }
+                    "refresh_status" => {
+                        tasks.push(self.refresh_easytier_task());
+                    }
+                    _ => {}
+                },
+            }
+        }
+
+        if need_refresh_snapshots {
+            self.plugin_snapshots = self.plugin_host.snapshots();
+        }
+        if need_refresh_easytier {
+            self.easytier_status = self.plugin_host.easytier_cached_status();
+        }
+        tasks
+    }
+
+    fn teardown_voice_media(&mut self) -> Task<Message> {
         if let Some(stop) = self.mic_fanout_stop.take() {
             stop.store(true, Ordering::SeqCst);
         }
@@ -856,7 +2076,7 @@ impl RushHushApp {
         self.adaptive_last_lost = 0;
         self.ptt_held = false;
         self.speaking_user_ids.clear();
-        self.sidecar_status = self.runtime.mesh_stop();
+        self.stop_voice_easytier_task()
     }
 
     fn channel_audio_cap(&self) -> AudioTier {
@@ -910,8 +2130,8 @@ impl RushHushApp {
         ice_servers: Vec<IceServerConfig>,
         initial_transport: String,
         mesh_ticket: Option<MeshTicketInput>,
-    ) {
-        self.teardown_voice_media();
+    ) -> Task<Message> {
+        let mut tasks = vec![self.teardown_voice_media()];
         self.native_test_on = false;
         self.joined_voice_id = Some(channel_id.clone());
         self.active_ice_servers = ice_servers.clone();
@@ -974,48 +2194,61 @@ impl RushHushApp {
                     self.sfu = Some(handle);
                 }
 
-                // Launch EasyTier sidecar + P2P UDP bridge when ticket allows P2P/auto mode.
+                // Launch EasyTier voice sidecar (--no-tun) via PluginHost + P2P UDP bridge when capability is active.
                 if let Some(ticket) = mesh_ticket {
-                    if let Ok(st) = self.runtime.mesh_start(ticket.clone(), false) {
-                        self.sidecar_status = st;
-                    }
-                    let wants_p2p = !self.privacy_relay_only
-                        && (ch_transport_mode == "p2p"
-                            || ch_transport_mode == "auto"
-                            || initial_transport.starts_with("p2p"));
-                    if wants_p2p && ticket.audio_port > 0 {
-                        let fwd_port = ticket.audio_port.saturating_add(10000);
-                        let peer_targets: Vec<SocketAddr> = format!("127.0.0.1:{fwd_port}")
-                            .parse()
-                            .into_iter()
-                            .collect();
-                        let my_uid = self
+                    if self.plugin_host.has_capability(CAP_MESH_EASYTIER) {
+                        let fallback_host = self
                             .user
                             .as_ref()
-                            .map(|u| u.id.clone())
-                            .unwrap_or_else(|| "local".to_string());
-                        let ws_tx = self.ws.as_ref().map(|w| w.signal_sender());
-                        match P2PBridgeHandle::start(
-                            P2PBridgeConfig {
-                                channel_id,
-                                user_id: my_uid,
-                                local_bind_addr: "127.0.0.1:0".to_string(),
-                                peer_targets,
-                                key_revision: 1,
-                                initial_tier,
-                                relay_only: ticket.relay_only || self.privacy_relay_only,
-                            },
-                            p2p_rx,
-                            mixer,
-                            ws_tx,
-                            route_flag,
-                        ) {
-                            Ok(bridge) => {
-                                self.p2p = Some(bridge);
-                            }
-                            Err(e) => {
-                                self.notice =
-                                    Some(format!("P2P 桥接启动失败，已保留 SFU 兜底：{e}"));
+                            .map(|u| u.display_name.as_str())
+                            .unwrap_or("");
+                        let base_cfg = AppRuntime::build_launch_config(&ticket, false);
+                        let launch_cfg = self
+                            .et_saved_cfg
+                            .apply_to_voice_config(base_cfg, fallback_host);
+                        let host = self.plugin_host.clone();
+                        tasks.push(Task::perform(
+                            async move { host.easytier_start_voice(launch_cfg).await },
+                            Message::EasyTierStatusUpdated,
+                        ));
+                        let wants_p2p = !self.privacy_relay_only
+                            && (ch_transport_mode == "p2p"
+                                || ch_transport_mode == "auto"
+                                || initial_transport.starts_with("p2p"));
+                        if wants_p2p && ticket.audio_port > 0 {
+                            let fwd_port = ticket.audio_port.saturating_add(10000);
+                            let peer_targets: Vec<SocketAddr> = format!("127.0.0.1:{fwd_port}")
+                                .parse()
+                                .into_iter()
+                                .collect();
+                            let my_uid = self
+                                .user
+                                .as_ref()
+                                .map(|u| u.id.clone())
+                                .unwrap_or_else(|| "local".to_string());
+                            let ws_tx = self.ws.as_ref().map(|w| w.signal_sender());
+                            match P2PBridgeHandle::start(
+                                P2PBridgeConfig {
+                                    channel_id,
+                                    user_id: my_uid,
+                                    local_bind_addr: "127.0.0.1:0".to_string(),
+                                    peer_targets,
+                                    key_revision: 1,
+                                    initial_tier,
+                                    relay_only: ticket.relay_only || self.privacy_relay_only,
+                                },
+                                p2p_rx,
+                                mixer,
+                                ws_tx,
+                                route_flag,
+                            ) {
+                                Ok(bridge) => {
+                                    self.p2p = Some(bridge);
+                                }
+                                Err(e) => {
+                                    self.notice =
+                                        Some(format!("P2P 桥接启动失败，已保留 SFU 兜底：{e}"));
+                                }
                             }
                         }
                     }
@@ -1026,6 +2259,7 @@ impl RushHushApp {
                 self.notice = Some(format!("原生麦克风/扬声器启动失败：{e}"));
             }
         }
+        Task::batch(tasks)
     }
 
     fn build_native_audio_cfg(&self, loopback: bool) -> NativeAudioConfig {
@@ -1144,11 +2378,16 @@ impl RushHushApp {
             rows
         };
         let has_placeholder = preview_rows == 0 && (self.joined_voice_id.is_none() || !self.overlay_speaking_only);
-        overlay::compute_overlay_height(
+        let has_plugin_badges = !self
+            .plugin_host
+            .ui_nodes_for_slot(PluginSlot::OverlayBadge)
+            .is_empty();
+        overlay::compute_overlay_height_with_badges(
             preview_rows,
             self.overlay_show_header,
             !self.overlay_locked,
             has_placeholder,
+            has_plugin_badges,
         )
     }
 
@@ -1312,8 +2551,9 @@ impl RushHushApp {
                     window::minimize(id, true)
                 } else {
                     self.persist_config();
-                    self.teardown_voice_media();
+                    let _ = self.teardown_voice_media();
                     let _ = self.runtime.native_audio_stop();
+                    self.plugin_host.stop_all();
                     iced::exit()
                 }
             }
@@ -1336,8 +2576,9 @@ impl RushHushApp {
             }
             Message::QuitApp => {
                 self.persist_config();
-                self.teardown_voice_media();
+                let _ = self.teardown_voice_media();
                 let _ = self.runtime.native_audio_stop();
+                self.plugin_host.stop_all();
                 iced::exit()
             }
             Message::Tick => {
@@ -1465,9 +2706,11 @@ impl RushHushApp {
                     }
                 }
 
+                let mut host_tasks = self.handle_host_events();
                 if let Some(ws) = &self.ws {
                     let events = ws.drain_events();
                     let mut tick_tasks: Vec<Task<Message>> = Vec::new();
+                    tick_tasks.append(&mut host_tasks);
                     for ev in events {
                         match ev {
                             WsEvent::Connected => self.ws_connected = true,
@@ -1639,23 +2882,39 @@ impl RushHushApp {
                                 if self.joined_voice_id.as_deref() == Some(channel_id.as_str()) {
                                     if target_transport == "sfu" {
                                         self.force_sfu_by_server = true;
-                                        self.route_to_p2p.store(false, Ordering::Relaxed);
-                                        self.p2p = None;
-                                        self.p2p_status = P2PBridgeStatus::default();
-                                        self.active_transport = "sfu".to_string();
-                                        self.active_rtt_ms = None;
+                                        self.fallback_to_sfu_local();
                                         if let Some(ws) = &self.ws {
                                             ws.send_transport_status(&channel_id, "sfu", 0);
                                         }
-                                    } else {
+                                        tick_tasks.push(self.stop_voice_easytier_task());
+                                    } else if self.plugin_host.has_capability(CAP_MESH_EASYTIER) {
                                         self.force_sfu_by_server = false;
                                         if let Some(t) = mesh_ticket {
                                             self.active_mesh_ticket = Some(t.clone());
-                                            if let Ok(st) = self.runtime.mesh_start(t, false) {
-                                                self.sidecar_status = st;
-                                            }
+                                            let fallback_host = self
+                                                .user
+                                                .as_ref()
+                                                .map(|u| u.display_name.as_str())
+                                                .unwrap_or("");
+                                            let base_cfg =
+                                                AppRuntime::build_launch_config(&t, false);
+                                            let launch_cfg = self
+                                                .et_saved_cfg
+                                                .apply_to_voice_config(base_cfg, fallback_host);
+                                            let host = self.plugin_host.clone();
+                                            tick_tasks.push(Task::perform(
+                                                async move {
+                                                    host.easytier_start_voice(launch_cfg).await
+                                                },
+                                                Message::EasyTierStatusUpdated,
+                                            ));
                                         }
                                         self.active_transport = target_transport.clone();
+                                    } else {
+                                        self.fallback_to_sfu_local();
+                                        if let Some(ws) = &self.ws {
+                                            ws.send_transport_status(&channel_id, "sfu", 0);
+                                        }
                                     }
                                     if !reason.is_empty() {
                                         self.notice = Some(format!(
@@ -1674,12 +2933,12 @@ impl RushHushApp {
                                     .map(|r| r.ice_servers)
                                     .unwrap_or_else(|| self.active_ice_servers.clone());
                                 self.active_channel_id = Some(to_channel_id.clone());
-                                self.start_voice_media(
+                                tick_tasks.push(self.start_voice_media(
                                     to_channel_id,
                                     ice,
                                     initial_transport,
                                     mesh_ticket,
-                                );
+                                ));
                                 self.notice = Some("你已被管理员移动至新的语音频道。".to_string());
                             }
                             WsEvent::ChannelCreated { channel } => {
@@ -1715,7 +2974,7 @@ impl RushHushApp {
                                 }
                                 if self.joined_voice_id.as_deref() == Some(channel_id.as_str()) {
                                     self.runtime.native_audio_play_cue(AudioCue::Leave);
-                                    self.teardown_voice_media();
+                                    tick_tasks.push(self.teardown_voice_media());
                                     self.joined_voice_id = None;
                                     if !self.native_test_on {
                                         self.native_metrics = self.runtime.native_audio_stop();
@@ -1728,7 +2987,7 @@ impl RushHushApp {
                             }
                             WsEvent::Kicked { reason } => {
                                 self.runtime.native_audio_play_cue(AudioCue::Leave);
-                                self.teardown_voice_media();
+                                tick_tasks.push(self.teardown_voice_media());
                                 self.joined_voice_id = None;
                                 self.native_metrics = self.runtime.native_audio_stop();
                                 self.notice = Some(format!("已被移出语音频道：{reason}"));
@@ -1740,8 +2999,15 @@ impl RushHushApp {
                     if !tick_tasks.is_empty() {
                         return Task::batch(tick_tasks);
                     }
-                } else if !overlay_hotkey_tasks.is_empty() {
-                    return Task::batch(overlay_hotkey_tasks);
+                } else {
+                    let mut combined = host_tasks;
+                    combined.append(&mut overlay_hotkey_tasks);
+                    if self.overlay_window_id.is_some() || self.overlay_should_show() {
+                        combined.push(self.sync_overlay_window());
+                    }
+                    if !combined.is_empty() {
+                        return Task::batch(combined);
+                    }
                 }
                 if self.overlay_window_id.is_some() || self.overlay_should_show() {
                     return self.sync_overlay_window();
@@ -1812,7 +3078,8 @@ impl RushHushApp {
                 } else {
                     None
                 };
-                self.teardown_voice_media();
+                let _ = self.teardown_voice_media();
+                let stop_all_task = self.stop_all_easytier_task();
                 self.ws = None;
                 self.ws_connected = false;
                 self.user = None;
@@ -1856,6 +3123,7 @@ impl RushHushApp {
                 self.auth_error = None;
                 let mut tasks = vec![
                     self.sync_overlay_window(),
+                    stop_all_task,
                     Task::perform(
                         api_client::fetch_server_info(norm),
                         Message::ServerInfoLoaded,
@@ -2002,6 +3270,7 @@ impl RushHushApp {
                             self.server_url.clone(),
                             auth.tokens.access_token,
                             self.privacy_relay_only,
+                            self.plugin_host.active_capabilities(),
                         ));
                         self.notice = Some(
                             "已接入纯 Rust 原生界面（iced GPU 渲染 · 双模 SFU/P2P · 自动保存登录）。"
@@ -2042,6 +3311,7 @@ impl RushHushApp {
                             self.server_url.clone(),
                             tokens.access_token,
                             self.privacy_relay_only,
+                            self.plugin_host.active_capabilities(),
                         ));
                         self.notice = Some("已使用 Refresh Token 自动恢复登录。".to_string());
                     }
@@ -2069,7 +3339,8 @@ impl RushHushApp {
                 } else {
                     None
                 };
-                self.teardown_voice_media();
+                let _ = self.teardown_voice_media();
+                let stop_all_task = self.stop_all_easytier_task();
                 self.ws = None;
                 self.ws_connected = false;
                 self.user = None;
@@ -2094,7 +3365,7 @@ impl RushHushApp {
                 self.native_test_on = false;
                 self.config.refresh_token = None;
                 self.persist_config();
-                let mut tasks = vec![self.sync_overlay_window()];
+                let mut tasks = vec![self.sync_overlay_window(), stop_all_task];
                 if let Some(lt) = leave_task {
                     tasks.push(lt);
                 }
@@ -2152,6 +3423,7 @@ impl RushHushApp {
                             ch_id,
                             self.privacy_relay_only,
                             None,
+                            self.plugin_host.active_capabilities(),
                         ),
                         Message::VoiceJoined,
                     )
@@ -2174,13 +3446,13 @@ impl RushHushApp {
                         self.join_pwd_channel = None;
                         self.join_pwd_input.clear();
                         self.join_pwd_error = None;
-                        self.start_voice_media(
+                        let media_task = self.start_voice_media(
                             joined.channel_id,
                             joined.rtc.ice_servers,
                             joined.initial_transport,
                             joined.mesh_ticket,
                         );
-                        return self.sync_overlay_window();
+                        return Task::batch([media_task, self.sync_overlay_window()]);
                     }
                     Err(e) => {
                         if self.join_pwd_channel.is_some() {
@@ -2200,7 +3472,7 @@ impl RushHushApp {
                         }
                     }
                     self.runtime.native_audio_play_cue(AudioCue::Leave);
-                    self.teardown_voice_media();
+                    let teardown_task = self.teardown_voice_media();
                     let leave_task = Task::perform(
                         api_client::leave_channel(
                             self.server_url.clone(),
@@ -2216,12 +3488,17 @@ impl RushHushApp {
                             },
                             move |_| Message::FinishStopAudio(ch_id.clone()),
                         );
-                        return Task::batch([leave_task, stop_delay, self.sync_overlay_window()]);
+                        return Task::batch([
+                            teardown_task,
+                            leave_task,
+                            stop_delay,
+                            self.sync_overlay_window(),
+                        ]);
                     }
                     if !self.native_test_on {
                         self.native_metrics = self.runtime.native_audio_stop();
                     }
-                    return Task::batch([leave_task, self.sync_overlay_window()]);
+                    return Task::batch([teardown_task, leave_task, self.sync_overlay_window()]);
                 }
                 Task::none()
             }
@@ -2519,22 +3796,79 @@ impl RushHushApp {
 
             Message::CenterTabChanged(t) => {
                 self.center_tab = t;
-                self.sidecar_status = self.runtime.status();
+                self.plugin_snapshots = self.plugin_host.snapshots();
+                self.easytier_status = self.plugin_host.easytier_cached_status();
+                if matches!(t, CenterTab::Topo | CenterTab::GameLan) {
+                    return self.refresh_easytier_task();
+                }
                 Task::none()
             }
             Message::SettingsTabChanged(t) => {
                 self.settings_tab = t;
+                if t == SettingsTab::Plugins {
+                    self.plugin_snapshots = self.plugin_host.snapshots();
+                    self.easytier_status = self.plugin_host.easytier_cached_status();
+                    return self.refresh_easytier_task();
+                }
                 Task::none()
+            }
+            Message::OpenPluginsSettings => {
+                self.center_tab = CenterTab::Settings;
+                self.settings_tab = SettingsTab::Plugins;
+                self.plugin_snapshots = self.plugin_host.snapshots();
+                self.easytier_status = self.plugin_host.easytier_cached_status();
+                self.refresh_easytier_task()
             }
             Message::RefreshSidecar => {
-                self.sidecar_status = self.runtime.status();
-                Task::none()
+                self.plugin_snapshots = self.plugin_host.snapshots();
+                self.easytier_status = self.plugin_host.easytier_cached_status();
+                self.refresh_easytier_task()
             }
             Message::StopSidecar => {
-                self.p2p = None;
-                self.route_to_p2p.store(false, Ordering::Relaxed);
-                self.active_transport = "sfu".to_string();
-                self.sidecar_status = self.runtime.mesh_stop();
+                self.fallback_to_sfu_local();
+                if let (Some(ws), Some(ch_id)) = (&self.ws, &self.joined_voice_id) {
+                    ws.send_transport_status(ch_id, "sfu", 0);
+                }
+                self.stop_voice_easytier_task()
+            }
+            Message::EasyTierStatusUpdated(res) => {
+                if let Ok(st) = res {
+                    self.easytier_status = st;
+                }
+                self.plugin_snapshots = self.plugin_host.snapshots();
+                Task::none()
+            }
+            Message::GameLanStatusUpdated(res) => {
+                match res {
+                    Ok(st) => {
+                        let msg = if st.game_lan.running {
+                            format!(
+                                "已启动 EasyTier TUN 游戏联机 ({})",
+                                st.game_lan.virtual_ipv4.as_deref().unwrap_or("active")
+                            )
+                        } else {
+                            "已停止 EasyTier TUN 游戏联机".to_string()
+                        };
+                        self.easytier_status = st;
+                        self.game_msg = msg;
+                    }
+                    Err(e) => {
+                        self.game_msg = e;
+                    }
+                }
+                self.plugin_snapshots = self.plugin_host.snapshots();
+                Task::none()
+            }
+            Message::GameLanTomlExported(res) => {
+                match res {
+                    Ok(toml) => {
+                        self.game_toml = toml;
+                        self.game_msg = "已生成 easytier.toml 预览".to_string();
+                    }
+                    Err(e) => {
+                        self.game_msg = e;
+                    }
+                }
                 Task::none()
             }
             Message::JoinGameLan => {
@@ -2568,6 +3902,11 @@ impl RushHushApp {
                 Task::none()
             }
             Message::StartGameLanTun => {
+                if !self.plugin_host.has_capability(CAP_MESH_EASYTIER) {
+                    self.game_msg =
+                        "EasyTier 插件未启用或不可用，请在设置 -> 插件管理中启用".to_string();
+                    return Task::none();
+                }
                 if let Some(t) = &self.game_ticket {
                     let settings = GameLanSettingsInput {
                         enabled: true,
@@ -2577,23 +3916,590 @@ impl RushHushApp {
                         subnet_proxies: t.subnet_proxies.clone(),
                     };
                     let merged = AppRuntime::merge_game_lan_ticket(&settings, t);
-                    match self.runtime.mesh_start(merged, true) {
-                        Ok(st) => {
-                            self.sidecar_status = st;
-                            self.game_msg = "已启动 EasyTier TUN 游戏联机".to_string();
-                        }
-                        Err(e) => {
-                            self.game_msg = e;
-                        }
+                    let base_cfg = AppRuntime::build_launch_config(&merged, true);
+                    let fallback_host = self
+                        .user
+                        .as_ref()
+                        .map(|u| u.display_name.as_str())
+                        .unwrap_or("");
+                    let launch_cfg = self
+                        .et_saved_cfg
+                        .apply_to_game_lan_config(base_cfg, fallback_host);
+                    let host = self.plugin_host.clone();
+                    self.game_msg = "正在通过插件启动 EasyTier 游戏联机...".to_string();
+                    return Task::perform(
+                        async move { host.easytier_start_game_lan(launch_cfg).await },
+                        Message::GameLanStatusUpdated,
+                    );
+                }
+                Task::none()
+            }
+            Message::StopGameLanTun => {
+                let host = self.plugin_host.clone();
+                Task::perform(
+                    async move { host.easytier_stop_game_lan().await },
+                    Message::GameLanStatusUpdated,
+                )
+            }
+            Message::ExportGameLanToml => {
+                if let Some(t) = &self.game_ticket {
+                    let base_cfg = AppRuntime::build_launch_config(t, true);
+                    let fallback_host = self
+                        .user
+                        .as_ref()
+                        .map(|u| u.display_name.as_str())
+                        .unwrap_or("");
+                    let launch_cfg = self
+                        .et_saved_cfg
+                        .apply_to_game_lan_config(base_cfg, fallback_host);
+                    let host = self.plugin_host.clone();
+                    return Task::perform(
+                        async move { host.easytier_export_toml(&launch_cfg).await },
+                        Message::GameLanTomlExported,
+                    );
+                }
+                Task::none()
+            }
+            Message::GameLanSubTabChanged(tab) => {
+                self.game_lan_tab = tab;
+                if tab == GameLanSubTab::Config {
+                    let host = self.plugin_host.clone();
+                    return Task::perform(
+                        async move { host.easytier_get_config().await },
+                        Message::EtConfigLoaded,
+                    );
+                }
+                Task::none()
+            }
+            Message::EtConfigLoaded(res) => {
+                if let Ok(cfg) = res {
+                    let dirty = self.et_draft_cfg != self.et_saved_cfg;
+                    self.et_saved_cfg = cfg.clone();
+                    if !dirty {
+                        self.et_draft_cfg = cfg;
+                        self.et_cfg_warnings = self.et_draft_cfg.validate().unwrap_or_default();
                     }
                 }
                 Task::none()
             }
-            Message::ExportGameLanToml => {
-                if let Some(t) = &self.game_ticket {
-                    self.game_toml = self.runtime.export_game_lan_toml(t, true);
-                    self.game_msg = "已生成 easytier.toml 预览".to_string();
+            Message::EtToggleSecNat => {
+                self.et_sec_nat_open = !self.et_sec_nat_open;
+                Task::none()
+            }
+            Message::EtToggleSecNic => {
+                self.et_sec_nic_open = !self.et_sec_nic_open;
+                Task::none()
+            }
+            Message::EtToggleSecTools => {
+                self.et_sec_tools_open = !self.et_sec_tools_open;
+                Task::none()
+            }
+            Message::EtHostnameChanged(v) => {
+                self.et_draft_cfg.hostname = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtIpModeChanged(mode) => {
+                self.et_draft_cfg.ip_mode = mode;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtStaticIpv4Changed(v) => {
+                self.et_draft_cfg.static_ipv4 = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtNewPeerChanged(v) => {
+                self.et_new_peer = v;
+                Task::none()
+            }
+            Message::EtAddPeer => {
+                let p = self.et_new_peer.trim().to_string();
+                if !p.is_empty() && !self.et_draft_cfg.extra_peers.contains(&p) {
+                    self.et_draft_cfg.extra_peers.push(p);
+                    self.et_new_peer.clear();
+                    self.refresh_et_cfg_validation();
                 }
+                Task::none()
+            }
+            Message::EtRemovePeer(idx) => {
+                if idx < self.et_draft_cfg.extra_peers.len() {
+                    self.et_draft_cfg.extra_peers.remove(idx);
+                    self.refresh_et_cfg_validation();
+                }
+                Task::none()
+            }
+            Message::EtUdpBroadcastToggled(v) => {
+                self.et_draft_cfg.enable_udp_broadcast_relay = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtLatencyFirstToggled(v) => {
+                self.et_draft_cfg.latency_first = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtKcpProxyToggled(v) => {
+                self.et_draft_cfg.enable_kcp_proxy = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtQuicProxyToggled(v) => {
+                self.et_draft_cfg.enable_quic_proxy = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtDisableKcpInputToggled(v) => {
+                self.et_draft_cfg.disable_kcp_input = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtDisableQuicInputToggled(v) => {
+                self.et_draft_cfg.disable_quic_input = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtDefaultProtocolChanged(v) => {
+                self.et_draft_cfg.default_protocol = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtCompressionChanged(v) => {
+                self.et_draft_cfg.compression = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtDisableP2pToggled(v) => {
+                self.et_draft_cfg.disable_p2p = v;
+                if v {
+                    self.et_draft_cfg.p2p_only = false;
+                }
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtP2pOnlyToggled(v) => {
+                self.et_draft_cfg.p2p_only = v;
+                if v {
+                    self.et_draft_cfg.disable_p2p = false;
+                }
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtDisableUdpHpToggled(v) => {
+                self.et_draft_cfg.disable_udp_hole_punching = v;
+                Task::none()
+            }
+            Message::EtDisableTcpHpToggled(v) => {
+                self.et_draft_cfg.disable_tcp_hole_punching = v;
+                Task::none()
+            }
+            Message::EtDisableSymHpToggled(v) => {
+                self.et_draft_cfg.disable_sym_hole_punching = v;
+                Task::none()
+            }
+            Message::EtDisableUpnpToggled(v) => {
+                self.et_draft_cfg.disable_upnp = v;
+                Task::none()
+            }
+            Message::EtDisableIpv6Toggled(v) => {
+                self.et_draft_cfg.disable_ipv6 = v;
+                Task::none()
+            }
+            Message::EtDisableEncryptionToggled(v) => {
+                self.et_draft_cfg.disable_encryption = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtEncryptionAlgChanged(v) => {
+                self.et_draft_cfg.encryption_algorithm = v;
+                Task::none()
+            }
+            Message::EtNoTunToggled(v) => {
+                self.et_draft_cfg.no_tun = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtDevNameChanged(v) => {
+                self.et_draft_cfg.dev_name = v;
+                Task::none()
+            }
+            Message::EtMtuChanged(v) => {
+                self.et_draft_cfg.mtu = v.clamp(1200, 1500);
+                Task::none()
+            }
+            Message::EtMultiThreadToggled(v) => {
+                self.et_draft_cfg.multi_thread = v;
+                Task::none()
+            }
+            Message::EtMultiThreadCountChanged(v) => {
+                self.et_draft_cfg.multi_thread_count = v.clamp(2, 16);
+                Task::none()
+            }
+            Message::EtSmoltcpToggled(v) => {
+                self.et_draft_cfg.use_smoltcp = v;
+                Task::none()
+            }
+            Message::EtBindDeviceToggled(v) => {
+                self.et_draft_cfg.bind_device = v;
+                Task::none()
+            }
+            Message::EtNoListenerToggled(v) => {
+                self.et_draft_cfg.no_listener = v;
+                Task::none()
+            }
+            Message::EtNewListenerChanged(v) => {
+                self.et_new_listener = v;
+                Task::none()
+            }
+            Message::EtAddListener => {
+                let l = self.et_new_listener.trim().to_string();
+                if !l.is_empty() && !self.et_draft_cfg.listeners.contains(&l) {
+                    self.et_draft_cfg.listeners.push(l);
+                    self.et_new_listener.clear();
+                }
+                Task::none()
+            }
+            Message::EtRemoveListener(idx) => {
+                if idx < self.et_draft_cfg.listeners.len() {
+                    self.et_draft_cfg.listeners.remove(idx);
+                }
+                Task::none()
+            }
+            Message::EtNewSubnetChanged(v) => {
+                self.et_new_subnet = v;
+                Task::none()
+            }
+            Message::EtAddSubnet => {
+                let s = self.et_new_subnet.trim().to_string();
+                if !s.is_empty() && !self.et_draft_cfg.extra_subnet_proxies.contains(&s) {
+                    self.et_draft_cfg.extra_subnet_proxies.push(s);
+                    self.et_new_subnet.clear();
+                }
+                Task::none()
+            }
+            Message::EtRemoveSubnet(idx) => {
+                if idx < self.et_draft_cfg.extra_subnet_proxies.len() {
+                    self.et_draft_cfg.extra_subnet_proxies.remove(idx);
+                }
+                Task::none()
+            }
+            Message::EtNewPfProtoChanged(v) => {
+                self.et_new_pf_proto = v;
+                Task::none()
+            }
+            Message::EtNewPfLocalChanged(v) => {
+                self.et_new_pf_local = v;
+                Task::none()
+            }
+            Message::EtNewPfRemoteChanged(v) => {
+                self.et_new_pf_remote = v;
+                Task::none()
+            }
+            Message::EtAddPortForward => {
+                let local = self.et_new_pf_local.trim().to_string();
+                let remote = self.et_new_pf_remote.trim().to_string();
+                if !local.is_empty() && !remote.is_empty() {
+                    let proto = if self.et_new_pf_proto.eq_ignore_ascii_case("tcp") {
+                        "tcp"
+                    } else {
+                        "udp"
+                    };
+                    let pf = PortForward {
+                        proto: proto.to_string(),
+                        local_addr: local,
+                        remote_addr: remote,
+                    };
+                    if !self.et_draft_cfg.extra_port_forwards.contains(&pf) {
+                        self.et_draft_cfg.extra_port_forwards.push(pf);
+                    }
+                    self.et_new_pf_local.clear();
+                    self.et_new_pf_remote.clear();
+                    self.refresh_et_cfg_validation();
+                }
+                Task::none()
+            }
+            Message::EtRemovePortForward(idx) => {
+                if idx < self.et_draft_cfg.extra_port_forwards.len() {
+                    self.et_draft_cfg.extra_port_forwards.remove(idx);
+                }
+                Task::none()
+            }
+            Message::EtSocks5PortChanged(v) => {
+                let trimmed = v.trim();
+                self.et_draft_cfg.socks5_port = if trimmed.is_empty() {
+                    None
+                } else {
+                    trimmed.parse::<u16>().ok().filter(|&p| p > 0)
+                };
+                Task::none()
+            }
+            Message::EtAcceptDnsToggled(v) => {
+                self.et_draft_cfg.accept_dns = v;
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtCustomBinaryChanged(v) => {
+                self.et_draft_cfg.custom_binary_path = v;
+                Task::none()
+            }
+            Message::EtPickCustomBinary => Task::perform(
+                async move {
+                    let file = rfd::AsyncFileDialog::new()
+                        .set_title("选择 easytier-core 可执行文件")
+                        .pick_file()
+                        .await;
+                    file.map(|f| f.path().to_path_buf())
+                },
+                Message::EtCustomBinaryPicked,
+            ),
+            Message::EtCustomBinaryPicked(Some(path)) => {
+                self.et_draft_cfg.custom_binary_path = path.display().to_string();
+                Task::none()
+            }
+            Message::EtCustomBinaryPicked(None) => Task::none(),
+            Message::EtLogLevelChanged(v) => {
+                self.et_draft_cfg.console_log_level = v;
+                Task::none()
+            }
+            Message::EtPreviewCliArgs => {
+                let fallback_host = self
+                    .user
+                    .as_ref()
+                    .map(|u| u.display_name.as_str())
+                    .unwrap_or("");
+                let base_cfg = if let Some(t) = &self.game_ticket {
+                    AppRuntime::build_launch_config(t, true)
+                } else {
+                    rushhush_desktop_core::sidecar::MeshLaunchConfig {
+                        network_name: "<当前频道隔离网>".to_string(),
+                        network_secret: "hidden-secret".to_string(),
+                        virtual_ipv4: "10.144.20.x/24".to_string(),
+                        private_mode: true,
+                        enable_tun: true,
+                        ..Default::default()
+                    }
+                };
+                let merged = self
+                    .et_draft_cfg
+                    .apply_to_game_lan_config(base_cfg, fallback_host);
+                self.et_cli_preview = merged.to_redacted_cli_preview();
+                self.game_toml = merged.to_toml();
+                Task::none()
+            }
+            Message::EtDiscardConfig => {
+                self.et_draft_cfg = self.et_saved_cfg.clone();
+                self.refresh_et_cfg_validation();
+                Task::none()
+            }
+            Message::EtSaveConfig { restart } => {
+                let mut draft = self.et_draft_cfg.clone();
+                draft.sanitize();
+                if let Err(err) = draft.validate() {
+                    self.et_cfg_error = Some(err);
+                    return Task::none();
+                }
+                self.et_cfg_error = None;
+                self.et_restart_after_save = restart;
+                let host = self.plugin_host.clone();
+                Task::perform(
+                    async move { host.easytier_set_config(draft).await },
+                    Message::EtConfigSaved,
+                )
+            }
+            Message::EtConfigSaved(res) => match res {
+                Ok((saved, warnings)) => {
+                    self.et_saved_cfg = saved.clone();
+                    self.et_draft_cfg = saved;
+                    self.et_cfg_warnings = warnings;
+                    self.et_cfg_error = None;
+                    let restart = self.et_restart_after_save;
+                    self.et_restart_after_save = false;
+                    self.notice = Some("已保存 EasyTier 配置".to_string());
+                    if restart && self.easytier_status.game_lan.running {
+                        if let Some(t) = &self.game_ticket {
+                            let settings = GameLanSettingsInput {
+                                enabled: true,
+                                mtu: t.mtu,
+                                kcp_proxy: t.kcp_proxy,
+                                latency_first: t.latency_first,
+                                subnet_proxies: t.subnet_proxies.clone(),
+                            };
+                            let merged = AppRuntime::merge_game_lan_ticket(&settings, t);
+                            let base_cfg = AppRuntime::build_launch_config(&merged, true);
+                            let fallback_host = self
+                                .user
+                                .as_ref()
+                                .map(|u| u.display_name.as_str())
+                                .unwrap_or("");
+                            let launch_cfg = self
+                                .et_saved_cfg
+                                .apply_to_game_lan_config(base_cfg, fallback_host);
+                            let host = self.plugin_host.clone();
+                            return Task::perform(
+                                async move { host.easytier_start_game_lan(launch_cfg).await },
+                                Message::GameLanStatusUpdated,
+                            );
+                        }
+                    }
+                    self.refresh_easytier_task()
+                }
+                Err(err) => {
+                    self.et_restart_after_save = false;
+                    self.et_cfg_error = Some(err);
+                    Task::none()
+                }
+            },
+            Message::EtResetConfig => {
+                let host = self.plugin_host.clone();
+                Task::perform(
+                    async move { host.easytier_reset_config().await },
+                    Message::EtConfigResetDone,
+                )
+            }
+            Message::EtConfigResetDone(res) => match res {
+                Ok(def) => {
+                    self.et_saved_cfg = def.clone();
+                    self.et_draft_cfg = def;
+                    self.et_cfg_error = None;
+                    self.et_cfg_warnings = self.et_draft_cfg.validate().unwrap_or_default();
+                    self.notice = Some("已恢复默认 EasyTier 配置".to_string());
+                    self.refresh_easytier_task()
+                }
+                Err(err) => {
+                    self.et_cfg_error = Some(err);
+                    Task::none()
+                }
+            },
+            Message::ToggleVoiceLogs => {
+                self.show_voice_logs = !self.show_voice_logs;
+                Task::none()
+            }
+            Message::ToggleGameLanLogs => {
+                self.show_game_lan_logs = !self.show_game_lan_logs;
+                Task::none()
+            }
+            Message::TogglePluginEnabled(plugin_id, enable) => {
+                if enable {
+                    self.disabled_plugins.retain(|p| p != &plugin_id);
+                    self.persist_config();
+                    self.plugin_host.enable_plugin(&plugin_id);
+                    self.notice = Some(format!("已启用插件 {plugin_id}"));
+                } else {
+                    if !self.disabled_plugins.contains(&plugin_id) {
+                        self.disabled_plugins.push(plugin_id.clone());
+                    }
+                    self.persist_config();
+                    self.plugin_ui_drafts.clear_plugin(&plugin_id);
+                    self.plugin_host.disable_plugin(&plugin_id);
+                    self.notice = Some(format!("已停用插件 {plugin_id}"));
+                }
+                self.plugin_snapshots = self.plugin_host.snapshots();
+                self.easytier_status = self.plugin_host.easytier_cached_status();
+                let tasks = self.handle_host_events();
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
+            }
+            Message::ReloadPlugin(plugin_id) => {
+                self.plugin_ui_drafts.clear_plugin(&plugin_id);
+                self.plugin_host.reload_plugin(&plugin_id);
+                self.plugin_snapshots = self.plugin_host.snapshots();
+                self.easytier_status = self.plugin_host.easytier_cached_status();
+                self.notice = Some(format!("正在重载插件 {plugin_id}..."));
+                let tasks = self.handle_host_events();
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
+            }
+            Message::PluginUiButton {
+                plugin_id,
+                slot,
+                control_id,
+            } => {
+                self.plugin_host.send_ui_action(
+                    &plugin_id,
+                    slot,
+                    &control_id,
+                    "click",
+                    serde_json::Value::Null,
+                );
+                let tasks = self.handle_host_events();
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
+            }
+            Message::PluginUiToggle {
+                plugin_id,
+                slot,
+                control_id,
+                value,
+            } => {
+                self.plugin_ui_drafts
+                    .set_toggle(&plugin_id, slot, &control_id, value);
+                self.plugin_host.send_ui_action(
+                    &plugin_id,
+                    slot,
+                    &control_id,
+                    "change",
+                    serde_json::Value::Bool(value),
+                );
+                Task::none()
+            }
+            Message::PluginUiSlider {
+                plugin_id,
+                slot,
+                control_id,
+                value,
+            } => {
+                self.plugin_ui_drafts
+                    .set_slider(&plugin_id, slot, &control_id, value);
+                self.plugin_host.send_ui_action(
+                    &plugin_id,
+                    slot,
+                    &control_id,
+                    "change",
+                    serde_json::json!(value),
+                );
+                Task::none()
+            }
+            Message::PluginUiSelect {
+                plugin_id,
+                slot,
+                control_id,
+                value,
+            } => {
+                self.plugin_ui_drafts
+                    .set_select(&plugin_id, slot, &control_id, &value);
+                self.plugin_host.send_ui_action(
+                    &plugin_id,
+                    slot,
+                    &control_id,
+                    "change",
+                    serde_json::Value::String(value),
+                );
+                Task::none()
+            }
+            Message::PluginUiText {
+                plugin_id,
+                slot,
+                control_id,
+                value,
+            } => {
+                self.plugin_ui_drafts
+                    .set_text(&plugin_id, slot, &control_id, &value);
+                self.plugin_host.send_ui_action(
+                    &plugin_id,
+                    slot,
+                    &control_id,
+                    "change",
+                    serde_json::Value::String(value),
+                );
                 Task::none()
             }
 
@@ -3502,14 +5408,16 @@ impl RushHushApp {
                         if self.active_channel_id.as_deref() == Some(ch_id.as_str()) {
                             self.active_channel_id = self.channels.first().map(|c| c.id.clone());
                         }
+                        let mut teardown_task = Task::none();
                         if self.joined_voice_id.as_deref() == Some(ch_id.as_str()) {
-                            self.teardown_voice_media();
+                            teardown_task = self.teardown_voice_media();
                             self.joined_voice_id = None;
                             if !self.native_test_on {
                                 self.native_metrics = self.runtime.native_audio_stop();
                             }
                         }
                         self.notice = Some("已删除频道。".to_string());
+                        return teardown_task;
                     }
                     Err(e) => self.edit_ch_error = Some(e),
                 }
@@ -3544,6 +5452,7 @@ impl RushHushApp {
                         ch_id,
                         self.privacy_relay_only,
                         Some(pw),
+                        self.plugin_host.active_capabilities(),
                     ),
                     Message::VoiceJoined,
                 )
@@ -3670,6 +5579,40 @@ impl RushHushApp {
                         iced::Color::from_rgba(1.0, 1.0, 1.0, 0.08 * opacity),
                         6.0,
                     )),
+            );
+        }
+
+        let mut overlay_badge_items: Vec<Element<'_, Message>> = Vec::new();
+        for snap in &self.plugin_snapshots {
+            if let Some(nodes) = snap.ui_specs.get(&PluginSlot::OverlayBadge) {
+                if !nodes.is_empty() {
+                    overlay_badge_items.push(self.render_plugin_nodes(
+                        &snap.id,
+                        PluginSlot::OverlayBadge,
+                        nodes,
+                        true,
+                    ));
+                }
+            }
+        }
+        if !overlay_badge_items.is_empty() {
+            let badge_bg =
+                iced::Color::from_rgba(0.0, 0.0, 0.0, (0.45 * opacity).clamp(0.12, 0.80));
+            root_col = root_col.push(
+                container(
+                    row(overlay_badge_items)
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .height(overlay::OVERLAY_BADGE_ROW_H)
+                .padding([0, 8])
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .style(th::box_style(
+                    badge_bg,
+                    iced::Color::from_rgba(1.0, 1.0, 1.0, 0.06 * opacity),
+                    5.0,
+                )),
             );
         }
 
@@ -4001,7 +5944,7 @@ impl RushHushApp {
                 ]
                 .spacing(6),
                 container("").height(Length::Fill),
-                text("Pure Rust iced 0.14 + cpal + DeepFilterNet3 + EasyTier Sidecar (LGPL-3.0)")
+                text("Pure Rust iced 0.14 + cpal + DeepFilterNet3 + EasyTier Plugin (LGPL-3.0)")
                     .size(11)
                     .color(th::TEXT_MUTED),
             ]
@@ -4634,34 +6577,42 @@ impl RushHushApp {
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
-                row![
-                    button(
-                        container(
-                            text(if self.native_test_on {
-                                "停止测试"
-                            } else {
-                                "音频测试"
-                            })
-                            .size(11)
-                        )
-                        .width(Length::Fill)
-                        .align_x(Alignment::Center)
-                    )
-                    .padding([5, 4])
-                    .width(Length::Fill)
-                    .style(th::btn_secondary(self.native_test_on))
-                    .on_press(Message::ToggleNativeLoopback),
-                    button(
-                        container(text("局域网联机").size(11))
+                {
+                    let mut dock_row = row![
+                        button(
+                            container(
+                                text(if self.native_test_on {
+                                    "停止测试"
+                                } else {
+                                    "音频测试"
+                                })
+                                .size(11)
+                            )
                             .width(Length::Fill)
                             .align_x(Alignment::Center)
-                    )
-                    .padding([5, 4])
-                    .width(Length::Fill)
-                    .style(th::btn_secondary(self.center_tab == CenterTab::GameLan))
-                    .on_press(Message::CenterTabChanged(CenterTab::GameLan)),
-                ]
-                .spacing(6),
+                        )
+                        .padding([5, 4])
+                        .width(Length::Fill)
+                        .style(th::btn_secondary(self.native_test_on))
+                        .on_press(Message::ToggleNativeLoopback),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+
+                    for snap in &self.plugin_snapshots {
+                        if let Some(nodes) = snap.ui_specs.get(&PluginSlot::VoiceDockAction) {
+                            if !nodes.is_empty() {
+                                dock_row = dock_row.push(self.render_plugin_nodes(
+                                    &snap.id,
+                                    PluginSlot::VoiceDockAction,
+                                    nodes,
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                    dock_row
+                },
                 container("")
                     .width(Length::Fill)
                     .height(1)
@@ -7287,8 +9238,12 @@ impl RushHushApp {
                         text(my_name).size(14).color(th::TEXT_PRIMARY),
                         text("Desktop · Native Rust").size(11).color(th::TEXT_MUTED),
                         text(format!(
-                            "虚拟 IP: {}",
-                            self.sidecar_status.virtual_ipv4.as_deref().unwrap_or("—")
+                            "语音虚拟 IP: {}",
+                            self.easytier_status
+                                .voice
+                                .virtual_ipv4
+                                .as_deref()
+                                .unwrap_or("—")
                         ))
                         .size(11)
                         .font(th::MONO_FONT)
@@ -7431,90 +9386,262 @@ impl RushHushApp {
                 .width(Length::Fill)
                 .style(th::card_style(th::BORDER_SUBTLE));
 
-                let mesh_card = container(
-                    column![
-                        row![
-                            text("EasyTier Mesh 实时状态")
-                                .size(15)
-                                .color(th::TEXT_PRIMARY),
-                            container("").width(Length::Fill),
-                            pill(
-                                if self.sidecar_status.running {
-                                    "Sidecar 运行中"
-                                } else {
-                                    "未启动"
-                                },
-                                if self.sidecar_status.running {
-                                    th::STATUS_P2P_SOFT
-                                } else {
-                                    th::BG_ELEVATED
-                                },
-                                if self.sidecar_status.running {
-                                    th::STATUS_P2P
-                                } else {
-                                    th::TEXT_MUTED
-                                },
-                            ),
-                        ]
-                        .align_y(Alignment::Center),
-                        text(format!(
-                            "隔离网络：{}",
-                            self.sidecar_status
-                                .active_network
-                                .as_deref()
-                                .unwrap_or("—")
-                        ))
-                        .size(12)
-                        .color(th::TEXT_SECONDARY),
-                        text(format!(
-                            "本机虚拟 IP：{}",
-                            self.sidecar_status.virtual_ipv4.as_deref().unwrap_or("—")
-                        ))
-                        .size(12)
-                        .font(th::MONO_FONT)
-                        .color(th::TEXT_SECONDARY),
-                        text(format!(
-                            "Sidecar 路径：{}（{}）",
-                            self.sidecar_status.sidecar_path,
-                            if self.sidecar_status.sidecar_available {
-                                "已就绪"
+                let has_easytier_cap = self.plugin_host.has_capability(CAP_MESH_EASYTIER);
+                let backend_label = match self.easytier_status.backend.as_str() {
+                    "external" => "external (独立插件进程)",
+                    "builtin" => "builtin (内建兜底)",
+                    _ => "unavailable (不可用)",
+                };
+                let (backend_bg, backend_fg) = match self.easytier_status.backend.as_str() {
+                    "external" => (th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                    "builtin" => (th::STATUS_RELAY_SOFT, th::STATUS_RELAY),
+                    _ => (th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                };
+
+                let mut mesh_col = column![
+                    row![
+                        text("EasyTier Mesh 双会话状态")
+                            .size(15)
+                            .color(th::TEXT_PRIMARY),
+                        container("").width(Length::Fill),
+                        pill(backend_label, backend_bg, backend_fg),
+                    ]
+                    .align_y(Alignment::Center),
+                    text(format!(
+                        "easytier-core 路径：{}（{}）",
+                        if self.easytier_status.easytier_path.is_empty() {
+                            "—"
+                        } else {
+                            self.easytier_status.easytier_path.as_str()
+                        },
+                        if self.easytier_status.easytier_available {
+                            "已就绪"
+                        } else {
+                            "未找到"
+                        }
+                    ))
+                    .size(11)
+                    .color(th::TEXT_MUTED),
+                ]
+                .spacing(10);
+
+                if !has_easytier_cap {
+                    mesh_col = mesh_col.push(
+                        container(
+                            row![
+                                text("EasyTier 插件当前未启用或不可用，语音已自动使用 SFU 中转。")
+                                    .size(12)
+                                    .color(th::STATUS_RELAY),
+                                container("").width(Length::Fill),
+                                button(text("前往插件管理").size(11))
+                                    .padding([5, 10])
+                                    .style(th::btn_secondary(false))
+                                    .on_press(Message::OpenPluginsSettings),
+                            ]
+                            .align_y(Alignment::Center)
+                            .spacing(8),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 8.0)),
+                    );
+                }
+
+                // Voice (--no-tun) session box
+                let mut voice_box_col = column![
+                    row![
+                        text("语音会话 (--no-tun)")
+                            .size(13)
+                            .color(th::TEXT_PRIMARY),
+                        container("").width(Length::Fill),
+                        pill(
+                            if self.easytier_status.voice.running {
+                                "运行中"
                             } else {
-                                "未找到"
-                            }
-                        ))
-                        .size(12)
-                        .color(th::TEXT_SECONDARY),
-                        text(format!(
-                            "TUN 模式：{}",
-                            if self.sidecar_status.enable_tun {
-                                "已开启（游戏联机）"
+                                "空闲"
+                            },
+                            if self.easytier_status.voice.running {
+                                th::STATUS_P2P_SOFT
                             } else {
-                                "关闭（纯用户态语音）"
-                            }
-                        ))
-                        .size(12)
-                        .color(th::TEXT_SECONDARY),
+                                th::BG_ELEVATED
+                            },
+                            if self.easytier_status.voice.running {
+                                th::STATUS_P2P
+                            } else {
+                                th::TEXT_MUTED
+                            },
+                        ),
+                    ]
+                    .align_y(Alignment::Center),
+                    text(format!(
+                        "网络：{} · 虚拟 IP：{} · PID：{}",
+                        self.easytier_status
+                            .voice
+                            .active_network
+                            .as_deref()
+                            .unwrap_or("—"),
+                        self.easytier_status
+                            .voice
+                            .virtual_ipv4
+                            .as_deref()
+                            .unwrap_or("—"),
+                        self.easytier_status
+                            .voice
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "—".to_string())
+                    ))
+                    .size(11)
+                    .font(th::MONO_FONT)
+                    .color(th::TEXT_SECONDARY),
+                    row![
+                        button(text(if self.show_voice_logs { "隐藏日志" } else { "查看日志" }).size(11))
+                            .padding([4, 10])
+                            .style(th::btn_secondary(self.show_voice_logs))
+                            .on_press(Message::ToggleVoiceLogs),
+                        button(text("停止语音 Mesh").size(11))
+                            .padding([4, 10])
+                            .style(th::btn_danger)
+                            .on_press_maybe(if self.easytier_status.voice.running {
+                                Some(Message::StopSidecar)
+                            } else {
+                                None
+                            }),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(6);
+
+                if self.show_voice_logs {
+                    let logs_text = if self.easytier_status.voice.recent_logs.is_empty() {
+                        "暂无日志输出".to_string()
+                    } else {
+                        self.easytier_status.voice.recent_logs.join("\n")
+                    };
+                    voice_box_col = voice_box_col.push(
+                        container(
+                            text(logs_text)
+                                .size(10)
+                                .font(th::MONO_FONT)
+                                .color(th::TEXT_MUTED),
+                        )
+                        .padding(8)
+                        .width(Length::Fill)
+                        .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0)),
+                    );
+                }
+
+                // Game LAN (TUN) session box
+                let mut lan_box_col = column![
+                    row![
+                        text("游戏局域网会话 (TUN)")
+                            .size(13)
+                            .color(th::TEXT_PRIMARY),
+                        container("").width(Length::Fill),
+                        pill(
+                            if self.easytier_status.game_lan.running {
+                                "运行中"
+                            } else {
+                                "空闲"
+                            },
+                            if self.easytier_status.game_lan.running {
+                                th::STATUS_P2P_SOFT
+                            } else {
+                                th::BG_ELEVATED
+                            },
+                            if self.easytier_status.game_lan.running {
+                                th::STATUS_P2P
+                            } else {
+                                th::TEXT_MUTED
+                            },
+                        ),
+                    ]
+                    .align_y(Alignment::Center),
+                    text(format!(
+                        "网络：{} · 虚拟 IP：{} · PID：{}",
+                        self.easytier_status
+                            .game_lan
+                            .active_network
+                            .as_deref()
+                            .unwrap_or("—"),
+                        self.easytier_status
+                            .game_lan
+                            .virtual_ipv4
+                            .as_deref()
+                            .unwrap_or("—"),
+                        self.easytier_status
+                            .game_lan
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "—".to_string())
+                    ))
+                    .size(11)
+                    .font(th::MONO_FONT)
+                    .color(th::TEXT_SECONDARY),
+                    row![
+                        button(text(if self.show_game_lan_logs { "隐藏日志" } else { "查看日志" }).size(11))
+                            .padding([4, 10])
+                            .style(th::btn_secondary(self.show_game_lan_logs))
+                            .on_press(Message::ToggleGameLanLogs),
+                        button(text("停止游戏联机 TUN").size(11))
+                            .padding([4, 10])
+                            .style(th::btn_danger)
+                            .on_press_maybe(if self.easytier_status.game_lan.running {
+                                Some(Message::StopGameLanTun)
+                            } else {
+                                None
+                            }),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(6);
+
+                if self.show_game_lan_logs {
+                    let logs_text = if self.easytier_status.game_lan.recent_logs.is_empty() {
+                        "暂无日志输出".to_string()
+                    } else {
+                        self.easytier_status.game_lan.recent_logs.join("\n")
+                    };
+                    lan_box_col = lan_box_col.push(
+                        container(
+                            text(logs_text)
+                                .size(10)
+                                .font(th::MONO_FONT)
+                                .color(th::TEXT_MUTED),
+                        )
+                        .padding(8)
+                        .width(Length::Fill)
+                        .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0)),
+                    );
+                }
+
+                mesh_col = mesh_col
+                    .push(
+                        container(voice_box_col)
+                            .padding(12)
+                            .width(Length::Fill)
+                            .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+                    )
+                    .push(
+                        container(lan_box_col)
+                            .padding(12)
+                            .width(Length::Fill)
+                            .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+                    )
+                    .push(
                         row![
-                            button(text("刷新状态").size(12))
+                            button(text("刷新双会话状态").size(12))
                                 .padding([7, 14])
                                 .style(th::btn_secondary(false))
                                 .on_press(Message::RefreshSidecar),
-                            button(text("停止 Sidecar").size(12))
-                                .padding([7, 14])
-                                .style(th::btn_danger)
-                                .on_press_maybe(if self.sidecar_status.running {
-                                    Some(Message::StopSidecar)
-                                } else {
-                                    None
-                                }),
                         ]
                         .spacing(8),
-                    ]
-                    .spacing(8),
-                )
-                .padding(18)
-                .width(Length::Fill)
-                .style(th::card_style(th::BORDER_SUBTLE));
+                    );
+
+                let mesh_card = container(mesh_col)
+                    .padding(18)
+                    .width(Length::Fill)
+                    .style(th::card_style(th::BORDER_SUBTLE));
 
                 let dsp_card = container(
                     column![
@@ -7576,97 +9703,319 @@ impl RushHushApp {
             }
 
             CenterTab::GameLan => {
-                let mut gl_col = column![
-                    row![
-                        column![
-                            text("游戏局域网联机（EasyTier TUN）")
-                                .size(15)
-                                .color(th::TEXT_PRIMARY),
-                            text("按当前语音频道自动隔离虚拟网，仅桌面 / 移动端开放。")
-                                .size(12)
-                                .color(th::TEXT_SECONDARY),
-                        ]
-                        .spacing(3),
-                        container("").width(Length::Fill),
-                        button(text("获取当前频道联机票据").size(12))
-                            .padding([8, 14])
-                            .style(th::btn_p2p)
-                            .on_press(Message::JoinGameLan),
-                    ]
-                    .align_y(Alignment::Center),
+                let sub_bar = row![
+                    button(text("联机控制台").size(12))
+                        .padding([7, 14])
+                        .style(th::btn_secondary(self.game_lan_tab == GameLanSubTab::Console))
+                        .on_press(Message::GameLanSubTabChanged(GameLanSubTab::Console)),
+                    button(text("EasyTier 配置").size(12))
+                        .padding([7, 14])
+                        .style(th::btn_secondary(self.game_lan_tab == GameLanSubTab::Config))
+                        .on_press(Message::GameLanSubTabChanged(GameLanSubTab::Config)),
+                    container("").width(Length::Fill),
+                    pill("房间隔离网与当前频道一致", th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
                 ]
-                .spacing(12);
+                .spacing(8)
+                .align_y(Alignment::Center);
 
-                if !self.game_msg.is_empty() {
-                    gl_col = gl_col.push(
-                        container(text(&self.game_msg).size(12).color(th::ACCENT_SFU))
-                            .padding(10)
-                            .width(Length::Fill)
-                            .style(th::box_style(th::ACCENT_SFU_SOFT, th::ACCENT_SFU, 8.0)),
+                if self.game_lan_tab == GameLanSubTab::Config {
+                    body = body.push(
+                        scrollable(
+                            container(column![sub_bar, self.view_easytier_config_tab()].spacing(14))
+                                .padding(20),
+                        )
+                        .height(Length::Fill),
                     );
-                }
+                } else {
+                    let has_easytier_cap = self.plugin_host.has_capability(CAP_MESH_EASYTIER);
+                    let backend_label = match self.easytier_status.backend.as_str() {
+                        "external" => "external",
+                        "builtin" => "builtin",
+                        _ => "unavailable",
+                    };
+                    let (b_bg, b_fg) = match self.easytier_status.backend.as_str() {
+                        "external" => (th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                        "builtin" => (th::STATUS_RELAY_SOFT, th::STATUS_RELAY),
+                        _ => (th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                    };
 
-                if let Some(t) = &self.game_ticket {
-                    gl_col = gl_col.push(
-                        container(
+                    let mut gl_col = column![
+                        row![
                             column![
-                                text(format!("networkName: {}", t.network_name))
-                                    .size(12)
-                                    .font(th::MONO_FONT)
-                                    .color(th::TEXT_SECONDARY),
-                                text(format!("virtualIpv4: {}", t.virtual_ipv4))
-                                    .size(12)
-                                    .font(th::MONO_FONT)
-                                    .color(th::TEXT_SECONDARY),
-                                text(format!("kcpProxy: {} | mtu: {}", t.kcp_proxy, t.mtu))
-                                    .size(12)
-                                    .font(th::MONO_FONT)
-                                    .color(th::TEXT_SECONDARY),
                                 row![
-                                    button(text("启动联机 TUN").size(12))
-                                        .padding([7, 14])
-                                        .style(th::btn_p2p)
-                                        .on_press(Message::StartGameLanTun),
-                                    button(text("预览 easytier.toml").size(12))
-                                        .padding([7, 14])
-                                        .style(th::btn_secondary(false))
-                                        .on_press(Message::ExportGameLanToml),
+                                    text("游戏局域网联机（EasyTier TUN）")
+                                        .size(15)
+                                        .color(th::TEXT_PRIMARY),
+                                    pill(format!("backend: {backend_label}"), b_bg, b_fg),
                                 ]
-                                .spacing(8),
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                                text("按当前语音频道自动隔离虚拟网，与语音 --no-tun 会话独立运行。")
+                                    .size(12)
+                                    .color(th::TEXT_SECONDARY),
                             ]
-                            .spacing(6),
-                        )
-                        .padding(14)
-                        .width(Length::Fill)
-                        .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 8.0)),
-                    );
-                }
+                            .spacing(3),
+                            container("").width(Length::Fill),
+                            button(text("获取当前频道联机票据").size(12))
+                                .padding([8, 14])
+                                .style(th::btn_p2p)
+                                .on_press_maybe(if has_easytier_cap {
+                                    Some(Message::JoinGameLan)
+                                } else {
+                                    None
+                                }),
+                        ]
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(12);
 
-                if !self.game_toml.is_empty() {
+                    if !has_easytier_cap {
+                        gl_col = gl_col.push(
+                            container(
+                                row![
+                                    column![
+                                        text("EasyTier 插件当前未启用或不可用")
+                                            .size(13)
+                                            .color(th::STATUS_RELAY),
+                                        text("游戏局域网联机功能需要 rushhush.easytier 插件提供 mesh.easytier 能力。语音通话已自动回落至 SFU 中转。")
+                                            .size(11)
+                                            .color(th::TEXT_SECONDARY),
+                                    ]
+                                    .spacing(3),
+                                    container("").width(Length::Fill),
+                                    button(text("前往插件管理").size(12))
+                                        .padding([7, 14])
+                                        .style(th::btn_primary)
+                                        .on_press(Message::OpenPluginsSettings),
+                                ]
+                                .spacing(10)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding(14)
+                            .width(Length::Fill)
+                            .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 8.0)),
+                        );
+                    }
+
+                    // Dual-session live summary
+                    let mut status_row_col = column![
+                        row![
+                            pill(
+                                if self.easytier_status.voice.running {
+                                    "语音 Mesh: 运行中"
+                                } else {
+                                    "语音 Mesh: 空闲"
+                                },
+                                if self.easytier_status.voice.running {
+                                    th::STATUS_P2P_SOFT
+                                } else {
+                                    th::BG_ELEVATED
+                                },
+                                if self.easytier_status.voice.running {
+                                    th::STATUS_P2P
+                                } else {
+                                    th::TEXT_MUTED
+                                },
+                            ),
+                            text(format!(
+                                "PID: {} · IP: {}",
+                                self.easytier_status
+                                    .voice
+                                    .pid
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_else(|| "—".to_string()),
+                                self.easytier_status
+                                    .voice
+                                    .virtual_ipv4
+                                    .as_deref()
+                                    .unwrap_or("—")
+                            ))
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::TEXT_MUTED),
+                            container("").width(Length::Fill),
+                            pill(
+                                if self.easytier_status.game_lan.running {
+                                    "游戏 TUN: 运行中"
+                                } else {
+                                    "游戏 TUN: 空闲"
+                                },
+                                if self.easytier_status.game_lan.running {
+                                    th::STATUS_P2P_SOFT
+                                } else {
+                                    th::BG_ELEVATED
+                                },
+                                if self.easytier_status.game_lan.running {
+                                    th::STATUS_P2P
+                                } else {
+                                    th::TEXT_MUTED
+                                },
+                            ),
+                            text(format!(
+                                "PID: {} · IP: {}",
+                                self.easytier_status
+                                    .game_lan
+                                    .pid
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_else(|| "—".to_string()),
+                                self.easytier_status
+                                    .game_lan
+                                    .virtual_ipv4
+                                    .as_deref()
+                                    .unwrap_or("—")
+                            ))
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::TEXT_MUTED),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        row![
+                            button(text("刷新状态").size(11))
+                                .padding([4, 10])
+                                .style(th::btn_secondary(false))
+                                .on_press(Message::RefreshSidecar),
+                            button(
+                                text(if self.show_game_lan_logs {
+                                    "隐藏 TUN 日志"
+                                } else {
+                                    "查看 TUN 日志"
+                                })
+                                .size(11),
+                            )
+                            .padding([4, 10])
+                            .style(th::btn_secondary(self.show_game_lan_logs))
+                            .on_press(Message::ToggleGameLanLogs),
+                            button(text("停止游戏联机 TUN").size(11))
+                                .padding([4, 10])
+                                .style(th::btn_danger)
+                                .on_press_maybe(if self.easytier_status.game_lan.running {
+                                    Some(Message::StopGameLanTun)
+                                } else {
+                                    None
+                                }),
+                        ]
+                        .spacing(8),
+                    ]
+                    .spacing(8);
+
+                    if self.show_game_lan_logs {
+                        let logs_text = if self.easytier_status.game_lan.recent_logs.is_empty() {
+                            "暂无 TUN 日志输出".to_string()
+                        } else {
+                            self.easytier_status.game_lan.recent_logs.join("\n")
+                        };
+                        status_row_col = status_row_col.push(
+                            container(
+                                text(logs_text)
+                                    .size(10)
+                                    .font(th::MONO_FONT)
+                                    .color(th::TEXT_MUTED),
+                            )
+                            .padding(8)
+                            .width(Length::Fill)
+                            .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0)),
+                        );
+                    }
+
                     gl_col = gl_col.push(
-                        container(
-                            text(&self.game_toml)
-                                .size(11)
-                                .font(th::MONO_FONT)
-                                .color(th::TEXT_PRIMARY),
-                        )
+                        container(status_row_col)
+                            .padding(12)
+                            .width(Length::Fill)
+                            .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+                    );
+
+                    if !self.game_msg.is_empty() {
+                        gl_col = gl_col.push(
+                            container(text(&self.game_msg).size(12).color(th::ACCENT_SFU))
+                                .padding(10)
+                                .width(Length::Fill)
+                                .style(th::box_style(th::ACCENT_SFU_SOFT, th::ACCENT_SFU, 8.0)),
+                        );
+                    }
+
+                    if let Some(t) = &self.game_ticket {
+                        gl_col = gl_col.push(
+                            container(
+                                column![
+                                    text(format!("networkName: {}", t.network_name))
+                                        .size(12)
+                                        .font(th::MONO_FONT)
+                                        .color(th::TEXT_SECONDARY),
+                                    text(format!("virtualIpv4: {}", t.virtual_ipv4))
+                                        .size(12)
+                                        .font(th::MONO_FONT)
+                                        .color(th::TEXT_SECONDARY),
+                                    text(format!("kcpProxy: {} | mtu: {}", t.kcp_proxy, t.mtu))
+                                        .size(12)
+                                        .font(th::MONO_FONT)
+                                        .color(th::TEXT_SECONDARY),
+                                    row![
+                                        button(text("启动联机 TUN").size(12))
+                                            .padding([7, 14])
+                                            .style(th::btn_p2p)
+                                            .on_press_maybe(if has_easytier_cap {
+                                                Some(Message::StartGameLanTun)
+                                            } else {
+                                                None
+                                            }),
+                                        button(text("停止联机 TUN").size(12))
+                                            .padding([7, 14])
+                                            .style(th::btn_danger)
+                                            .on_press_maybe(if self.easytier_status.game_lan.running {
+                                                Some(Message::StopGameLanTun)
+                                            } else {
+                                                None
+                                            }),
+                                        button(text("预览 easytier.toml").size(12))
+                                            .padding([7, 14])
+                                            .style(th::btn_secondary(false))
+                                            .on_press_maybe(if has_easytier_cap {
+                                                Some(Message::ExportGameLanToml)
+                                            } else {
+                                                None
+                                            }),
+                                    ]
+                                    .spacing(8),
+                                ]
+                                .spacing(6),
+                            )
+                            .padding(14)
+                            .width(Length::Fill)
+                            .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 8.0)),
+                        );
+                    }
+
+                    if !self.game_toml.is_empty() {
+                        gl_col = gl_col.push(
+                            container(
+                                text(&self.game_toml)
+                                    .size(11)
+                                    .font(th::MONO_FONT)
+                                    .color(th::TEXT_PRIMARY),
+                            )
                             .padding(12)
                             .width(Length::Fill)
                             .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 8.0)),
+                        );
+                    }
+
+                    body = body.push(
+                        scrollable(
+                            container(
+                                column![
+                                    sub_bar,
+                                    container(gl_col)
+                                        .padding(18)
+                                        .style(th::card_style(th::BORDER_SUBTLE)),
+                                ]
+                                .spacing(14),
+                            )
+                            .padding(20),
+                        )
+                        .height(Length::Fill),
                     );
                 }
-
-                body = body.push(
-                    scrollable(
-                        container(
-                            container(gl_col)
-                                .padding(18)
-                                .style(th::card_style(th::BORDER_SUBTLE)),
-                        )
-                        .padding(20),
-                    )
-                    .height(Length::Fill),
-                );
             }
 
             CenterTab::Settings => {
@@ -7689,6 +10038,13 @@ impl RushHushApp {
                             false
                         ))
                         .on_press(Message::SettingsTabChanged(SettingsTab::Overlay)),
+                    button(text("插件管理").size(12))
+                        .padding([7, 12])
+                        .style(th::btn_nav_tab(
+                            self.settings_tab == SettingsTab::Plugins,
+                            false
+                        ))
+                        .on_press(Message::SettingsTabChanged(SettingsTab::Plugins)),
                     button(text("服务器实例").size(12))
                         .padding([7, 12])
                         .style(th::btn_nav_tab(
@@ -8243,6 +10599,7 @@ impl RushHushApp {
                             .spacing(14)
                             .into()
                     }
+                    SettingsTab::Plugins => self.view_settings_plugins(),
                     SettingsTab::Servers => {
                         let mut srv_list = column![].spacing(6);
                         for s in &self.config.servers {
@@ -8351,13 +10708,13 @@ impl RushHushApp {
                                     pill("LGPL-3.0 隔离进程", th::STATUS_RELAY_SOFT, th::STATUS_RELAY),
                                 ]
                                 .align_y(Alignment::Center),
-                                text("1. RushHush Desktop 通过独立外部可执行文件（easytier-core / easytier-core.exe）以子进程 Sidecar 方式调用 EasyTier，不对其进行静态链接或代码合并。")
+                                text("1. RushHush Desktop 通过独立外部插件进程 rushhush-plugin-easytier（通过本机 IPC 管道通信）拉起 easytier-core / easytier-core.exe，不对其进行静态链接或代码合并。")
                                     .size(12)
                                     .color(th::TEXT_SECONDARY),
-                                text("2. 通信仅通过命令行参数、TOML 配置及本机回环 UDP 端口转发完成，满足 LGPL-3.0 对可替换独立组件的隔离要求。")
+                                text("2. 插件仅通过版本化二进制帧协议与主程序交互，语音 (--no-tun) 与游戏联机 (TUN) 双会话独立隔离，满足 LGPL-3.0 对可替换独立组件的隔离要求。")
                                     .size(12)
                                     .color(th::TEXT_SECONDARY),
-                                text("3. 用户可随时自行替换同目录下的 easytier-core 二进制文件，并可在 EasyTier 上游仓库获取其完整源代码与许可证文本。")
+                                text("3. 用户可在 plugins/rushhush.easytier/ 目录自行替换或停用该插件；停用后主程序自动回落至 SFU 中转且不影响基础语音通话。")
                                     .size(12)
                                     .color(th::TEXT_SECONDARY),
                             ]
@@ -8378,7 +10735,7 @@ impl RushHushApp {
                             ),
                             ("mousiki 0.2", "BSD-3 / MIT", "纯 Rust Opus 编解码（LowDelay/Audio）"),
                             ("webrtc 0.17", "MIT / Apache-2.0", "纯 Rust WebRTC SFU 协议栈"),
-                            ("EasyTier Core", "LGPL-3.0 (Sidecar)", "独立进程 P2P Mesh / 游戏局域网组网"),
+                            ("EasyTier Core", "LGPL-3.0 (Plugin)", "rushhush-plugin-easytier 独立进程 P2P Mesh / 游戏局域网"),
                         ];
                         let mut lic_col =
                             column![text("第三方开源组件与许可证").size(15).color(th::TEXT_PRIMARY)]
@@ -8551,6 +10908,501 @@ impl RushHushApp {
         mcol.into()
     }
 
+    fn view_settings_plugins(&self) -> Element<'_, Message> {
+        let caps = self.plugin_host.active_capabilities();
+        let mut cap_pills = row![text("当前激活能力：").size(11).color(th::TEXT_MUTED)].spacing(6);
+        for c in caps {
+            cap_pills = cap_pills.push(pill_mono(c, th::STATUS_P2P_SOFT, th::STATUS_P2P));
+        }
+
+        let header_card = container(
+            column![
+                row![
+                    column![
+                        text("插件管理（V1 Out-of-Process Host）")
+                            .size(15)
+                            .color(th::TEXT_PRIMARY),
+                        text("支持独立进程插件发现、SHA-256 校验、热启停与崩溃隔离。")
+                            .size(12)
+                            .color(th::TEXT_MUTED),
+                    ]
+                    .spacing(3),
+                    container("").width(Length::Fill),
+                    button(text("刷新状态").size(12))
+                        .padding([6, 12])
+                        .style(th::btn_secondary(false))
+                        .on_press(Message::RefreshSidecar),
+                ]
+                .align_y(Alignment::Center),
+                cap_pills,
+            ]
+            .spacing(8),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(th::card_style(th::BORDER_SUBTLE));
+
+        let mut list_col = column![header_card].spacing(12);
+
+        if self.plugin_snapshots.is_empty() {
+            list_col = list_col.push(
+                container(text("未发现任何插件。").size(12).color(th::TEXT_MUTED))
+                    .padding(16)
+                    .width(Length::Fill)
+                    .style(th::card_style(th::BORDER_SUBTLE)),
+            );
+            return list_col.into();
+        }
+
+        for snap in &self.plugin_snapshots {
+            let source_label = match snap.source {
+                PluginSource::UserDir => "用户目录",
+                PluginSource::BundledDir => "随包内置",
+                PluginSource::BuiltinFallback => "内建兜底",
+            };
+            let (state_label, state_bg, state_fg) = match &snap.state {
+                PluginRuntimeState::Running => ("运行中", th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                PluginRuntimeState::BuiltinActive => {
+                    ("内置兜底", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)
+                }
+                PluginRuntimeState::Starting => ("启动中", th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                PluginRuntimeState::Stopped => ("已停止", th::BG_ELEVATED, th::TEXT_MUTED),
+                PluginRuntimeState::Disabled => ("已停用", th::BG_ELEVATED, th::TEXT_MUTED),
+                PluginRuntimeState::Crashed(_) => {
+                    ("已崩溃", th::STATUS_DANGER_SOFT, th::STATUS_DANGER)
+                }
+            };
+
+            let mut badges = row![
+                pill(source_label, th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                pill(state_label, state_bg, state_fg),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            if snap.sha256_verified {
+                badges = badges.push(pill("SHA-256 已校验", th::STATUS_P2P_SOFT, th::STATUS_P2P));
+            }
+
+            let mut cap_row = row![text("能力：").size(11).color(th::TEXT_MUTED)].spacing(6);
+            if snap.capabilities.is_empty() {
+                cap_row = cap_row.push(text("无").size(11).color(th::TEXT_MUTED));
+            } else {
+                for c in &snap.capabilities {
+                    cap_row = cap_row.push(pill_mono(c, th::BG_INPUT, th::TEXT_SECONDARY));
+                }
+            }
+
+            let mut card_col = column![
+                row![
+                    column![
+                        row![
+                            text(&snap.name).size(14).color(th::TEXT_PRIMARY),
+                            text(format!("v{}", snap.version))
+                                .size(11)
+                                .font(th::MONO_FONT)
+                                .color(th::TEXT_MUTED),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(&snap.id)
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::TEXT_MUTED),
+                    ]
+                    .spacing(2),
+                    container("").width(Length::Fill),
+                    button(text(if snap.enabled { "停用" } else { "启用" }).size(12))
+                        .padding([6, 12])
+                        .style(if snap.enabled {
+                            th::btn_danger
+                        } else {
+                            th::btn_primary
+                        })
+                        .on_press(Message::TogglePluginEnabled(snap.id.clone(), !snap.enabled)),
+                    button(text("重载").size(12))
+                        .padding([6, 12])
+                        .style(th::btn_secondary(false))
+                        .on_press_maybe(if snap.enabled {
+                            Some(Message::ReloadPlugin(snap.id.clone()))
+                        } else {
+                            None
+                        }),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                badges,
+                cap_row,
+                text(format!("路径：{}", snap.plugin_dir.display()))
+                    .size(11)
+                    .font(th::MONO_FONT)
+                    .color(th::TEXT_MUTED),
+            ]
+            .spacing(8);
+
+            if let Some(err) = &snap.error {
+                card_col = card_col.push(
+                    container(text(format!("错误：{err}")).size(11).color(th::STATUS_DANGER))
+                        .padding(8)
+                        .width(Length::Fill)
+                        .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+                );
+            } else if let PluginRuntimeState::Crashed(err) = &snap.state {
+                card_col = card_col.push(
+                    container(text(format!("崩溃原因：{err}")).size(11).color(th::STATUS_DANGER))
+                        .padding(8)
+                        .width(Length::Fill)
+                        .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+                );
+            }
+
+            if matches!(
+                snap.state,
+                PluginRuntimeState::Running | PluginRuntimeState::BuiltinActive
+            ) {
+                if let Some(nodes) = snap.ui_specs.get(&PluginSlot::SettingsPluginPanel) {
+                    if !nodes.is_empty() {
+                        card_col = card_col.push(self.render_plugin_nodes(
+                            &snap.id,
+                            PluginSlot::SettingsPluginPanel,
+                            nodes,
+                            false,
+                        ));
+                    }
+                }
+            }
+
+            list_col = list_col.push(
+                container(card_col)
+                    .padding(16)
+                    .width(Length::Fill)
+                    .style(th::card_style(th::BORDER_SUBTLE)),
+            );
+        }
+
+        list_col.into()
+    }
+
+    fn render_plugin_nodes<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        slot: PluginSlot,
+        nodes: &'a [UiNode],
+        compact: bool,
+    ) -> Element<'a, Message> {
+        let gap = if compact { 4.0 } else { 8.0 };
+        if compact {
+            let mut r = row![].spacing(gap).align_y(Alignment::Center);
+            for node in nodes {
+                r = r.push(self.render_plugin_node(plugin_id, slot, node, true));
+            }
+            r.into()
+        } else {
+            let mut c = column![].spacing(gap);
+            for node in nodes {
+                c = c.push(self.render_plugin_node(plugin_id, slot, node, false));
+            }
+            c.into()
+        }
+    }
+
+    fn render_plugin_node<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        slot: PluginSlot,
+        node: &'a UiNode,
+        compact: bool,
+    ) -> Element<'a, Message> {
+        match node {
+            UiNode::Column { gap, children } => {
+                let mut col = column![].spacing(*gap as f32);
+                for ch in children {
+                    col = col.push(self.render_plugin_node(plugin_id, slot, ch, compact));
+                }
+                col.into()
+            }
+            UiNode::Row { gap, children } => {
+                let mut r = row![].spacing(*gap as f32).align_y(Alignment::Center);
+                for ch in children {
+                    r = r.push(self.render_plugin_node(plugin_id, slot, ch, compact));
+                }
+                r.into()
+            }
+            UiNode::Card { title, children } => {
+                let mut col = column![].spacing(8);
+                if let Some(t) = title {
+                    col = col.push(text(t.as_str()).size(13).color(th::TEXT_PRIMARY));
+                }
+                for ch in children {
+                    col = col.push(self.render_plugin_node(plugin_id, slot, ch, compact));
+                }
+                container(col)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0))
+                    .into()
+            }
+            UiNode::Divider => container("")
+                .width(Length::Fill)
+                .height(1)
+                .style(th::panel(th::LINE_DIVIDER))
+                .into(),
+            UiNode::Text { text: txt, tone } => {
+                let (fg, _) = ui_tone_colors(*tone);
+                text(txt.as_str())
+                    .size(if compact { 10 } else { 12 })
+                    .color(fg)
+                    .into()
+            }
+            UiNode::Badge { text: txt, tone } => {
+                let (fg, bg) = ui_tone_colors(*tone);
+                container(
+                    text(txt.as_str())
+                        .size(if compact { 9 } else { 10 })
+                        .color(fg),
+                )
+                .padding(if compact { [1, 5] } else { [2, 8] })
+                .style(th::pill_style(bg, fg))
+                .into()
+            }
+            UiNode::ProgressBar { value, label, tone } => {
+                let pct = if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (fg, _) = ui_tone_colors(*tone);
+                let filled = (pct * 1000.0).round() as u16;
+                let empty = 1000u16.saturating_sub(filled);
+                let track: Element<'a, Message> = if filled == 0 {
+                    container("")
+                        .width(Length::Fill)
+                        .height(8)
+                        .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 4.0))
+                        .into()
+                } else if empty == 0 {
+                    container("")
+                        .width(Length::Fill)
+                        .height(8)
+                        .style(th::box_style(fg, iced::Color::TRANSPARENT, 4.0))
+                        .into()
+                } else {
+                    container(row![
+                        container("")
+                            .width(Length::FillPortion(filled))
+                            .height(8)
+                            .style(th::box_style(fg, iced::Color::TRANSPARENT, 4.0)),
+                        container("").width(Length::FillPortion(empty)).height(8),
+                    ])
+                    .width(Length::Fill)
+                    .height(8)
+                    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 4.0))
+                    .into()
+                };
+                if let Some(lbl) = label {
+                    column![text(lbl.as_str()).size(11).color(th::TEXT_SECONDARY), track]
+                        .spacing(4)
+                        .width(Length::Fill)
+                        .into()
+                } else {
+                    track
+                }
+            }
+            UiNode::Button {
+                id,
+                label,
+                style,
+                disabled,
+            } => {
+                let msg = if *disabled {
+                    None
+                } else {
+                    Some(Message::PluginUiButton {
+                        plugin_id: plugin_id.to_string(),
+                        slot,
+                        control_id: id.clone(),
+                    })
+                };
+                let pad = if compact { [3, 8] } else { [6, 12] };
+                let btn_text = text(label.as_str()).size(if compact { 10 } else { 12 });
+                match style {
+                    UiButtonStyle::Primary => button(btn_text)
+                        .padding(pad)
+                        .style(th::btn_primary)
+                        .on_press_maybe(msg)
+                        .into(),
+                    UiButtonStyle::Danger => button(btn_text)
+                        .padding(pad)
+                        .style(th::btn_danger)
+                        .on_press_maybe(msg)
+                        .into(),
+                    UiButtonStyle::Secondary => button(btn_text)
+                        .padding(pad)
+                        .style(th::btn_secondary(false))
+                        .on_press_maybe(msg)
+                        .into(),
+                }
+            }
+            UiNode::Toggle {
+                id,
+                label,
+                value,
+                disabled,
+            } => {
+                let cur = self
+                    .plugin_ui_drafts
+                    .get_toggle(plugin_id, slot, id)
+                    .unwrap_or(*value);
+                let msg = if *disabled {
+                    None
+                } else {
+                    Some(Message::PluginUiToggle {
+                        plugin_id: plugin_id.to_string(),
+                        slot,
+                        control_id: id.clone(),
+                        value: !cur,
+                    })
+                };
+                row![
+                    text(label.as_str()).size(12).color(th::TEXT_SECONDARY),
+                    container("").width(Length::Fill),
+                    button(text(if cur { "开" } else { "关" }).size(10))
+                        .padding([3, 10])
+                        .style(th::btn_switch(cur))
+                        .on_press_maybe(msg),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+            }
+            UiNode::Slider {
+                id,
+                label,
+                min,
+                max,
+                step,
+                value,
+                disabled,
+            } => {
+                let raw_cur = self
+                    .plugin_ui_drafts
+                    .get_slider(plugin_id, slot, id)
+                    .unwrap_or(*value);
+                let lo = min.min(*max);
+                let hi = max.max(lo + 0.0001);
+                let cur = raw_cur.clamp(lo, hi);
+                let st = if *step > 0.0 && step.is_finite() {
+                    *step
+                } else {
+                    (hi - lo) / 100.0
+                };
+                let pid = plugin_id.to_string();
+                let cid = id.clone();
+                let mut sl = slider(lo..=hi, cur, move |v| Message::PluginUiSlider {
+                    plugin_id: pid.clone(),
+                    slot,
+                    control_id: cid.clone(),
+                    value: v,
+                })
+                .step(st);
+                if *disabled {
+                    sl = sl.style(th::slider_disabled);
+                }
+                column![
+                    row![
+                        text(label.as_str()).size(12).color(th::TEXT_SECONDARY),
+                        container("").width(Length::Fill),
+                        text(format!("{cur:.2}"))
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::TEXT_MUTED),
+                    ],
+                    sl,
+                ]
+                .spacing(4)
+                .width(Length::Fill)
+                .into()
+            }
+            UiNode::Select {
+                id,
+                label,
+                options,
+                selected,
+                disabled,
+            } => {
+                let cur = self
+                    .plugin_ui_drafts
+                    .get_select(plugin_id, slot, id)
+                    .unwrap_or(selected.as_str())
+                    .to_string();
+                let pid = plugin_id.to_string();
+                let cid = id.clone();
+                let picker: Element<'a, Message> = if *disabled {
+                    container(text(cur).size(12).color(th::TEXT_MUTED))
+                        .padding([6, 10])
+                        .width(Length::Fill)
+                        .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0))
+                        .into()
+                } else {
+                    pick_list(
+                        options.clone(),
+                        if cur.is_empty() { None } else { Some(cur) },
+                        move |v| Message::PluginUiSelect {
+                            plugin_id: pid.clone(),
+                            slot,
+                            control_id: cid.clone(),
+                            value: v,
+                        },
+                    )
+                    .width(Length::Fill)
+                    .into()
+                };
+                column![
+                    text(label.as_str()).size(12).color(th::TEXT_SECONDARY),
+                    picker,
+                ]
+                .spacing(4)
+                .width(Length::Fill)
+                .into()
+            }
+            UiNode::TextInput {
+                id,
+                label,
+                placeholder,
+                value,
+                disabled,
+            } => {
+                let cur = self
+                    .plugin_ui_drafts
+                    .get_text(plugin_id, slot, id)
+                    .unwrap_or(value.as_str());
+                let pid = plugin_id.to_string();
+                let cid = id.clone();
+                let input = text_input(placeholder.as_str(), cur)
+                    .padding([6, 10])
+                    .size(12)
+                    .style(th::input_style);
+                let input = if *disabled {
+                    input
+                } else {
+                    input.on_input(move |v| Message::PluginUiText {
+                        plugin_id: pid.clone(),
+                        slot,
+                        control_id: cid.clone(),
+                        value: v,
+                    })
+                };
+                column![
+                    text(label.as_str()).size(12).color(th::TEXT_SECONDARY),
+                    input,
+                ]
+                .spacing(4)
+                .width(Length::Fill)
+                .into()
+            }
+        }
+    }
+
     fn view_inspector(&self) -> Element<'_, Message> {
         let is_text_channel = self
             .active_channel()
@@ -8668,6 +11520,17 @@ impl RushHushApp {
         .height(Length::Fill)
         .style(th::panel(th::BG_SIDEBAR))
         .into()
+    }
+}
+
+fn ui_tone_colors(tone: UiTone) -> (iced::Color, iced::Color) {
+    match tone {
+        UiTone::Primary => (th::TEXT_PRIMARY, th::BG_ELEVATED),
+        UiTone::Secondary => (th::TEXT_SECONDARY, th::BG_SURFACE),
+        UiTone::Muted => (th::TEXT_MUTED, th::BG_INPUT),
+        UiTone::Success => (th::STATUS_P2P, th::STATUS_P2P_SOFT),
+        UiTone::Warning => (th::STATUS_RELAY, th::STATUS_RELAY_SOFT),
+        UiTone::Danger => (th::STATUS_DANGER, th::STATUS_DANGER_SOFT),
     }
 }
 

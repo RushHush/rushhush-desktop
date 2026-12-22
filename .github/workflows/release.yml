@@ -62,8 +62,10 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/${{ matrix.artifact }} | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/${{ matrix.artifact }}/plugins/rushhush.easytier" | Out-Null
           Copy-Item "src-tauri/target/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}/"
+          Copy-Item "src-tauri/target/release/rushhush-plugin-easytier.exe" "dist/${{ matrix.artifact }}/plugins/rushhush.easytier/"
+          Copy-Item "src-tauri/plugins/rushhush.easytier/manifest.json" "dist/${{ matrix.artifact }}/plugins/rushhush.easytier/"
           if (Test-Path "README.md") { Copy-Item "README.md" "dist/${{ matrix.artifact }}/" }
           Compress-Archive -Path "dist/${{ matrix.artifact }}/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
 
@@ -71,9 +73,12 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          mkdir -p "dist/${{ matrix.artifact }}"
+          mkdir -p "dist/${{ matrix.artifact }}/plugins/rushhush.easytier"
           cp "src-tauri/target/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}/"
           chmod +x "dist/${{ matrix.artifact }}/${{ matrix.bin }}"
+          cp "src-tauri/target/release/rushhush-plugin-easytier" "dist/${{ matrix.artifact }}/plugins/rushhush.easytier/"
+          chmod +x "dist/${{ matrix.artifact }}/plugins/rushhush.easytier/rushhush-plugin-easytier"
+          cp "src-tauri/plugins/rushhush.easytier/manifest.json" "dist/${{ matrix.artifact }}/plugins/rushhush.easytier/"
           if [ -f README.md ]; then cp README.md "dist/${{ matrix.artifact }}/"; fi
           tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
 

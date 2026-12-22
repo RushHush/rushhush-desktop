@@ -28,6 +28,8 @@ pub struct ServerInfo {
     pub sfu_enabled: bool,
     #[serde(default)]
     pub game_lan_enabled: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -792,16 +794,19 @@ pub async fn join_channel(
     channel_id: String,
     privacy_relay_only: bool,
     password: Option<String>,
+    capabilities: Vec<String>,
 ) -> Result<JoinChannelResponse, String> {
     let url = format!(
         "{}/api/v1/channels/{}/join",
         normalize_base(&base_url),
         channel_id
     );
+    let supports_p2p = capabilities.iter().any(|c| c == "mesh.easytier");
     let mut body = serde_json::json!({
         "privacyRelayOnly": privacy_relay_only,
         "capabilities": {
-            "supportsEasyTierP2p": true,
+            "supportsEasyTierP2p": supports_p2p,
+            "features": capabilities,
             "platform": "desktop"
         }
     });
@@ -1077,7 +1082,12 @@ impl Drop for WsHandle {
 }
 
 impl WsHandle {
-    pub fn connect(base_url: String, access_token: String, privacy_relay_only: bool) -> Self {
+    pub fn connect(
+        base_url: String,
+        access_token: String,
+        privacy_relay_only: bool,
+        capabilities: Vec<String>,
+    ) -> Self {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let events = Arc::new(Mutex::new(VecDeque::new()));
@@ -1090,6 +1100,7 @@ impl WsHandle {
                 .replacen("http://", "ws://", 1)
         );
 
+        let supports_p2p = capabilities.iter().any(|c| c == "mesh.easytier");
         tokio::spawn(async move {
             let conn = tokio_tungstenite::connect_async(&ws_url).await;
             let (ws_stream, _) = match conn {
@@ -1109,7 +1120,8 @@ impl WsHandle {
                 "payload": {
                     "accessToken": access_token,
                     "platform": "desktop",
-                    "supportsEasyTierP2p": true,
+                    "supportsEasyTierP2p": supports_p2p,
+                    "capabilities": capabilities,
                     "privacyRelayOnly": privacy_relay_only
                 }
             });
@@ -1218,6 +1230,15 @@ impl WsHandle {
                 "channelId": channel_id,
                 "activeTransport": active_transport,
                 "rttMs": rtt_ms
+            }),
+        );
+    }
+
+    pub fn send_capabilities_update(&self, capabilities: Vec<String>) {
+        self.send_signal(
+            "session.capabilities_update",
+            serde_json::json!({
+                "capabilities": capabilities
             }),
         );
     }
@@ -1515,7 +1536,12 @@ mod tests {
             let _ = closed_tx.send(());
         });
 
-        let handle = WsHandle::connect(format!("http://{addr}"), "tok".into(), false);
+        let handle = WsHandle::connect(
+            format!("http://{addr}"),
+            "tok".into(),
+            false,
+            vec!["voice.opus".into(), "mesh.easytier".into()],
+        );
         // Wait until connected before dropping.
         let mut connected = false;
         for _ in 0..40 {

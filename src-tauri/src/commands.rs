@@ -180,6 +180,7 @@ impl AppRuntime {
             mtu: if ticket.mtu > 0 { ticket.mtu } else { 1380 },
             subnet_proxies: ticket.subnet_proxies.clone(),
             port_forwards,
+            ..Default::default()
         }
     }
 

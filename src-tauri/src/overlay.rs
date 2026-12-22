@@ -9,6 +9,7 @@ pub const OVERLAY_MARGIN: f32 = 24.0;
 pub const OVERLAY_ROW_H: f32 = 29.0;
 pub const OVERLAY_ROW_GAP: f32 = 5.0;
 pub const OVERLAY_HEADER_H: f32 = 24.0;
+pub const OVERLAY_BADGE_ROW_H: f32 = 22.0;
 pub const OVERLAY_DRAG_BAR_H: f32 = 30.0;
 pub const OVERLAY_PADDING: f32 = 6.0;
 pub const OVERLAY_MIN_H: f32 = 54.0;
@@ -128,6 +129,22 @@ pub fn compute_overlay_height(
     }
 
     h.clamp(OVERLAY_MIN_H, OVERLAY_MAX_H)
+}
+
+/// Computes a snug logical height accounting for an optional plugin `OverlayBadge` row.
+pub fn compute_overlay_height_with_badges(
+    visible_rows: usize,
+    show_header: bool,
+    unlocked: bool,
+    has_placeholder: bool,
+    has_plugin_badges: bool,
+) -> f32 {
+    let base = compute_overlay_height(visible_rows, show_header, unlocked, has_placeholder);
+    if has_plugin_badges {
+        (base + OVERLAY_BADGE_ROW_H + OVERLAY_ROW_GAP).clamp(OVERLAY_MIN_H, OVERLAY_MAX_H)
+    } else {
+        base
+    }
 }
 
 fn single_key_to_vk(token: &str) -> Option<i32> {
