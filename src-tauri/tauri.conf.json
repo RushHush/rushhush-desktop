@@ -7,22 +7,33 @@
     "beforeDevCommand": "pnpm --dir ../rushhush-web dev",
     "devUrl": "http://127.0.0.1:5173",
     "beforeBuildCommand": "pnpm --dir ../rushhush-web build",
-    "frontendDist": "../rushhush-web/dist"
+    "frontendDist": "../../rushhush-server/internal/webui/dist"
   },
   "app": {
+    "security": {
+      "csp": null
+    },
     "windows": [
       {
+        "label": "main",
         "title": "RushHush",
-        "width": 1120,
-        "height": 720,
-        "minWidth": 820,
-        "minHeight": 560
+        "width": 1160,
+        "height": 740,
+        "minWidth": 860,
+        "minHeight": 580,
+        "additionalBrowserArgs": "--autoplay-policy=no-user-gesture-required"
       }
     ]
   },
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": ["binaries/easytier-core"]
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/easytier-core"
+    ]
   }
 }

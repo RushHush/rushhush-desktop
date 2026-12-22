@@ -1,29 +1,71 @@
 //! IPC command layer shared by Tauri v2 (`mesh_start`, `mesh_stop`,
-//! `mesh_status`, `game_lan_export_toml`, `set_ptt_key`, `audio_status`).
+//! `mesh_status`, `game_lan_export_toml`, `game_lan_start`, `set_ptt_key`,
+//! `set_overlay_enabled`, `audio_dsp_status`).
 //! Kept decoupled from the Tauri crate macro so core logic unit-tests in <1s.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
+use crate::native_audio::{
+    NativeAudioConfig, NativeAudioDevices, NativeAudioEngine, NativeAudioMetrics,
+};
 use crate::sidecar::{MeshLaunchConfig, PortForward, SidecarManager};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MeshTicketInput {
     pub network_name: String,
     pub network_secret: String,
+    #[serde(default)]
     pub bootstrap_peers: Vec<String>,
     pub virtual_ipv4: String,
+    #[serde(default)]
     pub audio_port: u16,
+    #[serde(default)]
     pub relay_only: bool,
+    #[serde(default = "default_true")]
     pub private_mode: bool,
+    #[serde(default)]
     pub kcp_proxy: bool,
+    #[serde(default = "default_true")]
     pub latency_first: bool,
+    #[serde(default = "default_mtu")]
     pub mtu: u16,
+    #[serde(default)]
     pub subnet_proxies: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameLanSettingsInput {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_mtu")]
+    pub mtu: u16,
+    #[serde(default)]
+    pub kcp_proxy: bool,
+    #[serde(default = "default_true")]
+    pub latency_first: bool,
+    #[serde(default)]
+    pub subnet_proxies: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_mtu() -> u16 {
+    1380
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SidecarStatus {
     pub running: bool,
+    pub sidecar_path: String,
+    pub sidecar_available: bool,
     pub active_network: Option<String>,
     pub virtual_ipv4: Option<String>,
     pub enable_tun: bool,
@@ -32,13 +74,67 @@ pub struct SidecarStatus {
     pub tray_enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDspStatus {
+    pub backends: Vec<String>,
+    pub default_backend: String,
+    pub sample_rate_hz: u32,
+    pub frame_samples: usize,
+}
+
+/// Resolves the bundled `easytier-core` sidecar binary across dev and packaged Tauri layouts.
+pub fn resolve_sidecar_binary() -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        "easytier-core.exe"
+    } else {
+        "easytier-core"
+    };
+    let triple_name = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "easytier-core-x86_64-pc-windows-msvc.exe"
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        "easytier-core-aarch64-pc-windows-msvc.exe"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "easytier-core-x86_64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "easytier-core-aarch64-apple-darwin"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "easytier-core-x86_64-apple-darwin"
+    } else {
+        exe_name
+    };
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join(exe_name),
+                dir.join(triple_name),
+                dir.join("binaries").join(triple_name),
+            ] {
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    let dev_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("binaries")
+        .join(triple_name);
+    if dev_candidate.exists() {
+        return dev_candidate;
+    }
+    PathBuf::from(exe_name)
+}
+
 #[derive(Clone)]
 pub struct AppRuntime {
     inner: Arc<Mutex<RuntimeInner>>,
 }
 
 struct RuntimeInner {
+    sidecar_path: PathBuf,
     sidecar: SidecarManager,
+    native_audio: NativeAudioEngine,
     active_config: Option<MeshLaunchConfig>,
     ptt_key: String,
     overlay_enabled: bool,
@@ -46,10 +142,13 @@ struct RuntimeInner {
 }
 
 impl AppRuntime {
-    pub fn new(sidecar_binary: impl Into<std::path::PathBuf>) -> Self {
+    pub fn new(sidecar_binary: impl Into<PathBuf>) -> Self {
+        let path = sidecar_binary.into();
         Self {
             inner: Arc::new(Mutex::new(RuntimeInner {
-                sidecar: SidecarManager::new(sidecar_binary),
+                sidecar: SidecarManager::new(&path),
+                native_audio: NativeAudioEngine::new(),
+                sidecar_path: path,
                 active_config: None,
                 ptt_key: "CapsLock".to_string(),
                 overlay_enabled: false,
@@ -73,7 +172,8 @@ impl AppRuntime {
             bootstrap_peers: ticket.bootstrap_peers.clone(),
             virtual_ipv4: ticket.virtual_ipv4.clone(),
             relay_only: ticket.relay_only,
-            private_mode: ticket.private_mode || true,
+            // Room-level visibility isolation always enforces private_mode.
+            private_mode: true,
             enable_tun,
             kcp_proxy: ticket.kcp_proxy,
             latency_first: ticket.latency_first,
@@ -83,10 +183,29 @@ impl AppRuntime {
         }
     }
 
+    pub fn merge_game_lan_ticket(
+        settings: &GameLanSettingsInput,
+        ticket: &MeshTicketInput,
+    ) -> MeshTicketInput {
+        let mut merged = ticket.clone();
+        merged.kcp_proxy = settings.kcp_proxy || ticket.kcp_proxy;
+        merged.latency_first = settings.latency_first;
+        if settings.mtu > 0 {
+            merged.mtu = settings.mtu;
+        }
+        if !settings.subnet_proxies.is_empty() {
+            merged.subnet_proxies = settings.subnet_proxies.clone();
+        }
+        merged
+    }
+
     pub fn mesh_start(&self, ticket: MeshTicketInput, enable_tun: bool) -> Result<SidecarStatus, String> {
         let cfg = Self::build_launch_config(&ticket, enable_tun);
         let mut guard = self.inner.lock().map_err(|_| "runtime lock poisoned".to_string())?;
-        guard.sidecar.start(&cfg).map_err(|e| format!("failed to start easytier-core: {e}"))?;
+        guard
+            .sidecar
+            .start(&cfg)
+            .map_err(|e| format!("failed to start easytier-core ({}): {e}", guard.sidecar_path.display()))?;
         guard.active_config = Some(cfg);
         Ok(Self::snapshot(&mut guard))
     }
@@ -123,9 +242,53 @@ impl AppRuntime {
         Self::snapshot(&mut guard)
     }
 
+    pub fn audio_dsp_status() -> AudioDspStatus {
+        let mut backends = vec!["off".to_string(), "rnnoise".to_string()];
+        if cfg!(feature = "deepfilternet") {
+            backends.push("deepfilternet".to_string());
+        }
+        AudioDspStatus {
+            backends,
+            default_backend: if cfg!(feature = "deepfilternet") {
+                "deepfilternet".to_string()
+            } else {
+                "rnnoise".to_string()
+            },
+            sample_rate_hz: 48_000,
+            frame_samples: 480,
+        }
+    }
+
+    pub fn native_audio_devices(&self) -> NativeAudioDevices {
+        NativeAudioEngine::list_devices()
+    }
+
+    pub fn native_audio_start(&self, cfg: NativeAudioConfig) -> Result<NativeAudioMetrics, String> {
+        let mut guard = self.inner.lock().map_err(|_| "runtime lock poisoned".to_string())?;
+        guard.native_audio.start(cfg)
+    }
+
+    pub fn native_audio_update(&self, cfg: NativeAudioConfig) -> Result<NativeAudioMetrics, String> {
+        let mut guard = self.inner.lock().map_err(|_| "runtime lock poisoned".to_string())?;
+        Ok(guard.native_audio.update_config(cfg))
+    }
+
+    pub fn native_audio_stop(&self) -> NativeAudioMetrics {
+        let mut guard = self.inner.lock().expect("runtime lock");
+        guard.native_audio.stop();
+        guard.native_audio.metrics()
+    }
+
+    pub fn native_audio_metrics(&self) -> NativeAudioMetrics {
+        let guard = self.inner.lock().expect("runtime lock");
+        guard.native_audio.metrics()
+    }
+
     fn snapshot(inner: &mut RuntimeInner) -> SidecarStatus {
         SidecarStatus {
             running: inner.sidecar.is_running(),
+            sidecar_available: inner.sidecar_path.exists(),
+            sidecar_path: inner.sidecar_path.display().to_string(),
             active_network: inner.active_config.as_ref().map(|c| c.network_name.clone()),
             virtual_ipv4: inner.active_config.as_ref().map(|c| c.virtual_ipv4.clone()),
             enable_tun: inner.active_config.as_ref().map(|c| c.enable_tun).unwrap_or(false),
@@ -174,5 +337,19 @@ mod tests {
         let st = rt.set_overlay_enabled(true);
         assert!(st.overlay_enabled);
         assert!(st.tray_enabled);
+    }
+
+    #[test]
+    fn deserializes_camel_case_mesh_ticket_json() {
+        let json = r#"{
+            "networkName": "rh-sid-ch_lobby",
+            "networkSecret": "sec",
+            "bootstrapPeers": ["udp://127.0.0.1:11010"],
+            "virtualIpv4": "10.144.10.2/24"
+        }"#;
+        let parsed: MeshTicketInput = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.network_name, "rh-sid-ch_lobby");
+        assert!(parsed.private_mode);
+        assert_eq!(parsed.mtu, 1380);
     }
 }

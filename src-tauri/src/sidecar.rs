@@ -2,8 +2,13 @@
 //! Aligns with rushhush-docs/specs/mesh-ticket.md (LGPL-3.0 isolated process).
 
 use std::io;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortForward {
@@ -124,12 +129,14 @@ impl SidecarManager {
 
     pub fn start(&mut self, cfg: &MeshLaunchConfig) -> io::Result<()> {
         self.stop();
-        let child = Command::new(&self.binary_path)
-            .args(cfg.to_cli_args())
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.args(cfg.to_cli_args())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let child = cmd.spawn()?;
         self.child = Some(child);
         Ok(())
     }
