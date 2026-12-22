@@ -47,6 +47,50 @@ pub fn app_theme() -> Theme {
     Theme::Dark
 }
 
+pub fn overlay_theme() -> Theme {
+    Theme::custom(
+        "RushHushOverlay",
+        iced::theme::Palette {
+            background: Color::TRANSPARENT,
+            ..iced::theme::Palette::DARK
+        },
+    )
+}
+
+pub fn transparent_panel() -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(Color::TRANSPARENT)),
+        text_color: Some(TEXT_PRIMARY),
+        ..Default::default()
+    }
+}
+
+pub fn overlay_unlocked_frame() -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.059, 0.071, 0.078, 0.16))),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: Color::from_rgba(0.490, 0.851, 0.369, 0.40),
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn overlay_drag_bar() -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.059, 0.071, 0.078, 0.90))),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn panel(bg: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(bg)),

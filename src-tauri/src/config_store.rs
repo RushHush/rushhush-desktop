@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio_dsp::NoiseMode;
 use crate::audio_quality::UserBitratePref;
+use crate::overlay::OverlayAnchor;
 
 pub const DEFAULT_SERVER_URL: &str = "http://8.156.68.40:8080";
 
@@ -54,6 +55,19 @@ pub struct AppConfig {
     pub cues_enabled: bool,
     pub overlay_compact: bool,
     pub close_to_tray: bool,
+
+    pub overlay_enabled: bool,
+    pub overlay_locked: bool,
+    pub overlay_auto_voice_only: bool,
+    pub overlay_speaking_only: bool,
+    pub overlay_show_header: bool,
+    pub overlay_anchor: OverlayAnchor,
+    pub overlay_x: f32,
+    pub overlay_y: f32,
+    pub overlay_opacity: f32,
+    pub overlay_max_members: u8,
+    pub overlay_toggle_hotkey: String,
+    pub overlay_lock_hotkey: String,
 }
 
 impl Default for AppConfig {
@@ -84,6 +98,18 @@ impl Default for AppConfig {
             cues_enabled: true,
             overlay_compact: false,
             close_to_tray: false,
+            overlay_enabled: false,
+            overlay_locked: true,
+            overlay_auto_voice_only: true,
+            overlay_speaking_only: false,
+            overlay_show_header: true,
+            overlay_anchor: OverlayAnchor::TopLeft,
+            overlay_x: 24.0,
+            overlay_y: 24.0,
+            overlay_opacity: 0.85,
+            overlay_max_members: 8,
+            overlay_toggle_hotkey: "Alt+F9".to_string(),
+            overlay_lock_hotkey: "Alt+F10".to_string(),
         }
     }
 }
@@ -148,6 +174,24 @@ impl AppConfig {
         self.input_volume = self.input_volume.clamp(0.0, 150.0);
         self.output_volume = self.output_volume.clamp(0.0, 100.0);
         self.vad_threshold = self.vad_threshold.clamp(0.05, 0.85);
+        self.overlay_opacity = if self.overlay_opacity.is_finite() {
+            self.overlay_opacity.clamp(0.40, 1.0)
+        } else {
+            0.85
+        };
+        self.overlay_max_members = self.overlay_max_members.clamp(2, 16);
+        if !self.overlay_x.is_finite() {
+            self.overlay_x = 24.0;
+        }
+        if !self.overlay_y.is_finite() {
+            self.overlay_y = 24.0;
+        }
+        if self.overlay_toggle_hotkey.trim().is_empty() {
+            self.overlay_toggle_hotkey = "Alt+F9".to_string();
+        }
+        if self.overlay_lock_hotkey.trim().is_empty() {
+            self.overlay_lock_hotkey = "Alt+F10".to_string();
+        }
         if self.ptt_key.trim().is_empty() {
             self.ptt_key = "CapsLock".to_string();
         }
@@ -262,6 +306,18 @@ mod tests {
         cfg.cues_enabled = false;
         cfg.overlay_compact = true;
         cfg.close_to_tray = true;
+        cfg.overlay_enabled = true;
+        cfg.overlay_locked = false;
+        cfg.overlay_auto_voice_only = false;
+        cfg.overlay_speaking_only = true;
+        cfg.overlay_show_header = false;
+        cfg.overlay_anchor = OverlayAnchor::BottomRight;
+        cfg.overlay_x = 1420.0;
+        cfg.overlay_y = 840.0;
+        cfg.overlay_opacity = 0.72;
+        cfg.overlay_max_members = 12;
+        cfg.overlay_toggle_hotkey = "Alt+O".to_string();
+        cfg.overlay_lock_hotkey = "Alt+L".to_string();
         cfg.send_bitrate_pref = UserBitratePref::Low;
         cfg.adaptive_bitrate = true;
 
@@ -277,6 +333,18 @@ mod tests {
         assert!(!loaded.cues_enabled);
         assert!(loaded.overlay_compact);
         assert!(loaded.close_to_tray);
+        assert!(loaded.overlay_enabled);
+        assert!(!loaded.overlay_locked);
+        assert!(!loaded.overlay_auto_voice_only);
+        assert!(loaded.overlay_speaking_only);
+        assert!(!loaded.overlay_show_header);
+        assert_eq!(loaded.overlay_anchor, OverlayAnchor::BottomRight);
+        assert_eq!(loaded.overlay_x, 1420.0);
+        assert_eq!(loaded.overlay_y, 840.0);
+        assert!((loaded.overlay_opacity - 0.72).abs() < 0.001);
+        assert_eq!(loaded.overlay_max_members, 12);
+        assert_eq!(loaded.overlay_toggle_hotkey, "Alt+O");
+        assert_eq!(loaded.overlay_lock_hotkey, "Alt+L");
         assert_eq!(loaded.send_bitrate_pref, UserBitratePref::Low);
         assert!(loaded.adaptive_bitrate);
         assert!(loaded.servers.iter().any(|s| s.name == "My Squad"));

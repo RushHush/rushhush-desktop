@@ -6,6 +6,7 @@ pub mod commands;
 pub mod config_store;
 pub mod jitter_buffer;
 pub mod native_audio;
+pub mod overlay;
 pub mod p2p_bridge;
 pub mod p2p_engine;
 pub mod ptt;

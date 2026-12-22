@@ -18,7 +18,7 @@ use iced::widget::{
     slider, stack, text, text_input, Id,
 };
 use iced::window;
-use iced::{Alignment, Element, Font, Length, Padding, Point, Size, Subscription, Task};
+use iced::{Alignment, Element, Font, Length, Padding, Point, Size, Subscription, Task, Theme};
 use tokio::sync::mpsc;
 
 use rushhush_desktop_core::api_client::{
@@ -35,6 +35,7 @@ use rushhush_desktop_core::config_store::{self, AppConfig, SavedServer};
 use rushhush_desktop_core::native_audio::{
     AudioCue, NativeAudioConfig, NativeAudioDeviceInfo, NativeAudioMetrics,
 };
+use rushhush_desktop_core::overlay::{self, OverlayAnchor};
 use rushhush_desktop_core::p2p_bridge::{P2PBridgeConfig, P2PBridgeHandle, P2PBridgeStatus};
 use rushhush_desktop_core::ptt;
 use rushhush_desktop_core::sfu_client::SfuClientHandle;
@@ -43,7 +44,6 @@ use ui_theme as th;
 const APP_ICON_RGBA: &[u8] = include_bytes!("../icons/icon_64.rgba");
 const APP_ICON_DIM: u32 = 64;
 const FULL_WINDOW_SIZE: Size = Size::new(1280.0, 800.0);
-const COMPACT_WINDOW_SIZE: Size = Size::new(340.0, 300.0);
 const MAX_THUMB_CACHE_ENTRIES: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -111,6 +111,7 @@ enum ChannelSettingsTab {
 enum SettingsTab {
     Audio,
     PttWindow,
+    Overlay,
     Servers,
     About,
 }
@@ -266,8 +267,27 @@ struct RushHushApp {
     ptt_keys: Vec<String>,
     ptt_held: bool,
     cues_enabled: bool,
-    overlay_compact: bool,
     close_to_tray: bool,
+
+    // Independent multi-window in-game overlay state
+    overlay_window_id: Option<window::Id>,
+    overlay_raw_hwnd: Option<u64>,
+    overlay_monitor_size: Size,
+    overlay_last_height: f32,
+    overlay_enabled: bool,
+    overlay_locked: bool,
+    overlay_auto_voice_only: bool,
+    overlay_speaking_only: bool,
+    overlay_show_header: bool,
+    overlay_anchor: OverlayAnchor,
+    overlay_x: f32,
+    overlay_y: f32,
+    overlay_opacity: f32,
+    overlay_max_members: u8,
+    overlay_toggle_hotkey: String,
+    overlay_lock_hotkey: String,
+    overlay_toggle_held: bool,
+    overlay_lock_held: bool,
     input_devices: Vec<DeviceChoice>,
     output_devices: Vec<DeviceChoice>,
     selected_input: DeviceChoice,
@@ -372,7 +392,7 @@ enum Message {
     MessageSent(Result<ChatMessage, String>),
     PickAttachments,
     FilesPicked(Vec<PathBuf>),
-    FileDropped(PathBuf),
+    FileDropped(window::Id, PathBuf),
     AttachmentUploaded(u64, Result<Attachment, String>),
     RemovePendingAttachment(u64),
     ThumbLoaded(String, Result<Vec<u8>, String>),
@@ -403,8 +423,23 @@ enum Message {
     PttToggled(bool),
     PttKeySelected(String),
     CuesToggled(bool),
-    OverlayCompactToggled(bool),
     CloseToTrayToggled(bool),
+    OverlayWindowOpened(window::Id),
+    OverlayRawIdReady(u64),
+    OverlayMonitorSize(Option<Size>),
+    OverlayEnabledToggled(bool),
+    OverlayLockedToggled(bool),
+    OverlayAutoVoiceOnlyToggled(bool),
+    OverlaySpeakingOnlyToggled(bool),
+    OverlayShowHeaderToggled(bool),
+    OverlayAnchorSelected(OverlayAnchor),
+    OverlayOpacityChanged(f32),
+    OverlayMaxMembersChanged(u8),
+    OverlayToggleHotkeyChanged(String),
+    OverlayLockHotkeyChanged(String),
+    OverlayDragStart,
+    WindowMoved(window::Id, Point),
+    WindowClosed(window::Id),
     InputDeviceSelected(DeviceChoice),
     OutputDeviceSelected(DeviceChoice),
     RefreshAudioDevices,
@@ -460,8 +495,8 @@ enum Message {
     CloseJoinPwdDialog,
 
     // Global pointer/window tracking & member context menu
-    CursorMoved(Point),
-    WindowResized(Size),
+    CursorMoved(window::Id, Point),
+    WindowResized(window::Id, Size),
     OpenMemberCtxMenu {
         channel_id: Option<String>,
         user_id: String,
@@ -495,7 +530,8 @@ impl RushHushApp {
         runtime.native_audio_set_output_volume(cfg.output_volume.round() as u32);
         runtime.native_audio_set_cues_enabled(cfg.cues_enabled);
         let _ = runtime.set_ptt_key(cfg.ptt_key.clone());
-        let _ = runtime.set_overlay_enabled(cfg.overlay_compact);
+        let initial_overlay_enabled = cfg.overlay_enabled || cfg.overlay_compact;
+        let _ = runtime.set_overlay_enabled(initial_overlay_enabled);
 
         let sidecar_status = runtime.status();
         let native_metrics = runtime.native_audio_metrics();
@@ -520,6 +556,16 @@ impl RushHushApp {
         let server_url = cfg.last_server_url.clone();
         let saved_refresh = cfg.refresh_token.clone().filter(|s| !s.trim().is_empty());
 
+        let icon =
+            window::icon::from_rgba(APP_ICON_RGBA.to_vec(), APP_ICON_DIM, APP_ICON_DIM).ok();
+        let (main_id, open_main_task) = window::open(window::Settings {
+            icon,
+            size: FULL_WINDOW_SIZE,
+            position: window::Position::Centered,
+            exit_on_close_request: false,
+            ..Default::default()
+        });
+
         let app = Self {
             runtime,
             logo_handle: image::Handle::from_rgba(
@@ -527,7 +573,7 @@ impl RushHushApp {
                 APP_ICON_DIM,
                 APP_ICON_RGBA.to_vec(),
             ),
-            main_window_id: None,
+            main_window_id: Some(main_id),
             server_url: server_url.clone(),
             server_info: None,
             probing: true,
@@ -602,8 +648,25 @@ impl RushHushApp {
             ptt_keys: ptt_key_options(),
             ptt_held: false,
             cues_enabled: cfg.cues_enabled,
-            overlay_compact: false,
             close_to_tray: cfg.close_to_tray,
+            overlay_window_id: None,
+            overlay_raw_hwnd: None,
+            overlay_monitor_size: Size::new(1920.0, 1080.0),
+            overlay_last_height: overlay::OVERLAY_MIN_H,
+            overlay_enabled: initial_overlay_enabled,
+            overlay_locked: cfg.overlay_locked,
+            overlay_auto_voice_only: cfg.overlay_auto_voice_only,
+            overlay_speaking_only: cfg.overlay_speaking_only,
+            overlay_show_header: cfg.overlay_show_header,
+            overlay_anchor: cfg.overlay_anchor,
+            overlay_x: cfg.overlay_x,
+            overlay_y: cfg.overlay_y,
+            overlay_opacity: cfg.overlay_opacity,
+            overlay_max_members: cfg.overlay_max_members,
+            overlay_toggle_hotkey: cfg.overlay_toggle_hotkey.clone(),
+            overlay_lock_hotkey: cfg.overlay_lock_hotkey.clone(),
+            overlay_toggle_held: false,
+            overlay_lock_held: false,
             input_devices,
             output_devices,
             selected_input,
@@ -662,7 +725,7 @@ impl RushHushApp {
         };
 
         let mut tasks = vec![
-            window::oldest().map(Message::WindowOpened),
+            open_main_task.map(|id| Message::WindowOpened(Some(id))),
             Task::perform(
                 api_client::fetch_server_info(server_url.clone()),
                 Message::ServerInfoLoaded,
@@ -677,40 +740,61 @@ impl RushHushApp {
         (app, Task::batch(tasks))
     }
 
-    fn title(&self) -> String {
+    fn title(&self, win: window::Id) -> String {
+        if self.overlay_window_id == Some(win) {
+            return "RushHush 游戏悬浮窗".to_string();
+        }
         if let Some(info) = &self.server_info {
-            if self.overlay_compact {
-                format!("RushHush 悬浮 — {}", info.name)
-            } else {
-                format!("RushHush — {} (Native Rust / iced)", info.name)
-            }
+            format!("RushHush — {} (Native Rust / iced)", info.name)
         } else {
             "RushHush (Native Rust / iced)".to_string()
         }
     }
 
-    fn subscription(&self) -> Subscription<Message> {
-        let tick_ms = if self.ptt_enabled && self.joined_voice_id.is_some() {
-            50
+    fn theme(&self, win: window::Id) -> Theme {
+        if self.overlay_window_id == Some(win) {
+            th::overlay_theme()
         } else {
-            80
-        };
+            th::app_theme()
+        }
+    }
+
+    fn style(&self, theme: &Theme) -> iced::theme::Style {
+        let p = theme.palette();
+        iced::theme::Style {
+            background_color: p.background,
+            text_color: p.text,
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let poll_hotkeys = self.user.is_some()
+            && ((self.ptt_enabled && self.joined_voice_id.is_some())
+                || (self.overlay_toggle_hotkey != "禁用"
+                    && !self.overlay_toggle_hotkey.trim().is_empty())
+                || (self.overlay_lock_hotkey != "禁用"
+                    && !self.overlay_lock_hotkey.trim().is_empty()));
+        let tick_ms = if poll_hotkeys { 50 } else { 80 };
         Subscription::batch([
             iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick),
             window::close_requests().map(Message::WindowCloseRequested),
-            iced::event::listen_with(|event, _status, _id| match event {
+            window::close_events().map(Message::WindowClosed),
+            iced::event::listen_with(|event, _status, id| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
                     ..
                 }) => Some(Message::EscapePressed),
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    Some(Message::CursorMoved(position))
+                    Some(Message::CursorMoved(id, position))
                 }
                 iced::Event::Window(window::Event::Resized(size)) => {
-                    Some(Message::WindowResized(size))
+                    Some(Message::WindowResized(id, size))
+                }
+                iced::Event::Window(window::Event::Moved(pos)) => {
+                    Some(Message::WindowMoved(id, pos))
                 }
                 iced::Event::Window(window::Event::FileDropped(path)) => {
-                    Some(Message::FileDropped(path))
+                    Some(Message::FileDropped(id, path))
                 }
                 _ => None,
             }),
@@ -733,8 +817,20 @@ impl RushHushApp {
         self.config.ptt_enabled = self.ptt_enabled;
         self.config.ptt_key = self.ptt_key.clone();
         self.config.cues_enabled = self.cues_enabled;
-        self.config.overlay_compact = self.overlay_compact;
+        self.config.overlay_compact = self.overlay_enabled;
         self.config.close_to_tray = self.close_to_tray;
+        self.config.overlay_enabled = self.overlay_enabled;
+        self.config.overlay_locked = self.overlay_locked;
+        self.config.overlay_auto_voice_only = self.overlay_auto_voice_only;
+        self.config.overlay_speaking_only = self.overlay_speaking_only;
+        self.config.overlay_show_header = self.overlay_show_header;
+        self.config.overlay_anchor = self.overlay_anchor;
+        self.config.overlay_x = self.overlay_x;
+        self.config.overlay_y = self.overlay_y;
+        self.config.overlay_opacity = self.overlay_opacity;
+        self.config.overlay_max_members = self.overlay_max_members;
+        self.config.overlay_toggle_hotkey = self.overlay_toggle_hotkey.clone();
+        self.config.overlay_lock_hotkey = self.overlay_lock_hotkey.clone();
         if let Some(u) = &self.user {
             self.config.last_username = u.username.clone();
             self.config.last_display_name = u.display_name.clone();
@@ -1024,49 +1120,225 @@ impl RushHushApp {
         }
     }
 
-    fn update_overlay_window(&self, compact: bool) -> Task<Message> {
-        if let Some(id) = self.main_window_id {
-            let size = if compact {
-                COMPACT_WINDOW_SIZE
+    fn overlay_visible_members(&self) -> Vec<&VoiceMemberState> {
+        let Some(members) = self
+            .joined_voice_id
+            .as_deref()
+            .and_then(|id| self.voice_states.get(id))
+        else {
+            return Vec::new();
+        };
+        let max_n = self.overlay_max_members.clamp(2, 16) as usize;
+        members
+            .iter()
+            .filter(|m| !self.overlay_speaking_only || self.is_member_speaking(&m.user_id))
+            .take(max_n)
+            .collect()
+    }
+
+    fn overlay_target_height(&self) -> f32 {
+        let rows = self.overlay_visible_members().len();
+        let preview_rows = if rows == 0 && !self.overlay_locked && self.joined_voice_id.is_none() {
+            2
+        } else {
+            rows
+        };
+        let has_placeholder = preview_rows == 0 && (self.joined_voice_id.is_none() || !self.overlay_speaking_only);
+        overlay::compute_overlay_height(
+            preview_rows,
+            self.overlay_show_header,
+            !self.overlay_locked,
+            has_placeholder,
+        )
+    }
+
+    fn overlay_should_show(&self) -> bool {
+        self.user.is_some()
+            && self.overlay_enabled
+            && (!self.overlay_auto_voice_only
+                || self.joined_voice_id.is_some()
+                || !self.overlay_locked)
+    }
+
+    fn sync_overlay_window(&mut self) -> Task<Message> {
+        let should_show = self.overlay_should_show();
+        if should_show {
+            let target_h = self.overlay_target_height();
+            if let Some(oid) = self.overlay_window_id {
+                if (target_h - self.overlay_last_height).abs() >= 2.0 {
+                    self.overlay_last_height = target_h;
+                    let mut tasks = vec![window::resize(
+                        oid,
+                        Size::new(overlay::OVERLAY_WIDTH, target_h),
+                    )];
+                    if matches!(
+                        self.overlay_anchor,
+                        OverlayAnchor::BottomLeft | OverlayAnchor::BottomRight
+                    ) {
+                        let (x, y) = overlay::compute_anchor_position(
+                            self.overlay_anchor,
+                            self.overlay_monitor_size.width,
+                            self.overlay_monitor_size.height,
+                            overlay::OVERLAY_WIDTH,
+                            target_h,
+                            self.overlay_x,
+                            self.overlay_y,
+                            overlay::OVERLAY_MARGIN,
+                        );
+                        tasks.push(window::move_to(oid, Point::new(x, y)));
+                    }
+                    return Task::batch(tasks);
+                }
+                Task::none()
             } else {
-                FULL_WINDOW_SIZE
-            };
-            let level = if compact {
-                window::Level::AlwaysOnTop
-            } else {
-                window::Level::Normal
-            };
-            Task::batch([window::resize(id, size), window::set_level(id, level)])
+                let (x, y) = overlay::compute_anchor_position(
+                    self.overlay_anchor,
+                    self.overlay_monitor_size.width,
+                    self.overlay_monitor_size.height,
+                    overlay::OVERLAY_WIDTH,
+                    target_h,
+                    self.overlay_x,
+                    self.overlay_y,
+                    overlay::OVERLAY_MARGIN,
+                );
+                let mut settings = window::Settings {
+                    size: Size::new(overlay::OVERLAY_WIDTH, target_h),
+                    position: window::Position::Specific(Point::new(x, y)),
+                    resizable: false,
+                    closeable: true,
+                    minimizable: false,
+                    decorations: false,
+                    transparent: true,
+                    level: window::Level::AlwaysOnTop,
+                    exit_on_close_request: false,
+                    ..Default::default()
+                };
+                #[cfg(target_os = "windows")]
+                {
+                    settings.platform_specific.skip_taskbar = true;
+                    settings.platform_specific.undecorated_shadow = false;
+                    settings.platform_specific.drag_and_drop = false;
+                }
+                let (oid, open_task) = window::open(settings);
+                self.overlay_window_id = Some(oid);
+                self.overlay_raw_hwnd = None;
+                self.overlay_last_height = target_h;
+                open_task.map(Message::OverlayWindowOpened)
+            }
+        } else if let Some(oid) = self.overlay_window_id.take() {
+            self.overlay_raw_hwnd = None;
+            window::close(oid)
         } else {
             Task::none()
         }
     }
 
+    fn apply_overlay_lock_state(&mut self, locked: bool) -> Task<Message> {
+        self.overlay_locked = locked;
+        self.persist_config();
+        let mut tasks = Vec::new();
+        if let Some(oid) = self.overlay_window_id {
+            if locked {
+                tasks.push(window::enable_mouse_passthrough(oid));
+            } else {
+                tasks.push(window::disable_mouse_passthrough(oid));
+            }
+            if let Some(hwnd) = self.overlay_raw_hwnd {
+                overlay::apply_win32_overlay_style(hwnd, locked);
+            }
+        }
+        tasks.push(self.sync_overlay_window());
+        Task::batch(tasks)
+    }
+
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::WindowOpened(id) => {
-                self.main_window_id = id;
+                if id.is_some() {
+                    self.main_window_id = id;
+                }
                 Task::none()
             }
+            Message::OverlayWindowOpened(oid) => {
+                if self.overlay_window_id != Some(oid) {
+                    return Task::none();
+                }
+                let pass_task = if self.overlay_locked {
+                    window::enable_mouse_passthrough(oid)
+                } else {
+                    window::disable_mouse_passthrough(oid)
+                };
+                Task::batch([
+                    pass_task,
+                    window::raw_id::<Message>(oid).map(Message::OverlayRawIdReady),
+                    window::monitor_size(oid).map(Message::OverlayMonitorSize),
+                ])
+            }
+            Message::OverlayRawIdReady(hwnd) => {
+                self.overlay_raw_hwnd = Some(hwnd);
+                overlay::apply_win32_overlay_style(hwnd, self.overlay_locked);
+                Task::none()
+            }
+            Message::OverlayMonitorSize(Some(sz)) => {
+                self.overlay_monitor_size = sz;
+                if let Some(oid) = self.overlay_window_id {
+                    if self.overlay_anchor != OverlayAnchor::Custom {
+                        let (x, y) = overlay::compute_anchor_position(
+                            self.overlay_anchor,
+                            sz.width,
+                            sz.height,
+                            overlay::OVERLAY_WIDTH,
+                            self.overlay_last_height,
+                            self.overlay_x,
+                            self.overlay_y,
+                            overlay::OVERLAY_MARGIN,
+                        );
+                        return window::move_to(oid, Point::new(x, y));
+                    }
+                }
+                Task::none()
+            }
+            Message::OverlayMonitorSize(None) => Task::none(),
             Message::WindowCloseRequested(id) => {
+                if self.overlay_window_id == Some(id) {
+                    self.overlay_window_id = None;
+                    self.overlay_raw_hwnd = None;
+                    self.overlay_enabled = false;
+                    let _ = self.runtime.set_overlay_enabled(false);
+                    self.persist_config();
+                    return window::close(id);
+                }
                 if self.close_to_tray && self.joined_voice_id.is_some() {
                     window::minimize(id, true)
                 } else {
                     self.persist_config();
                     self.teardown_voice_media();
                     let _ = self.runtime.native_audio_stop();
-                    window::close(id)
+                    iced::exit()
                 }
+            }
+            Message::WindowClosed(id) => {
+                if self.overlay_window_id == Some(id) {
+                    self.overlay_window_id = None;
+                    self.overlay_raw_hwnd = None;
+                } else if self.main_window_id == Some(id) {
+                    return iced::exit();
+                }
+                Task::none()
+            }
+            Message::WindowMoved(id, pos) => {
+                if self.overlay_window_id == Some(id) && !self.overlay_locked {
+                    self.overlay_anchor = OverlayAnchor::Custom;
+                    self.overlay_x = pos.x;
+                    self.overlay_y = pos.y;
+                }
+                Task::none()
             }
             Message::QuitApp => {
                 self.persist_config();
                 self.teardown_voice_media();
                 let _ = self.runtime.native_audio_stop();
-                if let Some(id) = self.main_window_id {
-                    window::close(id)
-                } else {
-                    iced::exit()
-                }
+                iced::exit()
             }
             Message::Tick => {
                 if let Some(close_at) = self.popover_close_at {
@@ -1099,6 +1371,25 @@ impl RushHushApp {
                             self.send_voice_state_now();
                         }
                     }
+                }
+
+                // Global in-game overlay hotkeys (works inside borderless-fullscreen games).
+                let mut overlay_hotkey_tasks: Vec<Task<Message>> = Vec::new();
+                if self.user.is_some() {
+                    let toggle_down = overlay::is_hotkey_pressed(&self.overlay_toggle_hotkey);
+                    if toggle_down && !self.overlay_toggle_held {
+                        self.overlay_enabled = !self.overlay_enabled;
+                        let _ = self.runtime.set_overlay_enabled(self.overlay_enabled);
+                        self.persist_config();
+                        overlay_hotkey_tasks.push(self.sync_overlay_window());
+                    }
+                    self.overlay_toggle_held = toggle_down;
+
+                    let lock_down = overlay::is_hotkey_pressed(&self.overlay_lock_hotkey);
+                    if lock_down && !self.overlay_lock_held && self.overlay_enabled {
+                        overlay_hotkey_tasks.push(self.apply_overlay_lock_state(!self.overlay_locked));
+                    }
+                    self.overlay_lock_held = lock_down;
                 }
 
                 // Update P2P bridge status & smooth SFU/P2P automatic routing.
@@ -1444,9 +1735,16 @@ impl RushHushApp {
                             }
                         }
                     }
+                    overlay_hotkey_tasks.push(self.sync_overlay_window());
+                    tick_tasks.extend(overlay_hotkey_tasks);
                     if !tick_tasks.is_empty() {
                         return Task::batch(tick_tasks);
                     }
+                } else if !overlay_hotkey_tasks.is_empty() {
+                    return Task::batch(overlay_hotkey_tasks);
+                }
+                if self.overlay_window_id.is_some() || self.overlay_should_show() {
+                    return self.sync_overlay_window();
                 }
                 Task::none()
             }
@@ -1537,7 +1835,6 @@ impl RushHushApp {
                 self.join_pwd_channel = None;
                 self.native_metrics = self.runtime.native_audio_stop();
                 self.native_test_on = false;
-                self.overlay_compact = false;
 
                 self.server_url = norm.clone();
                 if let Some(s) = self
@@ -1558,7 +1855,7 @@ impl RushHushApp {
                 self.server_info = None;
                 self.auth_error = None;
                 let mut tasks = vec![
-                    self.update_overlay_window(false),
+                    self.sync_overlay_window(),
                     Task::perform(
                         api_client::fetch_server_info(norm),
                         Message::ServerInfoLoaded,
@@ -1710,6 +2007,7 @@ impl RushHushApp {
                             "已接入纯 Rust 原生界面（iced GPU 渲染 · 双模 SFU/P2P · 自动保存登录）。"
                                 .to_string(),
                         );
+                        return self.sync_overlay_window();
                     }
                     Err(e) => {
                         self.auth_error = Some(e);
@@ -1794,10 +2092,9 @@ impl RushHushApp {
                 self.join_pwd_channel = None;
                 self.native_metrics = self.runtime.native_audio_stop();
                 self.native_test_on = false;
-                self.overlay_compact = false;
                 self.config.refresh_token = None;
                 self.persist_config();
-                let mut tasks = vec![self.update_overlay_window(false)];
+                let mut tasks = vec![self.sync_overlay_window()];
                 if let Some(lt) = leave_task {
                     tasks.push(lt);
                 }
@@ -1883,6 +2180,7 @@ impl RushHushApp {
                             joined.initial_transport,
                             joined.mesh_ticket,
                         );
+                        return self.sync_overlay_window();
                     }
                     Err(e) => {
                         if self.join_pwd_channel.is_some() {
@@ -1918,12 +2216,12 @@ impl RushHushApp {
                             },
                             move |_| Message::FinishStopAudio(ch_id.clone()),
                         );
-                        return Task::batch([leave_task, stop_delay]);
+                        return Task::batch([leave_task, stop_delay, self.sync_overlay_window()]);
                     }
                     if !self.native_test_on {
                         self.native_metrics = self.runtime.native_audio_stop();
                     }
-                    return leave_task;
+                    return Task::batch([leave_task, self.sync_overlay_window()]);
                 }
                 Task::none()
             }
@@ -2070,7 +2368,10 @@ impl RushHushApp {
                 )
             }
             Message::FilesPicked(paths) => self.enqueue_attachment_uploads(paths),
-            Message::FileDropped(path) => {
+            Message::FileDropped(win_id, path) => {
+                if self.overlay_window_id == Some(win_id) {
+                    return Task::none();
+                }
                 if self.user.is_none() {
                     return Task::none();
                 }
@@ -2377,16 +2678,84 @@ impl RushHushApp {
                 self.persist_config();
                 Task::none()
             }
-            Message::OverlayCompactToggled(v) => {
-                self.overlay_compact = v;
-                let _ = self.runtime.set_overlay_enabled(v);
-                self.active_popover = None;
-                self.persist_config();
-                self.update_overlay_window(v)
-            }
             Message::CloseToTrayToggled(v) => {
                 self.close_to_tray = v;
                 self.persist_config();
+                Task::none()
+            }
+            Message::OverlayEnabledToggled(v) => {
+                self.overlay_enabled = v;
+                let _ = self.runtime.set_overlay_enabled(v);
+                self.active_popover = None;
+                self.persist_config();
+                self.sync_overlay_window()
+            }
+            Message::OverlayLockedToggled(locked) => self.apply_overlay_lock_state(locked),
+            Message::OverlayAutoVoiceOnlyToggled(v) => {
+                self.overlay_auto_voice_only = v;
+                self.persist_config();
+                self.sync_overlay_window()
+            }
+            Message::OverlaySpeakingOnlyToggled(v) => {
+                self.overlay_speaking_only = v;
+                self.persist_config();
+                self.sync_overlay_window()
+            }
+            Message::OverlayShowHeaderToggled(v) => {
+                self.overlay_show_header = v;
+                self.persist_config();
+                self.sync_overlay_window()
+            }
+            Message::OverlayAnchorSelected(anchor) => {
+                self.overlay_anchor = anchor;
+                let target_h = self.overlay_target_height();
+                let (x, y) = overlay::compute_anchor_position(
+                    anchor,
+                    self.overlay_monitor_size.width,
+                    self.overlay_monitor_size.height,
+                    overlay::OVERLAY_WIDTH,
+                    target_h,
+                    self.overlay_x,
+                    self.overlay_y,
+                    overlay::OVERLAY_MARGIN,
+                );
+                self.overlay_x = x;
+                self.overlay_y = y;
+                self.persist_config();
+                if let Some(oid) = self.overlay_window_id {
+                    window::move_to(oid, Point::new(x, y))
+                } else {
+                    Task::none()
+                }
+            }
+            Message::OverlayOpacityChanged(v) => {
+                self.overlay_opacity = v.clamp(0.40, 1.0);
+                self.persist_config();
+                Task::none()
+            }
+            Message::OverlayMaxMembersChanged(n) => {
+                self.overlay_max_members = n.clamp(2, 16);
+                self.persist_config();
+                self.sync_overlay_window()
+            }
+            Message::OverlayToggleHotkeyChanged(k) => {
+                self.overlay_toggle_hotkey = k;
+                self.overlay_toggle_held = false;
+                self.persist_config();
+                Task::none()
+            }
+            Message::OverlayLockHotkeyChanged(k) => {
+                self.overlay_lock_hotkey = k;
+                self.overlay_lock_held = false;
+                self.persist_config();
+                Task::none()
+            }
+            Message::OverlayDragStart => {
+                if !self.overlay_locked {
+                    if let Some(oid) = self.overlay_window_id {
+                        return window::drag(oid);
+                    }
+                }
                 Task::none()
             }
             Message::InputDeviceSelected(d) => {
@@ -2481,12 +2850,16 @@ impl RushHushApp {
                 }
                 Task::none()
             }
-            Message::CursorMoved(p) => {
-                self.cursor_pos = p;
+            Message::CursorMoved(win_id, p) => {
+                if self.main_window_id == Some(win_id) {
+                    self.cursor_pos = p;
+                }
                 Task::none()
             }
-            Message::WindowResized(sz) => {
-                self.window_size = sz;
+            Message::WindowResized(win_id, sz) => {
+                if self.main_window_id == Some(win_id) {
+                    self.window_size = sz;
+                }
                 Task::none()
             }
             Message::OpenMemberCtxMenu {
@@ -3178,51 +3551,214 @@ impl RushHushApp {
         }
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, win: window::Id) -> Element<'_, Message> {
+        if self.overlay_window_id == Some(win) {
+            return self.view_game_overlay();
+        }
         if self.user.is_none() {
             self.view_login()
-        } else if self.overlay_compact {
-            self.view_compact_overlay()
         } else {
             self.view_workspace()
         }
     }
 
-    fn view_compact_overlay(&self) -> Element<'_, Message> {
-        let members = self
-            .joined_voice_id
-            .as_deref()
-            .and_then(|id| self.voice_states.get(id))
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-
+    fn view_game_overlay(&self) -> Element<'_, Message> {
+        let opacity = self.overlay_opacity.clamp(0.40, 1.0);
+        let capsule_alpha = 0.478 * opacity; // #0000007A scaled by user opacity
+        let idle_capsule_alpha = capsule_alpha * 0.65;
         let capsule_radius = Radius {
             top_left: 14.0,
             top_right: 5.0,
             bottom_right: 5.0,
             bottom_left: 14.0,
         };
-        let capsule_bg = iced::Color::from_rgba(0.0, 0.0, 0.0, 0.478); // #0000007A
 
-        let mut list_col = column![].spacing(5);
-        if members.is_empty() {
-            list_col = list_col.push(
-                container(
-                    text("未加入语音频道")
-                        .size(11)
-                        .color(th::TEXT_MUTED),
-                )
-                .padding([6, 12])
-                .style(th::box_asymmetric_radius(
-                    capsule_bg,
-                    iced::Color::from_rgba(1.0, 1.0, 1.0, 0.06),
-                    capsule_radius,
-                )),
+        let mut root_col = column![].spacing(overlay::OVERLAY_ROW_GAP);
+
+        if !self.overlay_locked {
+            let drag_bar = container(
+                row![
+                    mouse_area(
+                        container(
+                            text("⋮⋮ 拖动调整位置")
+                                .size(11)
+                                .color(th::TEXT_PRIMARY),
+                        )
+                        .width(Length::Fill)
+                        .padding([4, 6]),
+                    )
+                    .on_press(Message::OverlayDragStart)
+                    .interaction(mouse::Interaction::Grab),
+                    button(text("锁定").size(10))
+                        .padding([3, 8])
+                        .style(th::btn_p2p)
+                        .on_press(Message::OverlayLockedToggled(true)),
+                    button(text("×").size(11).color(th::TEXT_SECONDARY))
+                        .width(20)
+                        .height(20)
+                        .padding(0)
+                        .style(th::btn_channel(false))
+                        .on_press(Message::OverlayEnabledToggled(false)),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .height(overlay::OVERLAY_DRAG_BAR_H)
+            .padding([0, 4])
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .style(th::overlay_drag_bar());
+            root_col = root_col.push(drag_bar);
+        }
+
+        if self.overlay_show_header {
+            let ch_name = self
+                .joined_voice_id
+                .as_deref()
+                .and_then(|id| self.channels.iter().find(|c| c.id == id))
+                .map(|c| c.name.as_str())
+                .unwrap_or("未加入语音频道");
+            let (tr_short, tr_color) = match self.active_transport.as_str() {
+                "p2p_direct" | "p2p" => ("P2P", th::STATUS_P2P),
+                "p2p_relayed" => ("Relay", th::STATUS_RELAY),
+                _ => ("SFU", th::ACCENT_SFU),
+            };
+            let meta = if self.joined_voice_id.is_some() {
+                if let Some(rtt) = self.active_rtt_ms {
+                    format!("{tr_short} {rtt}ms")
+                } else {
+                    tr_short.to_string()
+                }
+            } else {
+                self.overlay_toggle_hotkey.clone()
+            };
+            let header_bg = iced::Color::from_rgba(0.0, 0.0, 0.0, (0.50 * opacity).clamp(0.15, 0.85));
+            let mut header_row = row![
+                container("")
+                    .width(6)
+                    .height(6)
+                    .style(th::circle_fill(if self.joined_voice_id.is_some() {
+                        tr_color
+                    } else {
+                        th::TEXT_MUTED
+                    })),
+                text(ch_name).size(11).color(th::TEXT_PRIMARY),
+                container("").width(Length::Fill),
+                text(meta).size(10).font(th::MONO_FONT).color(if self.joined_voice_id.is_some() {
+                    tr_color
+                } else {
+                    th::TEXT_MUTED
+                }),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            if self.deafened {
+                header_row = header_row.push(text("耳麦关").size(10).color(th::STATUS_DANGER));
+            } else if self.muted {
+                header_row = header_row.push(text("闭麦").size(10).color(th::STATUS_DANGER));
+            }
+
+            root_col = root_col.push(
+                container(header_row)
+                    .height(overlay::OVERLAY_HEADER_H)
+                    .padding([0, 9])
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .style(th::box_style(
+                        header_bg,
+                        iced::Color::from_rgba(1.0, 1.0, 1.0, 0.08 * opacity),
+                        6.0,
+                    )),
             );
+        }
+
+        let members = self.overlay_visible_members();
+        if members.is_empty() {
+            if !self.overlay_locked && self.joined_voice_id.is_none() {
+                // Show 2 lightweight preview capsules while positioning outside a voice channel.
+                for (sample_name, sample_speaking) in [("说话中示例", true), ("待机成员示例", false)] {
+                    let ring_color = if sample_speaking {
+                        th::STATUS_P2P
+                    } else {
+                        iced::Color::TRANSPARENT
+                    };
+                    let bg = iced::Color::from_rgba(
+                        0.0,
+                        0.0,
+                        0.0,
+                        if sample_speaking {
+                            capsule_alpha
+                        } else {
+                            idle_capsule_alpha
+                        },
+                    );
+                    let border = if sample_speaking {
+                        th::STATUS_P2P
+                    } else {
+                        iced::Color::from_rgba(1.0, 1.0, 1.0, 0.05 * opacity)
+                    };
+                    let name_color = if sample_speaking {
+                        th::TEXT_PRIMARY
+                    } else {
+                        iced::Color::from_rgba(0.824, 0.827, 0.843, 0.55)
+                    };
+                    let mut r = row![
+                        dual_ring_avatar(
+                            sample_name,
+                            ring_color,
+                            iced::Color::from_rgba(0.0, 0.0, 0.0, 0.65 * opacity),
+                            if sample_speaking {
+                                th::BG_ELEVATED
+                            } else {
+                                th::BG_RECESSED
+                            },
+                        ),
+                        text(sample_name).size(12).color(name_color),
+                        container("").width(Length::Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    if sample_speaking {
+                        r = r.push(text("说话中").size(10).color(th::STATUS_P2P));
+                    }
+                    root_col = root_col.push(
+                        container(r)
+                            .height(overlay::OVERLAY_ROW_H)
+                            .padding(Padding {
+                                top: 2.0,
+                                right: 10.0,
+                                bottom: 2.0,
+                                left: 3.0,
+                            })
+                            .align_y(Alignment::Center)
+                            .width(Length::Fill)
+                            .style(th::box_asymmetric_radius(bg, border, capsule_radius)),
+                    );
+                }
+            } else if !self.overlay_speaking_only || self.joined_voice_id.is_none() {
+                let placeholder = if self.joined_voice_id.is_none() {
+                    "未加入语音频道"
+                } else {
+                    "当前无人说话"
+                };
+                root_col = root_col.push(
+                    container(text(placeholder).size(11).color(th::TEXT_MUTED))
+                        .height(overlay::OVERLAY_ROW_H)
+                        .padding([0, 12])
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill)
+                        .style(th::box_asymmetric_radius(
+                            iced::Color::from_rgba(0.0, 0.0, 0.0, idle_capsule_alpha),
+                            iced::Color::from_rgba(1.0, 1.0, 1.0, 0.06 * opacity),
+                            capsule_radius,
+                        )),
+                );
+            }
         } else {
             for m in members {
                 let speaking = self.is_member_speaking(&m.user_id);
-                let is_muted = m.muted || m.server_muted;
+                let is_muted = m.muted || m.server_muted || m.deafened;
                 let ring_color = if is_muted {
                     th::STATUS_DANGER
                 } else if speaking {
@@ -3230,22 +3766,34 @@ impl RushHushApp {
                 } else {
                     iced::Color::TRANSPARENT
                 };
+                let bg = iced::Color::from_rgba(
+                    0.0,
+                    0.0,
+                    0.0,
+                    if speaking {
+                        capsule_alpha
+                    } else {
+                        idle_capsule_alpha
+                    },
+                );
                 let border_color = if speaking {
                     th::STATUS_P2P
                 } else if is_muted {
-                    iced::Color::from_rgba(0.965, 0.306, 0.329, 0.45)
+                    iced::Color::from_rgba(0.965, 0.306, 0.329, 0.55 * opacity)
                 } else {
-                    iced::Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                    iced::Color::from_rgba(1.0, 1.0, 1.0, 0.05 * opacity)
                 };
                 let name_color = if speaking {
                     th::TEXT_PRIMARY
                 } else if is_muted {
-                    th::TEXT_MUTED
+                    iced::Color::from_rgba(0.824, 0.827, 0.843, 0.72)
                 } else {
-                    th::TEXT_SECONDARY
+                    iced::Color::from_rgba(0.824, 0.827, 0.843, 0.55)
                 };
                 let state_text = if m.server_muted {
                     "禁言"
+                } else if m.deafened {
+                    "耳麦关"
                 } else if m.muted {
                     "静音"
                 } else if speaking {
@@ -3257,7 +3805,7 @@ impl RushHushApp {
                     dual_ring_avatar(
                         &m.display_name,
                         ring_color,
-                        iced::Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+                        iced::Color::from_rgba(0.0, 0.0, 0.0, 0.65 * opacity),
                         if speaking {
                             th::BG_ELEVATED
                         } else {
@@ -3276,9 +3824,9 @@ impl RushHushApp {
                         th::STATUS_P2P
                     }));
                 }
-                list_col = list_col.push(
+                root_col = root_col.push(
                     container(row_content)
-                        .height(29)
+                        .height(overlay::OVERLAY_ROW_H)
                         .padding(Padding {
                             top: 2.0,
                             right: 10.0,
@@ -3287,53 +3835,21 @@ impl RushHushApp {
                         })
                         .align_y(Alignment::Center)
                         .width(Length::Fill)
-                        .style(th::box_asymmetric_radius(
-                            capsule_bg,
-                            border_color,
-                            capsule_radius,
-                        )),
+                        .style(th::box_asymmetric_radius(bg, border_color, capsule_radius)),
                 );
             }
         }
 
-        let restore_btn = container(
-            button(
-                container(text("↗").size(12).color(th::TEXT_SECONDARY))
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill),
-            )
-            .width(22)
-            .height(22)
-            .padding(0)
-            .style(th::btn_channel(false))
-            .on_press(Message::OverlayCompactToggled(false)),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::End)
-        .align_y(Alignment::Start)
-        .padding(Padding {
-            top: 6.0,
-            right: 6.0,
-            bottom: 0.0,
-            left: 0.0,
-        });
-
-        let capsule_stack = container(scrollable(list_col).height(Length::Fill))
-            .padding(Padding {
-                top: 32.0,
-                right: 10.0,
-                bottom: 10.0,
-                left: 10.0,
-            })
+        let inner = container(root_col)
+            .padding(overlay::OVERLAY_PADDING)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        container(stack![capsule_stack, restore_btn])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(th::panel(iced::Color::from_rgba(0.059, 0.071, 0.078, 0.88)))
-            .into()
+        if !self.overlay_locked {
+            inner.style(th::overlay_unlocked_frame()).into()
+        } else {
+            inner.style(th::transparent_panel()).into()
+        }
     }
 
     fn view_login(&self) -> Element<'_, Message> {
@@ -4103,8 +4619,8 @@ impl RushHushApp {
                     .width(26)
                     .height(26)
                     .padding(0)
-                    .style(th::btn_dock_icon(self.overlay_compact, false, false))
-                    .on_press(Message::OverlayCompactToggled(true)),
+                    .style(th::btn_dock_icon(self.overlay_enabled, false, false))
+                    .on_press(Message::OverlayEnabledToggled(!self.overlay_enabled)),
                     button(
                         container(text("×").size(14))
                             .center_x(Length::Fill)
@@ -7166,6 +7682,13 @@ impl RushHushApp {
                             false
                         ))
                         .on_press(Message::SettingsTabChanged(SettingsTab::PttWindow)),
+                    button(text("游戏悬浮窗").size(12))
+                        .padding([7, 12])
+                        .style(th::btn_nav_tab(
+                            self.settings_tab == SettingsTab::Overlay,
+                            false
+                        ))
+                        .on_press(Message::SettingsTabChanged(SettingsTab::Overlay)),
                     button(text("服务器实例").size(12))
                         .padding([7, 12])
                         .style(th::btn_nav_tab(
@@ -7468,10 +7991,18 @@ impl RushHushApp {
                                     .on_toggle(Message::CloseToTrayToggled)
                                     .text_size(12),
                                 row![
-                                    button(text("切换为紧凑悬浮通话卡").size(12))
+                                    button(text(if self.overlay_enabled {
+                                        "关闭游戏悬浮窗"
+                                    } else {
+                                        "开启游戏悬浮窗"
+                                    }).size(12))
                                         .padding([7, 14])
                                         .style(th::btn_p2p)
-                                        .on_press(Message::OverlayCompactToggled(true)),
+                                        .on_press(Message::OverlayEnabledToggled(!self.overlay_enabled)),
+                                    button(text("游戏悬浮窗设置").size(12))
+                                        .padding([7, 14])
+                                        .style(th::btn_secondary(false))
+                                        .on_press(Message::SettingsTabChanged(SettingsTab::Overlay)),
                                     button(text("彻底退出客户端").size(12))
                                         .padding([7, 14])
                                         .style(th::btn_danger)
@@ -7486,6 +8017,231 @@ impl RushHushApp {
                         .style(th::card_style(th::BORDER_SUBTLE));
 
                         column![ptt_card, ux_card].spacing(14).into()
+                    }
+                    SettingsTab::Overlay => {
+                        let status_label = if self.overlay_window_id.is_some() {
+                            if self.overlay_locked {
+                                "运行中（已锁定 · 鼠标穿透）"
+                            } else {
+                                "运行中（已解锁 · 可拖动）"
+                            }
+                        } else if self.overlay_enabled && self.overlay_auto_voice_only {
+                            "已启用（加入语音频道后自动显示）"
+                        } else {
+                            "未开启"
+                        };
+                        let status_color = if self.overlay_window_id.is_some() {
+                            if self.overlay_locked {
+                                th::STATUS_P2P
+                            } else {
+                                th::STATUS_RELAY
+                            }
+                        } else if self.overlay_enabled {
+                            th::ACCENT_SFU
+                        } else {
+                            th::TEXT_MUTED
+                        };
+
+                        let control_card = container(
+                            column![
+                                row![
+                                    text("游戏内透明悬浮窗（Overlay）")
+                                        .size(15)
+                                        .color(th::TEXT_PRIMARY),
+                                    container("").width(Length::Fill),
+                                    container(text(status_label).size(11).color(status_color))
+                                        .padding([3, 8])
+                                        .style(th::box_style(
+                                            th::BG_INPUT,
+                                            status_color,
+                                            999.0,
+                                        )),
+                                ]
+                                .align_y(Alignment::Center),
+                                text("独立无边框全透明置顶窗口，不占任务栏与 Alt+Tab，支持鼠标穿透防误触与游戏内全局快捷键。")
+                                    .size(12)
+                                    .color(th::TEXT_SECONDARY),
+                                checkbox(self.overlay_enabled)
+                                    .label("启用游戏内悬浮窗")
+                                    .on_toggle(Message::OverlayEnabledToggled)
+                                    .text_size(12),
+                                checkbox(self.overlay_auto_voice_only)
+                                    .label("仅在加入语音频道时自动显示（解锁调整位置时始终可见）")
+                                    .on_toggle(Message::OverlayAutoVoiceOnlyToggled)
+                                    .text_size(12),
+                                row![
+                                    if self.overlay_locked {
+                                        button(text("解锁并拖动位置").size(12))
+                                            .padding([7, 14])
+                                            .style(th::btn_secondary(false))
+                                            .on_press(Message::OverlayLockedToggled(false))
+                                    } else {
+                                        button(text("锁定位置（启用穿透）").size(12))
+                                            .padding([7, 14])
+                                            .style(th::btn_p2p)
+                                            .on_press(Message::OverlayLockedToggled(true))
+                                    },
+                                    button(text(if self.overlay_enabled {
+                                        "立即隐藏"
+                                    } else {
+                                        "立即开启"
+                                    }).size(12))
+                                        .padding([7, 14])
+                                        .style(th::btn_secondary(self.overlay_enabled))
+                                        .on_press(Message::OverlayEnabledToggled(!self.overlay_enabled)),
+                                ]
+                                .spacing(8),
+                            ]
+                            .spacing(10),
+                        )
+                        .padding(18)
+                        .width(Length::Fill)
+                        .style(th::card_style(th::BORDER_SUBTLE));
+
+                        let mut anchor_row = row![].spacing(6);
+                        for &anchor in OverlayAnchor::PRESETS {
+                            anchor_row = anchor_row.push(
+                                button(text(anchor.label()).size(12))
+                                    .padding([6, 12])
+                                    .style(th::btn_secondary(self.overlay_anchor == anchor))
+                                    .on_press(Message::OverlayAnchorSelected(anchor)),
+                            );
+                        }
+
+                        let mut max_row = row![].spacing(6);
+                        for n in [4u8, 8u8, 12u8] {
+                            max_row = max_row.push(
+                                button(text(format!("{n} 人")).size(12))
+                                    .padding([6, 12])
+                                    .style(th::btn_secondary(self.overlay_max_members == n))
+                                    .on_press(Message::OverlayMaxMembersChanged(n)),
+                            );
+                        }
+
+                        let appearance_card = container(
+                            column![
+                                text("位置与显示外观").size(15).color(th::TEXT_PRIMARY),
+                                row![
+                                    text("屏幕停靠角落").size(12).color(th::TEXT_SECONDARY),
+                                    container("").width(Length::Fill),
+                                    text(format!(
+                                        "当前：{} ({:.0}, {:.0})",
+                                        self.overlay_anchor.label(),
+                                        self.overlay_x,
+                                        self.overlay_y
+                                    ))
+                                    .size(11)
+                                    .font(th::MONO_FONT)
+                                    .color(th::TEXT_MUTED),
+                                ]
+                                .align_y(Alignment::Center),
+                                anchor_row,
+                                checkbox(self.overlay_speaking_only)
+                                    .label("仅显示正在说话的成员")
+                                    .on_toggle(Message::OverlaySpeakingOnlyToggled)
+                                    .text_size(12),
+                                checkbox(self.overlay_show_header)
+                                    .label("显示顶部频道名与网络延迟微栏")
+                                    .on_toggle(Message::OverlayShowHeaderToggled)
+                                    .text_size(12),
+                                column![
+                                    row![
+                                        text("最大显示成员数").size(12).color(th::TEXT_SECONDARY),
+                                        container("").width(Length::Fill),
+                                    ],
+                                    max_row,
+                                ]
+                                .spacing(6),
+                                column![
+                                    row![
+                                        text("胶囊不透明度").size(12).color(th::TEXT_SECONDARY),
+                                        container("").width(Length::Fill),
+                                        text(format!(
+                                            "{}%",
+                                            (self.overlay_opacity * 100.0).round() as u32
+                                        ))
+                                        .size(11)
+                                        .font(th::MONO_FONT)
+                                        .color(th::ACCENT_SFU),
+                                    ],
+                                    slider(
+                                        0.40..=1.0,
+                                        self.overlay_opacity,
+                                        Message::OverlayOpacityChanged,
+                                    )
+                                    .step(0.05_f32),
+                                ]
+                                .spacing(4),
+                            ]
+                            .spacing(10),
+                        )
+                        .padding(18)
+                        .width(Length::Fill)
+                        .style(th::card_style(th::BORDER_SUBTLE));
+
+                        let toggle_keys: Vec<String> = overlay::SUPPORTED_TOGGLE_HOTKEYS
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect();
+                        let lock_keys: Vec<String> = overlay::SUPPORTED_LOCK_HOTKEYS
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect();
+
+                        let hotkey_card = container(
+                            column![
+                                text("全局快捷键与兼容性说明")
+                                    .size(15)
+                                    .color(th::TEXT_PRIMARY),
+                                row![
+                                    column![
+                                        text("显示 / 隐藏悬浮窗")
+                                            .size(11)
+                                            .color(th::TEXT_MUTED),
+                                        pick_list(
+                                            toggle_keys,
+                                            Some(self.overlay_toggle_hotkey.clone()),
+                                            Message::OverlayToggleHotkeyChanged,
+                                        )
+                                        .text_size(12)
+                                        .width(Length::Fill),
+                                    ]
+                                    .spacing(4)
+                                    .width(Length::Fill),
+                                    column![
+                                        text("锁定 / 解锁拖动")
+                                            .size(11)
+                                            .color(th::TEXT_MUTED),
+                                        pick_list(
+                                            lock_keys,
+                                            Some(self.overlay_lock_hotkey.clone()),
+                                            Message::OverlayLockHotkeyChanged,
+                                        )
+                                        .text_size(12)
+                                        .width(Length::Fill),
+                                    ]
+                                    .spacing(4)
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(12),
+                                container(
+                                    text("提示：原生透明置顶窗口完美支持无边框全屏（Borderless Fullscreen）与窗口化游戏，且不注入任何游戏进程、无反作弊封号风险。独占全屏（Exclusive Fullscreen）下请将游戏切换为无边框窗口模式。")
+                                        .size(11)
+                                        .color(th::TEXT_MUTED),
+                                )
+                                .padding([8, 12])
+                                .width(Length::Fill)
+                                .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 6.0)),
+                            ]
+                            .spacing(10),
+                        )
+                        .padding(18)
+                        .width(Length::Fill)
+                        .style(th::card_style(th::BORDER_SUBTLE));
+
+                        column![control_card, appearance_card, hotkey_card]
+                            .spacing(14)
+                            .into()
                     }
                     SettingsTab::Servers => {
                         let mut srv_list = column![].spacing(6);
@@ -8150,19 +8906,11 @@ fn load_device_choices(runtime: &AppRuntime) -> (Vec<DeviceChoice>, Vec<DeviceCh
 }
 
 pub fn main() -> iced::Result {
-    let icon =
-        window::icon::from_rgba(APP_ICON_RGBA.to_vec(), APP_ICON_DIM, APP_ICON_DIM).ok();
-    iced::application(RushHushApp::boot, RushHushApp::update, RushHushApp::view)
+    iced::daemon(RushHushApp::boot, RushHushApp::update, RushHushApp::view)
         .title(RushHushApp::title)
-        .theme(th::app_theme())
+        .theme(RushHushApp::theme)
+        .style(RushHushApp::style)
         .subscription(RushHushApp::subscription)
         .default_font(Font::with_name("Microsoft YaHei"))
-        .window(window::Settings {
-            icon,
-            size: FULL_WINDOW_SIZE,
-            position: window::Position::Centered,
-            exit_on_close_request: false,
-            ..Default::default()
-        })
         .run()
 }
