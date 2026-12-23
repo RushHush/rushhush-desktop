@@ -8,12 +8,15 @@
 //!   - `deep-filter-rt` (pure Rust DeepFilterNet3 with embedded model, MIT/Apache-2.0, strong mode)
 
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 #[cfg(feature = "deepfilternet")]
 use deep_filter_rt::tract::DfTract;
 #[cfg(feature = "deepfilternet")]
 use ndarray::Array2;
 use serde::{Deserialize, Serialize};
+
+use crate::audio_dsp_plugin::{AudioDspPluginSlot, DspHookPoint};
 
 pub const SAMPLE_RATE_HZ: f32 = 48_000.0;
 pub const FRAME_SAMPLES: usize = 480; // 10ms @ 48kHz (exact RNNoise & half-Opus frame size)
@@ -278,12 +281,14 @@ impl VadGate {
     }
 }
 
-/// Complete desktop capture DSP chain (`HPF -> NoiseSuppressor -> VadGate`).
+/// Complete desktop capture DSP chain (`HPF -> NoiseSuppressor -> VadGate`) with an optional
+/// real-time safe `audio-dsp` plugin extension slot ([`AudioDspPluginSlot`]).
 pub struct DspChain {
     cfg: DspConfig,
     hpf: Option<HighPassFilter>,
     suppressor: Box<dyn NoiseSuppressor>,
     gate: VadGate,
+    plugin_slot: Option<Arc<AudioDspPluginSlot>>,
 }
 
 impl DspChain {
@@ -299,7 +304,29 @@ impl DspChain {
             hpf,
             suppressor,
             gate,
+            plugin_slot: None,
         }
+    }
+
+    /// Creates a [`DspChain`] with an attached `audio-dsp` plugin slot.
+    pub fn with_plugin_slot(
+        cfg: DspConfig,
+        suppressor: Box<dyn NoiseSuppressor>,
+        plugin_slot: Arc<AudioDspPluginSlot>,
+    ) -> Self {
+        let mut chain = Self::new(cfg, suppressor);
+        chain.plugin_slot = Some(plugin_slot);
+        chain
+    }
+
+    /// Attaches or detaches an `audio-dsp` plugin slot on this chain.
+    pub fn set_plugin_slot(&mut self, plugin_slot: Option<Arc<AudioDspPluginSlot>>) {
+        self.plugin_slot = plugin_slot;
+    }
+
+    /// Returns a reference to the attached `audio-dsp` plugin slot, if any.
+    pub fn plugin_slot(&self) -> Option<&Arc<AudioDspPluginSlot>> {
+        self.plugin_slot.as_ref()
     }
 
     /// Processes a single 10ms frame in-place, returning `(vad_prob, gate_open)`.
@@ -307,19 +334,35 @@ impl DspChain {
         if self.cfg.music_bypass {
             return (1.0, true);
         }
+        let hook = self.plugin_slot.as_ref().map(|slot| slot.hook_point());
         if let Some(hpf) = self.hpf.as_mut() {
             hpf.process_frame(frame);
+        }
+        if hook == Some(DspHookPoint::PreSuppressor) {
+            if let Some(slot) = self.plugin_slot.as_ref() {
+                let _ = slot.process_frame(frame);
+            }
         }
         let vad = if self.cfg.noise_mode == NoiseMode::Off {
             BypassSuppressor.process_frame(frame)
         } else {
             self.suppressor.process_frame(frame)
         };
+        if hook == Some(DspHookPoint::PostSuppressor) {
+            if let Some(slot) = self.plugin_slot.as_ref() {
+                let _ = slot.process_frame(frame);
+            }
+        }
         let open = if self.cfg.gate_enabled {
             self.gate.process_frame(frame, vad)
         } else {
             true
         };
+        if hook == Some(DspHookPoint::PostGate) {
+            if let Some(slot) = self.plugin_slot.as_ref() {
+                let _ = slot.process_frame(frame);
+            }
+        }
         (vad, open)
     }
 
@@ -329,6 +372,9 @@ impl DspChain {
         }
         self.suppressor.reset();
         self.gate.reset();
+        if let Some(slot) = self.plugin_slot.as_ref() {
+            slot.try_reset();
+        }
     }
 }
 

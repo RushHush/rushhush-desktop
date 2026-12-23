@@ -6,6 +6,7 @@
 //! WebView dependency:
 //!
 //! - Audio: `native_audio` (cpal I/O), `audio_dsp` (DeepFilterNet3 / RNNoise),
+//!   `audio_dsp_plugin` (V2.5 pluggable `audio-dsp` slot & MIT CLAP host boundary),
 //!   `audio_frame`, `audio_quality`, `jitter_buffer`
 //! - Transport & signaling: `sfu_client` (WebRTC SFU), `p2p_engine`,
 //!   `p2p_bridge`, `api_client` (REST + WS)
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 pub mod api_client;
 pub mod audio_dsp;
+pub mod audio_dsp_plugin;
 pub mod audio_frame;
 pub mod audio_quality;
 pub mod commands;
