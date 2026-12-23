@@ -603,6 +603,53 @@ pub fn parse_bridge_json(data: &[u8]) -> Result<Value, String> {
 // Pattern validators & Error/Method/Event enums (§3–§4)
 // ---------------------------------------------------------------------------
 
+/// Validates a strict CIDR-less canonical dotted-quad IPv4 address matching
+/// `^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$`.
+pub fn is_valid_dotted_quad_ipv4(s: &str) -> bool {
+    let mut parts = s.split('.');
+    for _ in 0..4 {
+        let Some(oct) = parts.next() else {
+            return false;
+        };
+        if oct.is_empty() || oct.len() > 3 || !oct.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if oct.len() > 1 && oct.starts_with('0') {
+            return false;
+        }
+        if oct.parse::<u8>().is_err() {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
+/// Strips any `/prefix` CIDR suffix (accepting only valid IPv4 prefix lengths
+/// `0..=32`) and returns a canonical dotted-quad IPv4 string, or `None` if invalid.
+pub fn sanitize_virtual_ipv4(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    let bare = match s.split_once('/') {
+        Some((ip, prefix)) => {
+            let p = prefix.trim();
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            if p.parse::<u8>().ok()? > 32 {
+                return None;
+            }
+            ip.trim()
+        }
+        None => s,
+    };
+    is_valid_dotted_quad_ipv4(bare).then(|| bare.to_string())
+}
+
+/// Validates a Game LAN channel ID against `^[A-Za-z0-9_-]{1,64}$`.
+pub fn sanitize_game_lan_channel_id(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    is_valid_id_token(s).then(|| s.to_string())
+}
+
 /// `^[A-Za-z0-9_-]{1,64}$` (used for both `requestId` and `entityId`).
 pub fn is_valid_id_token(s: &str) -> bool {
     !s.is_empty()
@@ -1179,6 +1226,12 @@ pub struct VoiceMember {
     pub deafened: bool,
     pub server_muted: bool,
     pub speaking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_lan_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_ipv4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_lan_channel_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1212,6 +1265,28 @@ impl VoiceState {
         })
     }
 
+    /// Returns `true` if `self_member` or any member's Game LAN fields differ.
+    pub fn has_game_lan_diff(&self, other: &Self) -> bool {
+        let same_member = |a: &VoiceMember, b: &VoiceMember| {
+            a.user_id == b.user_id
+                && a.game_lan_active == b.game_lan_active
+                && a.virtual_ipv4 == b.virtual_ipv4
+                && a.game_lan_channel_id == b.game_lan_channel_id
+        };
+        let self_diff = match (&self.self_member, &other.self_member) {
+            (Some(a), Some(b)) => !same_member(a, b),
+            (None, None) => false,
+            _ => true,
+        };
+        if self_diff || self.members.len() != other.members.len() {
+            return true;
+        }
+        self.members
+            .iter()
+            .zip(other.members.iter())
+            .any(|(a, b)| !same_member(a, b))
+    }
+
     /// Builds a sanitized read-only `VoiceState` snapshot from desktop runtime state.
     pub fn from_desktop_state(
         joined_channel_id: Option<&str>,
@@ -1237,6 +1312,9 @@ impl VoiceState {
                 deafened: m.deafened,
                 server_muted: m.server_muted,
                 speaking: speaking_user_ids.iter().any(|id| id == &m.user_id),
+                game_lan_active: Some(m.game_lan_active),
+                virtual_ipv4: sanitize_virtual_ipv4(m.virtual_ipv4.as_deref()),
+                game_lan_channel_id: sanitize_game_lan_channel_id(m.game_lan_channel_id.as_deref()),
             })
             .collect();
         let self_member = self_user_id
@@ -1412,6 +1490,9 @@ fn validate_voice_member(v: &Value) -> Result<(), String> {
             "deafened",
             "serverMuted",
             "speaking",
+            "gameLanActive",
+            "virtualIpv4",
+            "gameLanChannelId",
         ],
         "voiceMember",
     )?;
@@ -1432,6 +1513,25 @@ fn validate_voice_member(v: &Value) -> Result<(), String> {
     for bfield in ["muted", "deafened", "serverMuted", "speaking"] {
         if !obj.get(bfield).is_some_and(Value::is_boolean) {
             return Err(format!("voiceMember.{bfield} must be boolean"));
+        }
+    }
+    if let Some(active) = obj.get("gameLanActive") {
+        if !active.is_boolean() {
+            return Err("voiceMember.gameLanActive must be boolean".into());
+        }
+    }
+    if let Some(ip) = obj.get("virtualIpv4") {
+        match ip {
+            Value::Null => {}
+            Value::String(s) if is_valid_dotted_quad_ipv4(s) => {}
+            _ => return Err("voiceMember.virtualIpv4 must be dotted-quad IPv4 or null".into()),
+        }
+    }
+    if let Some(cid) = obj.get("gameLanChannelId") {
+        match cid {
+            Value::Null => {}
+            Value::String(s) if is_valid_id_token(s) => {}
+            _ => return Err("voiceMember.gameLanChannelId must be entityId or null".into()),
         }
     }
     Ok(())

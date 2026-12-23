@@ -16,16 +16,17 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use rushhush_core::api_client::{Attachment, ChatMessage};
+use rushhush_core::api_client::{Attachment, ChatMessage, VoiceMemberState};
 use rushhush_core::plugin_bridge::{
     build_host_dispatch_js, build_init_script, execute_net_fetch, is_blocked_ip,
-    is_forbidden_net_header, is_same_plugin_origin, parse_bridge_json, plugin_entry_wry_url,
-    plugin_origin_for_platform, plugin_origin_host, validate_bridge_message,
+    is_forbidden_net_header, is_same_plugin_origin, is_valid_dotted_quad_ipv4,
+    parse_bridge_json, plugin_entry_wry_url, plugin_origin_for_platform, plugin_origin_host,
+    sanitize_game_lan_channel_id, sanitize_virtual_ipv4, validate_bridge_message,
     validate_event_data_schema, validate_net_fetch_url, BridgeAction, BridgeError,
     BridgeErrorCode, BridgeEventKind, BridgeIncomingOutcome, BridgeMethod, BridgeSession,
     BridgeSessionConfig, BridgeTheme, LaunchSource, MessageSummary, NetFetchRequest,
-    PluginKvStore, PluginProtocolHandler, GRAPHITE_DARK_THEME_VARS, MAX_PLUGIN_TO_HOST_BYTES,
-    STRICT_CSP_HEADER,
+    PluginKvStore, PluginProtocolHandler, VoiceMember, VoiceState, GRAPHITE_DARK_THEME_VARS,
+    MAX_PLUGIN_TO_HOST_BYTES, STRICT_CSP_HEADER,
 };
 use rushhush_core::plugin_package::{
     verify_package, FileHashEntry, PluginErrorCode, VerifyOptions,
@@ -1036,4 +1037,276 @@ fn install_load_verified_and_protocol_serve_web_extension_end_to_end() {
     assert_eq!(err.code, PluginErrorCode::PluginHashMismatch);
 
     let _ = fs::remove_dir_all(&plugins_dir);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Game LAN optional read-only fields on VoiceMember (desktop#18)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn voice_member_gamelan_sanitizes_cidr_and_drops_invalid_values() {
+    assert!(is_valid_dotted_quad_ipv4("10.144.12.5"));
+    assert!(is_valid_dotted_quad_ipv4("0.0.0.0"));
+    assert!(is_valid_dotted_quad_ipv4("255.255.255.255"));
+    assert!(!is_valid_dotted_quad_ipv4("10.144.12.999"));
+    assert!(!is_valid_dotted_quad_ipv4("10.144.12.5/24"));
+    assert!(!is_valid_dotted_quad_ipv4("10.01.12.5"));
+    assert!(!is_valid_dotted_quad_ipv4("10.144.12"));
+    assert!(!is_valid_dotted_quad_ipv4("10.144.12.5.1"));
+    assert!(!is_valid_dotted_quad_ipv4("::1"));
+
+    assert_eq!(
+        sanitize_virtual_ipv4(Some("10.144.20.2/24")).as_deref(),
+        Some("10.144.20.2")
+    );
+    assert_eq!(
+        sanitize_virtual_ipv4(Some("  10.144.12.5/32 ")).as_deref(),
+        Some("10.144.12.5")
+    );
+    assert_eq!(
+        sanitize_virtual_ipv4(Some("10.144.12.5")).as_deref(),
+        Some("10.144.12.5")
+    );
+    assert_eq!(sanitize_virtual_ipv4(Some("10.144.20.2/33")), None);
+    assert_eq!(sanitize_virtual_ipv4(Some("10.144.20.2/bad")), None);
+    assert_eq!(sanitize_virtual_ipv4(Some("10.144.12.999/24")), None);
+    assert_eq!(sanitize_virtual_ipv4(Some("not-an-ip")), None);
+    assert_eq!(sanitize_virtual_ipv4(Some("")), None);
+    assert_eq!(sanitize_virtual_ipv4(None), None);
+
+    assert_eq!(
+        sanitize_game_lan_channel_id(Some("ch_01J0000000000000000000000G")).as_deref(),
+        Some("ch_01J0000000000000000000000G")
+    );
+    assert_eq!(sanitize_game_lan_channel_id(Some("bad channel!")), None);
+    assert_eq!(sanitize_game_lan_channel_id(Some("")), None);
+    let too_long = "a".repeat(65);
+    assert_eq!(sanitize_game_lan_channel_id(Some(&too_long)), None);
+
+    let members = vec![
+        VoiceMemberState {
+            user_id: "u_alice".into(),
+            display_name: "Alice".into(),
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            game_lan_active: true,
+            virtual_ipv4: Some("10.144.20.2/24".into()),
+            game_lan_channel_id: Some("ch_lan_1".into()),
+            ..Default::default()
+        },
+        VoiceMemberState {
+            user_id: "u_bob".into(),
+            display_name: "Bob".into(),
+            muted: true,
+            deafened: false,
+            server_muted: false,
+            game_lan_active: false,
+            virtual_ipv4: Some("10.144.20.999".into()),
+            game_lan_channel_id: Some("bad channel!".into()),
+            ..Default::default()
+        },
+    ];
+    let vs = VoiceState::from_desktop_state(
+        Some("ch_voice_1"),
+        "p2p_direct",
+        Some("u_alice"),
+        &members,
+        &["u_alice".into()],
+    );
+    let wire = vs.to_wire_value();
+    validate_event_data_schema(BridgeEventKind::VoiceStateChanged, &wire)
+        .expect("sanitized voice.stateChanged payload must satisfy schema");
+
+    assert_eq!(wire["self"]["gameLanActive"], json!(true));
+    assert_eq!(wire["self"]["virtualIpv4"], json!("10.144.20.2"));
+    assert_eq!(wire["self"]["gameLanChannelId"], json!("ch_lan_1"));
+
+    let bob_obj = wire["members"][1].as_object().unwrap();
+    assert_eq!(bob_obj.get("gameLanActive"), Some(&json!(false)));
+    assert!(!bob_obj.contains_key("virtualIpv4"));
+    assert!(!bob_obj.contains_key("gameLanChannelId"));
+
+    // Explicit None omits all three optional fields for backwards compatibility.
+    let legacy = VoiceMember {
+        user_id: "u_old".into(),
+        display_name: "Old".into(),
+        muted: false,
+        deafened: false,
+        server_muted: false,
+        speaking: false,
+        game_lan_active: None,
+        virtual_ipv4: None,
+        game_lan_channel_id: None,
+    };
+    let legacy_val = serde_json::to_value(&legacy).unwrap();
+    let legacy_obj = legacy_val.as_object().unwrap();
+    assert!(!legacy_obj.contains_key("gameLanActive"));
+    assert!(!legacy_obj.contains_key("virtualIpv4"));
+    assert!(!legacy_obj.contains_key("gameLanChannelId"));
+
+    // has_game_lan_diff detects Game LAN updates independently of speaking flicker.
+    let mut vs_speaking = vs.clone();
+    vs_speaking.members[0].speaking = false;
+    vs_speaking.self_member.as_mut().unwrap().speaking = false;
+    assert!(!vs.has_game_lan_diff(&vs_speaking));
+
+    let mut vs_ip_changed = vs.clone();
+    vs_ip_changed.members[0].virtual_ipv4 = Some("10.144.20.9".into());
+    assert!(vs.has_game_lan_diff(&vs_ip_changed));
+}
+
+#[test]
+fn voice_state_changed_gamelan_matches_docs_valid_and_invalid_fixtures() {
+    // Matches rushhush-docs specs/fixtures/plugin-v2/bridge-message/valid/event-voice-stateChanged-gamelan.json
+    let valid_fixture = json!({
+        "rhb": 1,
+        "type": "event",
+        "event": "voice.stateChanged",
+        "seq": 14,
+        "data": {
+            "inVoice": true,
+            "channelId": "ch_01J0000000000000000000000C",
+            "activeTransport": "p2p_direct",
+            "self": {
+                "userId": "u_01J0000000000000000000000A",
+                "displayName": "Alice",
+                "muted": false,
+                "deafened": false,
+                "serverMuted": false,
+                "speaking": true,
+                "gameLanActive": true,
+                "virtualIpv4": "10.144.12.5",
+                "gameLanChannelId": "ch_01J0000000000000000000000G"
+            },
+            "members": [
+                {
+                    "userId": "u_01J0000000000000000000000A",
+                    "displayName": "Alice",
+                    "muted": false,
+                    "deafened": false,
+                    "serverMuted": false,
+                    "speaking": true,
+                    "gameLanActive": true,
+                    "virtualIpv4": "10.144.12.5",
+                    "gameLanChannelId": "ch_01J0000000000000000000000G"
+                },
+                {
+                    "userId": "u_01J0000000000000000000000B",
+                    "displayName": "Bob",
+                    "muted": true,
+                    "deafened": false,
+                    "serverMuted": false,
+                    "speaking": false,
+                    "gameLanActive": false,
+                    "virtualIpv4": null,
+                    "gameLanChannelId": null
+                }
+            ]
+        }
+    });
+    validate_bridge_message(&valid_fixture)
+        .expect("event-voice-stateChanged-gamelan.json fixture must validate");
+
+    // Verify VoiceState::from_desktop_state serializes Alice's fields identically to the fixture.
+    let vs = VoiceState::from_desktop_state(
+        Some("ch_01J0000000000000000000000C"),
+        "p2p_direct",
+        Some("u_01J0000000000000000000000A"),
+        &[
+            VoiceMemberState {
+                user_id: "u_01J0000000000000000000000A".into(),
+                display_name: "Alice".into(),
+                muted: false,
+                deafened: false,
+                server_muted: false,
+                game_lan_active: true,
+                virtual_ipv4: Some("10.144.12.5/24".into()),
+                game_lan_channel_id: Some("ch_01J0000000000000000000000G".into()),
+                ..Default::default()
+            },
+            VoiceMemberState {
+                user_id: "u_01J0000000000000000000000B".into(),
+                display_name: "Bob".into(),
+                muted: true,
+                deafened: false,
+                server_muted: false,
+                game_lan_active: false,
+                virtual_ipv4: None,
+                game_lan_channel_id: None,
+                ..Default::default()
+            },
+        ],
+        &["u_01J0000000000000000000000A".into()],
+    );
+    let serialized = vs.to_wire_value();
+    assert_eq!(serialized["self"], valid_fixture["data"]["self"]);
+    assert_eq!(serialized["members"][0], valid_fixture["data"]["members"][0]);
+    validate_event_data_schema(BridgeEventKind::VoiceStateChanged, &serialized)
+        .expect("serialized VoiceState must validate");
+
+    // Deserializing fixture with explicit nulls works cleanly.
+    let bob: VoiceMember = serde_json::from_value(valid_fixture["data"]["members"][1].clone())
+        .expect("Bob with null optional fields must deserialize");
+    assert_eq!(bob.game_lan_active, Some(false));
+    assert_eq!(bob.virtual_ipv4, None);
+    assert_eq!(bob.game_lan_channel_id, None);
+
+    // Invalid fixtures from rushhush-docs must all be rejected.
+    let invalid_cases = [
+        json!({
+            "rhb": 1, "type": "event", "event": "voice.stateChanged", "seq": 15,
+            "data": {
+                "inVoice": true, "channelId": "ch_1", "activeTransport": "sfu",
+                "self": {
+                    "userId": "u_1", "displayName": "Alice",
+                    "muted": false, "deafened": false, "serverMuted": false, "speaking": false,
+                    "gameLanActive": true, "virtualIpv4": "10.144.12.999", "gameLanChannelId": "ch_1"
+                },
+                "members": []
+            }
+        }),
+        json!({
+            "rhb": 1, "type": "event", "event": "voice.stateChanged", "seq": 16,
+            "data": {
+                "inVoice": true, "channelId": "ch_1", "activeTransport": "sfu",
+                "self": {
+                    "userId": "u_1", "displayName": "Alice",
+                    "muted": false, "deafened": false, "serverMuted": false, "speaking": false,
+                    "gameLanActive": true, "virtualIpv4": "10.144.12.5/24", "gameLanChannelId": "ch_1"
+                },
+                "members": []
+            }
+        }),
+        json!({
+            "rhb": 1, "type": "event", "event": "voice.stateChanged", "seq": 17,
+            "data": {
+                "inVoice": true, "channelId": "ch_1", "activeTransport": "sfu",
+                "self": {
+                    "userId": "u_1", "displayName": "Alice",
+                    "muted": false, "deafened": false, "serverMuted": false, "speaking": false,
+                    "gameLanActive": "true", "virtualIpv4": null, "gameLanChannelId": null
+                },
+                "members": []
+            }
+        }),
+        json!({
+            "rhb": 1, "type": "event", "event": "voice.stateChanged", "seq": 18,
+            "data": {
+                "inVoice": true, "channelId": "ch_1", "activeTransport": "sfu",
+                "self": {
+                    "userId": "u_1", "displayName": "Alice",
+                    "muted": false, "deafened": false, "serverMuted": false, "speaking": false,
+                    "gameLanActive": true, "virtualIpv4": "10.144.12.5", "gameLanChannelId": "bad channel!"
+                },
+                "members": []
+            }
+        }),
+    ];
+    for (i, case) in invalid_cases.iter().enumerate() {
+        assert!(
+            validate_bridge_message(case).is_err(),
+            "invalid gamelan case {i} was unexpectedly accepted"
+        );
+    }
 }
