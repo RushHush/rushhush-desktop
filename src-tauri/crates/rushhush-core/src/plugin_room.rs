@@ -1671,7 +1671,7 @@ mod tests {
         let origin_b = "https://other.example.com";
         let kid_1 = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let kid_2 = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let src_1 = "registry:https://rushhush.github.io/rushhush-plugins/index.json";
+        let src_1 = "registry:https://rushhush.github.io/plugins/index.json";
         let src_2 = "direct:https://voice.example.com";
         let perms_base = vec!["channel.read".to_string(), "voice.state".to_string()];
 

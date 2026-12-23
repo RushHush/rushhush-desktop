@@ -18,7 +18,7 @@
 - **V1 进程外 Sidecar 插件宿主与独立 EasyTier 插件**：
   - **真热拔插、崩溃隔离**：采用 Windows Named Pipe（`first_pipe_instance` + `reject_remote_clients`）与 Unix Domain Socket（`0600` + 自动清理）、9 字节小端分帧与 256-bit `RUSHHUSH_PLUGIN_TOKEN` 鉴权（`FrameKind` 7/8/9 为 V2 音视频/共享内存预留）。
   - **双向 EOF 清理与日志防死锁**：插件崩溃时宿主立即清理 UI 槽位并经 `session.capabilities_update` 自动回落 SFU；宿主退出/强杀时插件立即回收子进程；`stdout/stderr` 异步排空至 120 行环形缓冲。
-  - **独立插件仓库 [`rushhush-plugins`](https://github.com/RushHush/rushhush-plugins) + Builtin Fallback**：官方外置插件（`rushhush.easytier`、`rushhush.screenshare`）已迁移至官方插件仓库统一维护与分发（默认插件库 `https://rushhush.github.io/rushhush-plugins/index.json`）；未安装外置 `rushhush-plugin-easytier` 时主程序自动启用 `BuiltinFallback`（单 `easytier-core` 进程 Game LAN 优先，语音 P2P 附加其上）。
+  - **独立插件仓库 [`rushhush-plugins`](https://github.com/RushHush/rushhush-plugins) + Builtin Fallback**：官方外置插件（`rushhush.easytier`、`rushhush.screenshare`）源码位于 `rushhush-plugins`，默认官方插件库索引由官网托管于 `https://rushhush.github.io/plugins/index.json`；未安装外置 `rushhush-plugin-easytier` 时主程序自动启用 `BuiltinFallback`（单 `easytier-core` 进程 Game LAN 优先，语音 P2P 附加其上）。
   - **声明式 UI 热拔插**：提供 **「设置 → 插件管理」** Tab、`VoiceDockAction` 与 `OverlayBadge` 槽位、12 类基础控件原语（上限 256 节点 / 16 层）与本地乐观草稿态 `PluginUiDrafts`。
 - **频道协同 EasyTier 配置页（`easytier_config.rs`）**：
   - 房间名/密钥/基础节点/默认 IP 严格与当前 RushHush 频道 `MeshTicket` 保持一致。
@@ -70,7 +70,7 @@ src-tauri/                              # Cargo Workspace 根（共享 Cargo.loc
   1. 用户插件目录：Windows `%APPDATA%\RushHush\plugins\<id>\manifest.json`；Unix `$XDG_CONFIG_HOME/rushhush/plugins/<id>/manifest.json` 或 `~/.config/rushhush/plugins/<id>/manifest.json`
   2. 随安装包目录：`<exe_dir>/plugins/<id>/manifest.json`（及开发态 `src-tauri/plugins/` / 同级二进制探针）
   3. 内置兜底（`BuiltinFallback`）：未发现外置 `rushhush-plugin-easytier` 时自动启用内置 EasyTier 适配层
-- **官方插件仓库**：所有官方收录插件（源码与已签名 `.rhplugin` 发布包）均位于 [`RushHush/rushhush-plugins`](https://github.com/RushHush/rushhush-plugins)，默认插件库索引地址为 `https://rushhush.github.io/rushhush-plugins/index.json`。
+- **官方插件仓库与索引**：官方收录插件源码位于 [`RushHush/rushhush-plugins`](https://github.com/RushHush/rushhush-plugins)；默认官方插件库索引由官网托管，地址为 `https://rushhush.github.io/plugins/index.json`。
 - **EasyTier 配置路径**：`%APPDATA%\RushHush\plugins\rushhush.easytier\config.json`（或 Unix `$XDG_CONFIG_HOME/rushhush/plugins/rushhush.easytier/config.json`；测试可用 `RUSHHUSH_EASYTIER_CONFIG_PATH` 覆盖）。
 
 ## 构建前置依赖
@@ -111,4 +111,4 @@ cargo build --workspace --release
 
 ## 生态仓库
 
-[`rushhush-docs`](https://github.com/RushHush/rushhush-docs) · [`rushhush-server`](https://github.com/RushHush/rushhush-server) · [`rushhush-web`](https://github.com/RushHush/rushhush-web) · [`rushhush-desktop`](https://github.com/RushHush/rushhush-desktop) · [`rushhush-plugins`](https://github.com/RushHush/rushhush-plugins) · [`rushhush-mobile`](https://github.com/RushHush/rushhush-mobile) · [`rushhush-website`](https://github.com/RushHush/rushhush-website)
+[`rushhush-docs`](https://github.com/RushHush/rushhush-docs) · [`rushhush-server`](https://github.com/RushHush/rushhush-server) · [`rushhush-web`](https://github.com/RushHush/rushhush-web) · [`rushhush-desktop`](https://github.com/RushHush/rushhush-desktop) · [`rushhush-plugins`](https://github.com/RushHush/rushhush-plugins) · [`rushhush-mobile`](https://github.com/RushHush/rushhush-mobile) · [`rushhush.github.io`](https://github.com/RushHush/rushhush.github.io)

@@ -28,7 +28,7 @@ use crate::plugin_trust::{is_valid_key_id, parse_public_key_b64, utc_now_rfc3339
 
 /// Built-in official RushHush plugin registry URL (spec §5.1 / §7.1).
 pub const DEFAULT_OFFICIAL_REGISTRY_URL: &str =
-    "https://rushhush.github.io/rushhush-plugins/index.json";
+    "https://rushhush.github.io/plugins/index.json";
 
 pub const MAX_REGISTRY_URL_LEN: usize = 2048;
 pub const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
