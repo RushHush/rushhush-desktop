@@ -9,7 +9,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use iced::border::Radius;
@@ -39,7 +39,7 @@ use rushhush_core::easytier_config::{
     SUPPORTED_ENCRYPTION_ALGORITHMS, SUPPORTED_LOG_LEVELS, SUPPORTED_PROTOCOLS,
 };
 use rushhush_core::native_audio::{
-    AudioCue, NativeAudioConfig, NativeAudioDeviceInfo, NativeAudioMetrics,
+    AudioCue, NativeAudioConfig, NativeAudioDeviceInfo, NativeAudioMetrics, PeerMixer,
 };
 use rushhush_core::overlay::{self, OverlayAnchor};
 use rushhush_core::p2p_bridge::{P2PBridgeConfig, P2PBridgeHandle, P2PBridgeStatus};
@@ -83,6 +83,7 @@ use web_ext_window::{
 
 const APP_ICON_RGBA: &[u8] = include_bytes!("../icons/icon_64.rgba");
 const APP_ICON_DIM: u32 = 64;
+const NOTO_SANS_SC_REGULAR: &[u8] = include_bytes!("../fonts/NotoSansSC-Regular.otf");
 const FULL_WINDOW_SIZE: Size = Size::new(1280.0, 800.0);
 const MAX_THUMB_CACHE_ENTRIES: usize = 64;
 
@@ -307,6 +308,8 @@ struct RushHushApp {
     sfu: Option<SfuClientHandle>,
     p2p: Option<P2PBridgeHandle>,
     route_to_p2p: Arc<AtomicBool>,
+    p2p_mic_tx_slot: Arc<StdMutex<Option<mpsc::UnboundedSender<[f32; FRAME_SAMPLES]>>>>,
+    active_mixer: Option<Arc<StdMutex<PeerMixer>>>,
     mic_fanout_stop: Option<Arc<AtomicBool>>,
     ws_connected: bool,
     channels: Vec<Channel>,
@@ -374,8 +377,14 @@ struct RushHushApp {
     show_voice_logs: bool,
     show_game_lan_logs: bool,
     game_ticket: Option<MeshTicketInput>,
+    game_lan_channel_id: Option<String>,
+    last_reported_game_lan: (bool, Option<String>, Option<String>, u16),
     game_toml: String,
     game_msg: String,
+    auto_start_game_lan_after_ticket: bool,
+    game_lan_last_action_start: bool,
+    game_lan_busy: bool,
+    easytier_last_poll: Instant,
     game_lan_tab: GameLanSubTab,
     et_saved_cfg: EasyTierUserConfig,
     et_draft_cfg: EasyTierUserConfig,
@@ -930,6 +939,8 @@ impl RushHushApp {
             sfu: None,
             p2p: None,
             route_to_p2p: Arc::new(AtomicBool::new(false)),
+            p2p_mic_tx_slot: Arc::new(StdMutex::new(None)),
+            active_mixer: None,
             mic_fanout_stop: None,
             ws_connected: false,
             channels: Vec::new(),
@@ -995,8 +1006,14 @@ impl RushHushApp {
             show_voice_logs: false,
             show_game_lan_logs: false,
             game_ticket: None,
+            game_lan_channel_id: None,
+            last_reported_game_lan: (false, None, None, 0),
             game_toml: String::new(),
             game_msg: String::new(),
+            auto_start_game_lan_after_ticket: false,
+            game_lan_last_action_start: false,
+            game_lan_busy: false,
+            easytier_last_poll: Instant::now(),
             game_lan_tab: GameLanSubTab::Console,
             et_draft_cfg: et_saved_cfg.clone(),
             et_saved_cfg,
@@ -1822,10 +1839,158 @@ impl RushHushApp {
 
     fn fallback_to_sfu_local(&mut self) {
         self.route_to_p2p.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.p2p_mic_tx_slot.lock() {
+            *slot = None;
+        }
         self.p2p = None;
         self.p2p_status = P2PBridgeStatus::default();
         self.active_transport = "sfu".to_string();
         self.active_rtt_ms = None;
+    }
+
+    /// Announces the single Game LAN session to the server over WS when it changes,
+    /// and attaches/detaches the voice P2P UDP bridge on top of that Game LAN.
+    fn sync_voice_p2p_with_game_lan(&mut self) {
+        let lan_running = self.easytier_status.game_lan.running;
+        if !lan_running {
+            self.game_lan_channel_id = None;
+        }
+        let lan_ch = if lan_running {
+            self.game_lan_channel_id.clone()
+        } else {
+            None
+        };
+        let lan_ip = if lan_running {
+            self.easytier_status
+                .game_lan
+                .virtual_ipv4
+                .clone()
+                .map(|ip| ip.split('/').next().unwrap_or("").trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let lan_net = if lan_running {
+            self.easytier_status.game_lan.active_network.clone()
+        } else {
+            None
+        };
+        let lan_port: u16 = if lan_running { 19100 } else { 0 };
+        let key = (lan_running, lan_ch.clone(), lan_ip.clone(), lan_port);
+        if key != self.last_reported_game_lan {
+            if let Some(ws) = &self.ws {
+                ws.send_game_lan_status(
+                    lan_running,
+                    lan_ch.as_deref(),
+                    lan_net.as_deref(),
+                    lan_ip.as_deref(),
+                    lan_port,
+                );
+                self.last_reported_game_lan = key;
+            }
+        }
+
+        let Some(ch_id) = self.joined_voice_id.clone() else {
+            self.fallback_to_sfu_local();
+            return;
+        };
+        let lan_matches = lan_running && lan_ch.as_deref() == Some(ch_id.as_str());
+        let allowed = !self.force_sfu_by_server
+            && !self.privacy_relay_only
+            && self.plugin_host.has_capability(CAP_MESH_EASYTIER);
+
+        if !(lan_matches && allowed) {
+            self.fallback_to_sfu_local();
+            return;
+        }
+
+        let my_uid = self
+            .user
+            .as_ref()
+            .map(|u| u.id.as_str())
+            .unwrap_or("local");
+        let peer_targets: Vec<SocketAddr> = self
+            .voice_states
+            .get(&ch_id)
+            .map(|members| {
+                members
+                    .iter()
+                    .filter(|m| {
+                        m.user_id != my_uid
+                            && m.game_lan_active
+                            && m.game_lan_channel_id.as_deref() == Some(ch_id.as_str())
+                    })
+                    .filter_map(|m| {
+                        let raw_ip = m.virtual_ipv4.as_deref()?.trim();
+                        let bare = raw_ip.split('/').next()?.trim();
+                        if bare.is_empty() {
+                            return None;
+                        }
+                        let port = m.audio_port.filter(|&p| p > 0).unwrap_or(19100);
+                        format!("{bare}:{port}").parse::<SocketAddr>().ok()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(p2p) = &self.p2p {
+            p2p.set_targets(peer_targets);
+            return;
+        }
+        let Some(mixer) = self.active_mixer.clone() else {
+            return;
+        };
+        let (p2p_tx, p2p_rx) = mpsc::unbounded_channel::<[f32; FRAME_SAMPLES]>();
+        let initial_tier = self.effective_audio_tier();
+        let ws_tx = self.ws.as_ref().map(|w| w.signal_sender());
+        let route_flag = Arc::clone(&self.route_to_p2p);
+        let cfg_primary = P2PBridgeConfig {
+            channel_id: ch_id.clone(),
+            user_id: my_uid.to_string(),
+            local_bind_addr: "0.0.0.0:19100".to_string(),
+            peer_targets: peer_targets.clone(),
+            key_revision: 1,
+            initial_tier,
+            relay_only: false,
+        };
+        match P2PBridgeHandle::start(
+            cfg_primary,
+            p2p_rx,
+            Arc::clone(&mixer),
+            ws_tx.clone(),
+            Arc::clone(&route_flag),
+        ) {
+            Ok(bridge) => {
+                if let Ok(mut slot) = self.p2p_mic_tx_slot.lock() {
+                    *slot = Some(p2p_tx);
+                }
+                self.p2p = Some(bridge);
+            }
+            Err(_) => {
+                let (p2p_tx2, p2p_rx2) = mpsc::unbounded_channel::<[f32; FRAME_SAMPLES]>();
+                let cfg_fallback = P2PBridgeConfig {
+                    channel_id: ch_id,
+                    user_id: my_uid.to_string(),
+                    local_bind_addr: "0.0.0.0:0".to_string(),
+                    peer_targets,
+                    key_revision: 1,
+                    initial_tier,
+                    relay_only: false,
+                };
+                match P2PBridgeHandle::start(cfg_fallback, p2p_rx2, mixer, ws_tx, route_flag) {
+                    Ok(bridge) => {
+                        if let Ok(mut slot) = self.p2p_mic_tx_slot.lock() {
+                            *slot = Some(p2p_tx2);
+                        }
+                        self.p2p = Some(bridge);
+                    }
+                    Err(e) => {
+                        self.notice =
+                            Some(format!("语音 P2P 桥接启动失败，已保留 SFU 中转：{e}"));
+                    }
+                }
+            }
+        }
     }
 
     fn refresh_et_cfg_validation(&mut self) {
@@ -2839,6 +3004,11 @@ impl RushHushApp {
                             Message::EtConfigLoaded,
                         ));
                     }
+                    "start_game_lan" => {
+                        self.center_tab = CenterTab::GameLan;
+                        self.game_lan_tab = GameLanSubTab::Console;
+                        tasks.push(Task::done(Message::StartGameLanTun));
+                    }
                     "stop_voice" => {
                         self.fallback_to_sfu_local();
                         if let (Some(ws), Some(ch_id)) = (&self.ws, &self.joined_voice_id) {
@@ -2850,7 +3020,7 @@ impl RushHushApp {
                         let host = self.plugin_host.clone();
                         tasks.push(Task::perform(
                             async move { host.easytier_stop_game_lan().await },
-                            Message::EasyTierStatusUpdated,
+                            Message::GameLanStatusUpdated,
                         ));
                     }
                     "refresh_status" => {
@@ -2943,8 +3113,12 @@ impl RushHushApp {
             stop.store(true, Ordering::SeqCst);
         }
         self.route_to_p2p.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.p2p_mic_tx_slot.lock() {
+            *slot = None;
+        }
         self.p2p = None;
         self.p2p_status = P2PBridgeStatus::default();
+        self.active_mixer = None;
         self.plugin_host.set_media_video_sink(None);
         self.plugin_host.set_media_audio_sink(None);
         self.sfu = None;
@@ -2959,7 +3133,8 @@ impl RushHushApp {
         self.adaptive_last_lost = 0;
         self.ptt_held = false;
         self.speaking_user_ids.clear();
-        self.stop_voice_easytier_task()
+        // Game LAN lifecycle is manually controlled; leaving voice never stops Game LAN.
+        Task::none()
     }
 
     fn channel_audio_cap(&self) -> AudioTier {
@@ -3016,16 +3191,15 @@ impl RushHushApp {
     ) -> Task<Message> {
         let mut tasks = vec![self.teardown_voice_media()];
         self.native_test_on = false;
+        if self.joined_voice_id.as_deref() != Some(channel_id.as_str())
+            && !self.easytier_status.game_lan.running
+        {
+            self.game_ticket = None;
+        }
         self.joined_voice_id = Some(channel_id.clone());
         self.active_ice_servers = ice_servers.clone();
-        self.active_mesh_ticket = mesh_ticket.clone();
-
-        let ch_transport_mode = self
-            .channels
-            .iter()
-            .find(|c| c.id == channel_id)
-            .map(|c| c.transport_mode.clone())
-            .unwrap_or_else(|| "auto".to_string());
+        self.active_mesh_ticket = mesh_ticket;
+        self.active_transport = initial_transport;
         let initial_tier = self.effective_audio_tier();
 
         if self.ptt_enabled {
@@ -3042,9 +3216,10 @@ impl RushHushApp {
                 self.runtime.native_audio_set_deafened(self.deafened);
                 self.runtime.native_audio_play_cue(AudioCue::Join);
 
-                // Fan out mic frames between SFU (safe fallback) and P2P bridge seamlessly.
+                // Fan out mic frames between SFU (default) and optional Game LAN P2P bridge seamlessly.
                 let (sfu_tx, sfu_rx) = mpsc::unbounded_channel::<[f32; FRAME_SAMPLES]>();
-                let (p2p_tx, p2p_rx) = mpsc::unbounded_channel::<[f32; FRAME_SAMPLES]>();
+                let p2p_slot = Arc::new(StdMutex::new(None::<mpsc::UnboundedSender<[f32; FRAME_SAMPLES]>>));
+                let p2p_slot_clone = Arc::clone(&p2p_slot);
                 let route_flag = Arc::new(AtomicBool::new(false));
                 let fanout_stop = Arc::new(AtomicBool::new(false));
                 let route_clone = Arc::clone(&route_flag);
@@ -3056,13 +3231,18 @@ impl RushHushApp {
                             break;
                         };
                         if route_clone.load(Ordering::Relaxed) {
-                            let _ = p2p_tx.send(frame);
-                        } else {
-                            let _ = sfu_tx.send(frame);
+                            let tx = p2p_slot_clone.lock().ok().and_then(|g| g.clone());
+                            if let Some(p2p_tx) = tx {
+                                let _ = p2p_tx.send(frame);
+                                continue;
+                            }
                         }
+                        let _ = sfu_tx.send(frame);
                     }
                 });
                 self.route_to_p2p = Arc::clone(&route_flag);
+                self.p2p_mic_tx_slot = p2p_slot;
+                self.active_mixer = Some(Arc::clone(&mixer));
                 self.mic_fanout_stop = Some(fanout_stop);
 
                 if let Some(ws) = &self.ws {
@@ -3085,65 +3265,8 @@ impl RushHushApp {
                     }
                 }
 
-                // Launch EasyTier voice sidecar (--no-tun) via PluginHost + P2P UDP bridge when capability is active.
-                if let Some(ticket) = mesh_ticket {
-                    if self.plugin_host.has_capability(CAP_MESH_EASYTIER) {
-                        let fallback_host = self
-                            .user
-                            .as_ref()
-                            .map(|u| u.display_name.as_str())
-                            .unwrap_or("");
-                        let base_cfg = AppRuntime::build_launch_config(&ticket, false);
-                        let launch_cfg = self
-                            .et_saved_cfg
-                            .apply_to_voice_config(base_cfg, fallback_host);
-                        let host = self.plugin_host.clone();
-                        tasks.push(Task::perform(
-                            async move { host.easytier_start_voice(launch_cfg).await },
-                            Message::EasyTierStatusUpdated,
-                        ));
-                        let wants_p2p = !self.privacy_relay_only
-                            && (ch_transport_mode == "p2p"
-                                || ch_transport_mode == "auto"
-                                || initial_transport.starts_with("p2p"));
-                        if wants_p2p && ticket.audio_port > 0 {
-                            let fwd_port = ticket.audio_port.saturating_add(10000);
-                            let peer_targets: Vec<SocketAddr> = format!("127.0.0.1:{fwd_port}")
-                                .parse()
-                                .into_iter()
-                                .collect();
-                            let my_uid = self
-                                .user
-                                .as_ref()
-                                .map(|u| u.id.clone())
-                                .unwrap_or_else(|| "local".to_string());
-                            let ws_tx = self.ws.as_ref().map(|w| w.signal_sender());
-                            match P2PBridgeHandle::start(
-                                P2PBridgeConfig {
-                                    channel_id,
-                                    user_id: my_uid,
-                                    local_bind_addr: "127.0.0.1:0".to_string(),
-                                    peer_targets,
-                                    key_revision: 1,
-                                    initial_tier,
-                                    relay_only: ticket.relay_only || self.privacy_relay_only,
-                                },
-                                p2p_rx,
-                                mixer,
-                                ws_tx,
-                                route_flag,
-                            ) {
-                                Ok(bridge) => {
-                                    self.p2p = Some(bridge);
-                                }
-                                Err(e) => {
-                                    self.notice =
-                                        Some(format!("P2P 桥接启动失败，已保留 SFU 兜底：{e}"));
-                                }
-                            }
-                        }
-                    }
-                }
+                // Voice P2P attaches solely to the single Game LAN easytier-core session (never spawns a second one).
+                self.sync_voice_p2p_with_game_lan();
                 self.send_voice_state_now();
             }
             Err(e) => {
@@ -3602,6 +3725,18 @@ impl RushHushApp {
                 }
 
                 let mut host_tasks = self.handle_host_events();
+                if self.user.is_some()
+                    && !self.game_lan_busy
+                    && self.plugin_host.has_capability(CAP_MESH_EASYTIER)
+                    && (self.easytier_status.game_lan.running
+                        || matches!(self.center_tab, CenterTab::GameLan | CenterTab::Topo)
+                        || (self.center_tab == CenterTab::Settings
+                            && self.settings_tab == SettingsTab::Plugins))
+                    && self.easytier_last_poll.elapsed() >= Duration::from_secs(3)
+                {
+                    self.easytier_last_poll = Instant::now();
+                    host_tasks.push(self.refresh_easytier_task());
+                }
                 if let Some(ws) = &self.ws {
                     let events = ws.drain_events();
                     let mut tick_tasks: Vec<Task<Message>> = Vec::new();
@@ -3648,6 +3783,8 @@ impl RushHushApp {
                                 self.online_users = online_users;
                                 self.voice_states = voice_states;
                                 self.active_channel_id = first_id.clone();
+                                self.last_reported_game_lan = (false, None, None, 0);
+                                self.sync_voice_p2p_with_game_lan();
                                 if let Some(ch_id) = first_id {
                                     tick_tasks.push(Task::perform(
                                         api_client::list_messages(
@@ -3689,6 +3826,7 @@ impl RushHushApp {
                                 let list = self.voice_states.entry(channel_id).or_default();
                                 list.retain(|m| m.user_id != member.user_id);
                                 list.push(member);
+                                self.sync_voice_p2p_with_game_lan();
                             }
                             WsEvent::MemberLeft {
                                 channel_id,
@@ -3698,6 +3836,7 @@ impl RushHushApp {
                                 if let Some(list) = self.voice_states.get_mut(&channel_id) {
                                     list.retain(|m| m.user_id != user_id);
                                 }
+                                self.sync_voice_p2p_with_game_lan();
                             }
                             WsEvent::StateUpdated { member } => {
                                 self.plugin_host.dispatch_wasm_event(
@@ -3731,9 +3870,15 @@ impl RushHushApp {
                                             if member.rtt_ms.is_some() {
                                                 m.rtt_ms = member.rtt_ms;
                                             }
+                                            m.game_lan_active = member.game_lan_active;
+                                            m.game_lan_channel_id =
+                                                member.game_lan_channel_id.clone();
+                                            m.virtual_ipv4 = member.virtual_ipv4.clone();
+                                            m.audio_port = member.audio_port;
                                         }
                                     }
                                 }
+                                self.sync_voice_p2p_with_game_lan();
                             }
                             WsEvent::MessageCreated { message } => {
                                 self.plugin_host.dispatch_wasm_event(
@@ -3826,39 +3971,18 @@ impl RushHushApp {
                                 channel_id,
                                 target_transport,
                                 reason,
-                                mesh_ticket,
                                 ..
                             } => {
                                 if self.joined_voice_id.as_deref() == Some(channel_id.as_str()) {
                                     if target_transport == "sfu" {
                                         self.force_sfu_by_server = true;
-                                        self.fallback_to_sfu_local();
+                                        self.sync_voice_p2p_with_game_lan();
                                         if let Some(ws) = &self.ws {
                                             ws.send_transport_status(&channel_id, "sfu", 0);
                                         }
-                                        tick_tasks.push(self.stop_voice_easytier_task());
                                     } else if self.plugin_host.has_capability(CAP_MESH_EASYTIER) {
                                         self.force_sfu_by_server = false;
-                                        if let Some(t) = mesh_ticket {
-                                            self.active_mesh_ticket = Some(t.clone());
-                                            let fallback_host = self
-                                                .user
-                                                .as_ref()
-                                                .map(|u| u.display_name.as_str())
-                                                .unwrap_or("");
-                                            let base_cfg =
-                                                AppRuntime::build_launch_config(&t, false);
-                                            let launch_cfg = self
-                                                .et_saved_cfg
-                                                .apply_to_voice_config(base_cfg, fallback_host);
-                                            let host = self.plugin_host.clone();
-                                            tick_tasks.push(Task::perform(
-                                                async move {
-                                                    host.easytier_start_voice(launch_cfg).await
-                                                },
-                                                Message::EasyTierStatusUpdated,
-                                            ));
-                                        }
+                                        self.sync_voice_p2p_with_game_lan();
                                         self.active_transport = target_transport.clone();
                                     } else {
                                         self.fallback_to_sfu_local();
@@ -4823,12 +4947,35 @@ impl RushHushApp {
             }
             Message::EasyTierStatusUpdated(res) => {
                 if let Ok(st) = res {
+                    let prev_running = self.easytier_status.game_lan.running;
+                    if !st.game_lan.running {
+                        self.game_lan_channel_id = None;
+                        if prev_running && !self.game_lan_busy {
+                            self.show_game_lan_logs = true;
+                            let last_log = st
+                                .game_lan
+                                .recent_logs
+                                .iter()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|s| s.as_str());
+                            self.game_msg = match last_log {
+                                Some(line) => format!(
+                                    "EasyTier 游戏联机进程已异常退出。最后日志：{line}"
+                                ),
+                                None => "EasyTier 游戏联机进程已退出。".to_string(),
+                            };
+                        }
+                    }
                     self.easytier_status = st;
+                    self.sync_voice_p2p_with_game_lan();
                 }
                 self.plugin_snapshots = self.plugin_host.snapshots();
                 Task::none()
             }
             Message::GameLanStatusUpdated(res) => {
+                let was_start = std::mem::take(&mut self.game_lan_last_action_start);
+                self.game_lan_busy = false;
                 match res {
                     Ok(st) => {
                         let msg = if st.game_lan.running {
@@ -4836,13 +4983,34 @@ impl RushHushApp {
                                 "已启动 EasyTier TUN 游戏联机 ({})",
                                 st.game_lan.virtual_ipv4.as_deref().unwrap_or("active")
                             )
+                        } else if was_start {
+                            self.game_lan_channel_id = None;
+                            self.show_game_lan_logs = true;
+                            let last_log = st
+                                .game_lan
+                                .recent_logs
+                                .iter()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|s| s.as_str());
+                            match last_log {
+                                Some(line) => format!(
+                                    "EasyTier 进程启动后立即退出（如已授权管理员权限，请检查下方日志）。最后日志：{line}"
+                                ),
+                                None => "EasyTier 进程启动后立即退出（请检查下方 TUN 日志或确认已允许管理员权限）。".to_string(),
+                            }
                         } else {
+                            self.game_lan_channel_id = None;
                             "已停止 EasyTier TUN 游戏联机".to_string()
                         };
                         self.easytier_status = st;
                         self.game_msg = msg;
+                        self.sync_voice_p2p_with_game_lan();
                     }
                     Err(e) => {
+                        if was_start {
+                            self.game_lan_channel_id = None;
+                        }
                         self.game_msg = e;
                     }
                 }
@@ -4862,9 +5030,15 @@ impl RushHushApp {
                 Task::none()
             }
             Message::JoinGameLan => {
-                let Some(ch_id) = self.active_channel_id.clone() else {
+                let Some(ch_id) = self
+                    .joined_voice_id
+                    .clone()
+                    .or_else(|| self.active_channel_id.clone())
+                else {
+                    self.game_msg = "请先选择一个频道后再获取联机票据".to_string();
                     return Task::none();
                 };
+                self.auto_start_game_lan_after_ticket = false;
                 self.game_msg.clear();
                 Task::perform(
                     api_client::join_game_lan(
@@ -4877,6 +5051,7 @@ impl RushHushApp {
                 )
             }
             Message::GameLanJoined(res) => {
+                self.game_lan_busy = false;
                 match res {
                     Ok(t) => {
                         self.game_msg = format!(
@@ -4884,47 +5059,96 @@ impl RushHushApp {
                             t.network_name, t.virtual_ipv4
                         );
                         self.game_ticket = Some(t);
+                        if std::mem::take(&mut self.auto_start_game_lan_after_ticket) {
+                            return Task::done(Message::StartGameLanTun);
+                        }
                     }
                     Err(e) => {
-                        self.game_msg = e;
+                        self.auto_start_game_lan_after_ticket = false;
+                        self.game_msg = format!("获取联机票据失败：{e}");
                     }
                 }
                 Task::none()
             }
             Message::StartGameLanTun => {
+                if self.game_lan_busy {
+                    return Task::none();
+                }
                 if !self.plugin_host.has_capability(CAP_MESH_EASYTIER) {
+                    self.auto_start_game_lan_after_ticket = false;
                     self.game_msg =
                         "EasyTier 插件未启用或不可用，请在设置 -> 插件管理中启用".to_string();
                     return Task::none();
                 }
-                if let Some(t) = &self.game_ticket {
-                    let settings = GameLanSettingsInput {
-                        enabled: true,
-                        mtu: t.mtu,
-                        kcp_proxy: t.kcp_proxy,
-                        latency_first: t.latency_first,
-                        subnet_proxies: t.subnet_proxies.clone(),
+                let Some(t) = &self.game_ticket else {
+                    let Some(ch_id) = self
+                        .joined_voice_id
+                        .clone()
+                        .or_else(|| self.active_channel_id.clone())
+                    else {
+                        self.game_msg = "请先选择一个频道后再启动 Game LAN".to_string();
+                        return Task::none();
                     };
-                    let merged = AppRuntime::merge_game_lan_ticket(&settings, t);
-                    let base_cfg = AppRuntime::build_launch_config(&merged, true);
-                    let fallback_host = self
-                        .user
-                        .as_ref()
-                        .map(|u| u.display_name.as_str())
-                        .unwrap_or("");
-                    let launch_cfg = self
-                        .et_saved_cfg
-                        .apply_to_game_lan_config(base_cfg, fallback_host);
-                    let host = self.plugin_host.clone();
-                    self.game_msg = "正在通过插件启动 EasyTier 游戏联机...".to_string();
+                    self.auto_start_game_lan_after_ticket = true;
+                    self.game_lan_busy = true;
+                    self.game_msg = "正在获取当前频道联机票据并启动 Game LAN...".to_string();
                     return Task::perform(
-                        async move { host.easytier_start_game_lan(launch_cfg).await },
-                        Message::GameLanStatusUpdated,
+                        api_client::join_game_lan(
+                            self.server_url.clone(),
+                            self.access_token.clone(),
+                            ch_id,
+                            self.privacy_relay_only,
+                        ),
+                        Message::GameLanJoined,
                     );
+                };
+                self.auto_start_game_lan_after_ticket = false;
+                self.game_lan_last_action_start = true;
+                self.game_lan_busy = true;
+                self.game_lan_channel_id = self
+                    .joined_voice_id
+                    .clone()
+                    .or_else(|| self.active_channel_id.clone());
+                let settings = GameLanSettingsInput {
+                    enabled: true,
+                    mtu: t.mtu,
+                    kcp_proxy: t.kcp_proxy,
+                    latency_first: t.latency_first,
+                    subnet_proxies: t.subnet_proxies.clone(),
+                };
+                let merged = AppRuntime::merge_game_lan_ticket(&settings, t);
+                let base_cfg = AppRuntime::build_launch_config(&merged, true);
+                let fallback_host = self
+                    .user
+                    .as_ref()
+                    .map(|u| u.display_name.as_str())
+                    .unwrap_or("");
+                let launch_cfg = self
+                    .et_saved_cfg
+                    .apply_to_game_lan_config(base_cfg, fallback_host);
+                let host = self.plugin_host.clone();
+                if cfg!(windows)
+                    && launch_cfg.enable_tun
+                    && !rushhush_core::sidecar::is_process_elevated()
+                {
+                    self.game_msg = "正在启动 EasyTier 游戏联机（如弹出 Windows 管理员权限提示，请点击「是」）...".to_string();
+                } else {
+                    self.game_msg = "正在通过插件启动 EasyTier 游戏联机...".to_string();
                 }
-                Task::none()
+                Task::perform(
+                    async move { host.easytier_start_game_lan(launch_cfg).await },
+                    Message::GameLanStatusUpdated,
+                )
             }
             Message::StopGameLanTun => {
+                if self.game_lan_busy {
+                    return Task::none();
+                }
+                self.auto_start_game_lan_after_ticket = false;
+                self.game_lan_last_action_start = false;
+                self.game_lan_busy = true;
+                self.game_lan_channel_id = None;
+                self.game_msg = "正在停止 EasyTier TUN 游戏联机...".to_string();
                 let host = self.plugin_host.clone();
                 Task::perform(
                     async move { host.easytier_stop_game_lan().await },
@@ -6573,9 +6797,7 @@ impl RushHushApp {
             }
             Message::PrivacyToggled(v) => {
                 self.privacy_relay_only = v;
-                if v {
-                    self.route_to_p2p.store(false, Ordering::Relaxed);
-                }
+                self.sync_voice_p2p_with_game_lan();
                 if let (Some(ws), Some(ch)) = (&self.ws, &self.joined_voice_id) {
                     ws.send_request_transport(ch, None, v);
                 }
@@ -8654,7 +8876,7 @@ impl RushHushApp {
                             th::TEXT_SECONDARY
                         }),
                         text(dock_status_sub)
-                            .size(10)
+                            .size(11)
                             .font(th::MONO_FONT)
                             .color(th::TEXT_MUTED),
                     ]
@@ -11530,7 +11752,7 @@ impl RushHushApp {
 
                 let mut mesh_col = column![
                     row![
-                        text("EasyTier Mesh 双会话状态")
+                        text("EasyTier 虚拟局域网 (Game LAN) 与语音 P2P 状态")
                             .size(15)
                             .color(th::TEXT_PRIMARY),
                         container("").width(Length::Fill),
@@ -11577,89 +11799,54 @@ impl RushHushApp {
                     );
                 }
 
-                // Voice (--no-tun) session box
-                let mut voice_box_col = column![
+                let p2p_attached = self.easytier_status.game_lan.running
+                    && self.joined_voice_id.is_some()
+                    && self.game_lan_channel_id.as_deref() == self.joined_voice_id.as_deref();
+                let voice_box_col = column![
                     row![
-                        text("语音会话 (--no-tun)")
+                        text("语音 P2P 附加状态（复用 Game LAN）")
                             .size(13)
                             .color(th::TEXT_PRIMARY),
                         container("").width(Length::Fill),
                         pill(
-                            if self.easytier_status.voice.running {
-                                "运行中"
+                            if self.active_transport.starts_with("p2p") {
+                                "P2P 直连中"
+                            } else if p2p_attached {
+                                "已附加 · 等待全员入网"
                             } else {
-                                "空闲"
+                                "SFU 中转"
                             },
-                            if self.easytier_status.voice.running {
+                            if self.active_transport.starts_with("p2p") {
                                 th::STATUS_P2P_SOFT
+                            } else if p2p_attached {
+                                th::STATUS_RELAY_SOFT
                             } else {
                                 th::BG_ELEVATED
                             },
-                            if self.easytier_status.voice.running {
+                            if self.active_transport.starts_with("p2p") {
                                 th::STATUS_P2P
+                            } else if p2p_attached {
+                                th::STATUS_RELAY
                             } else {
                                 th::TEXT_MUTED
                             },
                         ),
                     ]
                     .align_y(Alignment::Center),
-                    text(format!(
-                        "网络：{} · 虚拟 IP：{} · PID：{}",
-                        self.easytier_status
-                            .voice
-                            .active_network
-                            .as_deref()
-                            .unwrap_or("—"),
-                        self.easytier_status
-                            .voice
-                            .virtual_ipv4
-                            .as_deref()
-                            .unwrap_or("—"),
-                        self.easytier_status
-                            .voice
-                            .pid
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| "—".to_string())
-                    ))
+                    text(if self.active_transport.starts_with("p2p") {
+                        format!(
+                            "当前通过 Game LAN 虚拟 IP (UDP 19100) 点对点传输语音 · RTT: {}",
+                            self.active_rtt_ms
+                                .map(|r| format!("{r}ms"))
+                                .unwrap_or_else(|| "—".to_string())
+                        )
+                    } else {
+                        "仅启动单个 easytier-core 进程；房内全员加入同频道 Game LAN 后自动切为 P2P 语音，否则无缝走 SFU 中转。".to_string()
+                    })
                     .size(11)
-                    .font(th::MONO_FONT)
                     .color(th::TEXT_SECONDARY),
-                    row![
-                        button(text(if self.show_voice_logs { "隐藏日志" } else { "查看日志" }).size(11))
-                            .padding([4, 10])
-                            .style(th::btn_secondary(self.show_voice_logs))
-                            .on_press(Message::ToggleVoiceLogs),
-                        button(text("停止语音 Mesh").size(11))
-                            .padding([4, 10])
-                            .style(th::btn_danger)
-                            .on_press_maybe(if self.easytier_status.voice.running {
-                                Some(Message::StopSidecar)
-                            } else {
-                                None
-                            }),
-                    ]
-                    .spacing(8),
                 ]
                 .spacing(6);
-
-                if self.show_voice_logs {
-                    let logs_text = if self.easytier_status.voice.recent_logs.is_empty() {
-                        "暂无日志输出".to_string()
-                    } else {
-                        self.easytier_status.voice.recent_logs.join("\n")
-                    };
-                    voice_box_col = voice_box_col.push(
-                        container(
-                            text(logs_text)
-                                .size(10)
-                                .font(th::MONO_FONT)
-                                .color(th::TEXT_MUTED),
-                        )
-                        .padding(8)
-                        .width(Length::Fill)
-                        .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0)),
-                    );
-                }
 
                 // Game LAN (TUN) session box
                 let mut lan_box_col = column![
@@ -11713,14 +11900,29 @@ impl RushHushApp {
                             .padding([4, 10])
                             .style(th::btn_secondary(self.show_game_lan_logs))
                             .on_press(Message::ToggleGameLanLogs),
+                        button(text(if self.game_lan_busy { "处理中..." } else { "启动游戏联机 TUN" }).size(11))
+                            .padding([4, 10])
+                            .style(th::btn_p2p)
+                            .on_press_maybe(
+                                if !self.game_lan_busy
+                                    && self.plugin_host.has_capability(CAP_MESH_EASYTIER)
+                                    && !self.easytier_status.game_lan.running
+                                {
+                                    Some(Message::StartGameLanTun)
+                                } else {
+                                    None
+                                }
+                            ),
                         button(text("停止游戏联机 TUN").size(11))
                             .padding([4, 10])
                             .style(th::btn_danger)
-                            .on_press_maybe(if self.easytier_status.game_lan.running {
-                                Some(Message::StopGameLanTun)
-                            } else {
-                                None
-                            }),
+                            .on_press_maybe(
+                                if !self.game_lan_busy && self.easytier_status.game_lan.running {
+                                    Some(Message::StopGameLanTun)
+                                } else {
+                                    None
+                                },
+                            ),
                     ]
                     .spacing(8),
                 ]
@@ -11760,7 +11962,7 @@ impl RushHushApp {
                     )
                     .push(
                         row![
-                            button(text("刷新双会话状态").size(12))
+                            button(text("刷新联机状态").size(12))
                                 .padding([7, 14])
                                 .style(th::btn_secondary(false))
                                 .on_press(Message::RefreshSidecar),
@@ -11880,7 +12082,7 @@ impl RushHushApp {
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
-                                text("按当前语音频道自动隔离虚拟网，与语音 --no-tun 会话独立运行。")
+                                text("全局仅运行单个 EasyTier 进程；加入同频道 Game LAN 后，房内全员在网时语音自动附加为 P2P 直连。")
                                     .size(12)
                                     .color(th::TEXT_SECONDARY),
                             ]
@@ -11927,43 +12129,19 @@ impl RushHushApp {
                         );
                     }
 
-                    // Dual-session live summary
+                    // Unified Game LAN + attached voice P2P status summary
+                    let voice_p2p_label = if self.active_transport.starts_with("p2p") {
+                        "语音 P2P: 直连中"
+                    } else if self.easytier_status.game_lan.running
+                        && self.joined_voice_id.is_some()
+                        && self.game_lan_channel_id.as_deref() == self.joined_voice_id.as_deref()
+                    {
+                        "语音 P2P: 已附加(等待全员)"
+                    } else {
+                        "语音 P2P: SFU 中转"
+                    };
                     let mut status_row_col = column![
                         row![
-                            pill(
-                                if self.easytier_status.voice.running {
-                                    "语音 Mesh: 运行中"
-                                } else {
-                                    "语音 Mesh: 空闲"
-                                },
-                                if self.easytier_status.voice.running {
-                                    th::STATUS_P2P_SOFT
-                                } else {
-                                    th::BG_ELEVATED
-                                },
-                                if self.easytier_status.voice.running {
-                                    th::STATUS_P2P
-                                } else {
-                                    th::TEXT_MUTED
-                                },
-                            ),
-                            text(format!(
-                                "PID: {} · IP: {}",
-                                self.easytier_status
-                                    .voice
-                                    .pid
-                                    .map(|p| p.to_string())
-                                    .unwrap_or_else(|| "—".to_string()),
-                                self.easytier_status
-                                    .voice
-                                    .virtual_ipv4
-                                    .as_deref()
-                                    .unwrap_or("—")
-                            ))
-                            .size(11)
-                            .font(th::MONO_FONT)
-                            .color(th::TEXT_MUTED),
-                            container("").width(Length::Fill),
                             pill(
                                 if self.easytier_status.game_lan.running {
                                     "游戏 TUN: 运行中"
@@ -11982,7 +12160,8 @@ impl RushHushApp {
                                 },
                             ),
                             text(format!(
-                                "PID: {} · IP: {}",
+                                "频道: {} · PID: {} · IP: {}",
+                                self.game_lan_channel_id.as_deref().unwrap_or("—"),
                                 self.easytier_status
                                     .game_lan
                                     .pid
@@ -11997,6 +12176,20 @@ impl RushHushApp {
                             .size(11)
                             .font(th::MONO_FONT)
                             .color(th::TEXT_MUTED),
+                            container("").width(Length::Fill),
+                            pill(
+                                voice_p2p_label,
+                                if self.active_transport.starts_with("p2p") {
+                                    th::STATUS_P2P_SOFT
+                                } else {
+                                    th::BG_ELEVATED
+                                },
+                                if self.active_transport.starts_with("p2p") {
+                                    th::STATUS_P2P
+                                } else {
+                                    th::TEXT_MUTED
+                                },
+                            ),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
@@ -12016,14 +12209,29 @@ impl RushHushApp {
                             .padding([4, 10])
                             .style(th::btn_secondary(self.show_game_lan_logs))
                             .on_press(Message::ToggleGameLanLogs),
+                            button(text(if self.game_lan_busy { "处理中..." } else { "启动游戏联机 TUN" }).size(11))
+                                .padding([4, 10])
+                                .style(th::btn_p2p)
+                                .on_press_maybe(
+                                    if !self.game_lan_busy
+                                        && has_easytier_cap
+                                        && !self.easytier_status.game_lan.running
+                                    {
+                                        Some(Message::StartGameLanTun)
+                                    } else {
+                                        None
+                                    },
+                                ),
                             button(text("停止游戏联机 TUN").size(11))
                                 .padding([4, 10])
                                 .style(th::btn_danger)
-                                .on_press_maybe(if self.easytier_status.game_lan.running {
-                                    Some(Message::StopGameLanTun)
-                                } else {
-                                    None
-                                }),
+                                .on_press_maybe(
+                                    if !self.game_lan_busy && self.easytier_status.game_lan.running {
+                                        Some(Message::StopGameLanTun)
+                                    } else {
+                                        None
+                                    },
+                                ),
                         ]
                         .spacing(8),
                     ]
@@ -12081,22 +12289,31 @@ impl RushHushApp {
                                         .font(th::MONO_FONT)
                                         .color(th::TEXT_SECONDARY),
                                     row![
-                                        button(text("启动联机 TUN").size(12))
+                                        button(text(if self.game_lan_busy { "处理中..." } else { "启动联机 TUN" }).size(12))
                                             .padding([7, 14])
                                             .style(th::btn_p2p)
-                                            .on_press_maybe(if has_easytier_cap {
-                                                Some(Message::StartGameLanTun)
-                                            } else {
-                                                None
-                                            }),
+                                            .on_press_maybe(
+                                                if !self.game_lan_busy
+                                                    && has_easytier_cap
+                                                    && !self.easytier_status.game_lan.running
+                                                {
+                                                    Some(Message::StartGameLanTun)
+                                                } else {
+                                                    None
+                                                }
+                                            ),
                                         button(text("停止联机 TUN").size(12))
                                             .padding([7, 14])
                                             .style(th::btn_danger)
-                                            .on_press_maybe(if self.easytier_status.game_lan.running {
-                                                Some(Message::StopGameLanTun)
-                                            } else {
-                                                None
-                                            }),
+                                            .on_press_maybe(
+                                                if !self.game_lan_busy
+                                                    && self.easytier_status.game_lan.running
+                                                {
+                                                    Some(Message::StopGameLanTun)
+                                                } else {
+                                                    None
+                                                },
+                                            ),
                                         button(text("预览 easytier.toml").size(12))
                                             .padding([7, 14])
                                             .style(th::btn_secondary(false))
@@ -15775,6 +15992,10 @@ fn load_device_choices(runtime: &AppRuntime) -> (Vec<DeviceChoice>, Vec<DeviceCh
 }
 
 pub fn main() -> iced::Result {
+    // Self-reexec elevated sidecar helper mode (Windows UAC for TUN adapter).
+    if let Some(code) = rushhush_core::sidecar::maybe_run_elevated_sidecar_helper() {
+        std::process::exit(code);
+    }
     // Self-reexec isolated WebView child window mode (exits cleanly without
     // initializing iced or any audio subsystem).
     if let Some(code) = web_ext_window::maybe_run_child_process() {
@@ -15785,6 +16006,7 @@ pub fn main() -> iced::Result {
         .theme(RushHushApp::theme)
         .style(RushHushApp::style)
         .subscription(RushHushApp::subscription)
-        .default_font(Font::with_name("Microsoft YaHei"))
+        .font(NOTO_SANS_SC_REGULAR)
+        .default_font(th::UI_FONT)
         .run()
 }

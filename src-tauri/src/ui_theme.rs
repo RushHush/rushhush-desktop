@@ -22,7 +22,11 @@ pub const BORDER_STRONG: Color = Color::from_rgb(0.310, 0.329, 0.361); // #4F545
 pub const BG_BUTTON: Color = Color::from_rgb(0.310, 0.329, 0.361); // #4F545C
 pub const OPACITY_HOVER: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.04);
 pub const OPACITY_ACTIVE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.08);
-pub const MONO_FONT: Font = Font::MONOSPACE;
+pub const UI_FONT_NAME: &str = "Noto Sans SC";
+pub const UI_FONT: Font = Font::with_name(UI_FONT_NAME);
+/// Unified bundled CJK + Latin font (matches HeyboxChat's `code { font-family: inherit }`
+/// approach and prevents Windows `Font::MONOSPACE` -> `SimSun` bitmap glyph distortion).
+pub const MONO_FONT: Font = UI_FONT;
 
 pub const TEXT_PRIMARY: Color = Color::from_rgb(1.0, 1.0, 1.0); // #FFFFFF
 pub const TEXT_SECONDARY: Color = Color::from_rgb(0.824, 0.827, 0.843); // #D2D3D7

@@ -200,6 +200,14 @@ pub struct VoiceMemberState {
     pub audio_tier: Option<String>,
     #[serde(default)]
     pub audio_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub virtual_ipv4: Option<String>,
+    #[serde(default)]
+    pub audio_port: Option<u16>,
+    #[serde(default)]
+    pub game_lan_active: bool,
+    #[serde(default)]
+    pub game_lan_channel_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1361,6 +1369,26 @@ impl WsHandle {
                 "channelId": channel_id,
                 "activeTransport": active_transport,
                 "rttMs": rtt_ms
+            }),
+        );
+    }
+
+    pub fn send_game_lan_status(
+        &self,
+        active: bool,
+        channel_id: Option<&str>,
+        network_name: Option<&str>,
+        virtual_ipv4: Option<&str>,
+        audio_port: u16,
+    ) {
+        self.send_signal(
+            "game_lan.status",
+            serde_json::json!({
+                "active": active,
+                "channelId": channel_id.unwrap_or(""),
+                "networkName": network_name.unwrap_or(""),
+                "virtualIpv4": virtual_ipv4.unwrap_or(""),
+                "audioPort": audio_port,
             }),
         );
     }

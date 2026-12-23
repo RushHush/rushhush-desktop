@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 //! Standalone `rushhush-plugin-easytier` sidecar plugin binary.
 //!
 //! Manages TWO independent `SidecarManager` slots (`voice` with `--no-tun`, and
@@ -28,9 +30,6 @@ struct EasyTierPluginState {
     extra_dirs: Vec<PathBuf>,
     binary_path: PathBuf,
     user_config: EasyTierUserConfig,
-    voice: SidecarManager,
-    voice_network: Option<String>,
-    voice_ipv4: Option<String>,
     game_lan: SidecarManager,
     game_lan_network: Option<String>,
     game_lan_ipv4: Option<String>,
@@ -51,13 +50,10 @@ impl EasyTierPluginState {
             &extra_dirs,
         );
         Self {
-            voice: SidecarManager::new(&binary_path),
             game_lan: SidecarManager::new(&binary_path),
             extra_dirs,
             binary_path,
             user_config,
-            voice_network: None,
-            voice_ipv4: None,
             game_lan_network: None,
             game_lan_ipv4: None,
         }
@@ -68,17 +64,11 @@ impl EasyTierPluginState {
             Some(&self.user_config.custom_binary_path),
             &self.extra_dirs,
         );
-        self.voice.set_binary_path(&self.binary_path);
         self.game_lan.set_binary_path(&self.binary_path);
     }
 
     fn status(&mut self) -> EasyTierPluginStatus {
-        let voice_running = self.voice.is_running();
         let lan_running = self.game_lan.is_running();
-        if !voice_running {
-            self.voice_network = None;
-            self.voice_ipv4 = None;
-        }
         if !lan_running {
             self.game_lan_network = None;
             self.game_lan_ipv4 = None;
@@ -87,14 +77,7 @@ impl EasyTierPluginState {
             backend: "external".to_string(),
             easytier_path: self.binary_path.display().to_string(),
             easytier_available: self.binary_path.exists(),
-            voice: EasyTierSessionStatus {
-                running: voice_running,
-                pid: if voice_running { self.voice.pid() } else { None },
-                active_network: self.voice_network.clone(),
-                virtual_ipv4: self.voice_ipv4.clone(),
-                enable_tun: false,
-                recent_logs: self.voice.recent_logs(),
-            },
+            voice: EasyTierSessionStatus::default(),
             game_lan: EasyTierSessionStatus {
                 running: lan_running,
                 pid: if lan_running {
@@ -110,21 +93,12 @@ impl EasyTierPluginState {
         }
     }
 
-    fn start_voice(&mut self, mut cfg: MeshLaunchConfig) -> Result<EasyTierPluginStatus, String> {
-        self.refresh_binary();
-        cfg.enable_tun = false;
-        self.voice
-            .start(&cfg)
-            .map_err(|e| format!("failed to start EasyTier voice sidecar: {e}"))?;
-        self.voice_network = Some(cfg.network_name);
-        self.voice_ipv4 = Some(cfg.virtual_ipv4);
+    fn start_voice(&mut self, _cfg: MeshLaunchConfig) -> Result<EasyTierPluginStatus, String> {
+        // Voice P2P attaches to the single Game LAN easytier-core instance; never spawn a second process.
         Ok(self.status())
     }
 
     fn stop_voice(&mut self) -> EasyTierPluginStatus {
-        self.voice.stop();
-        self.voice_network = None;
-        self.voice_ipv4 = None;
         self.status()
     }
 
@@ -146,10 +120,7 @@ impl EasyTierPluginState {
     }
 
     fn stop_all(&mut self) -> EasyTierPluginStatus {
-        self.voice.stop();
         self.game_lan.stop();
-        self.voice_network = None;
-        self.voice_ipv4 = None;
         self.game_lan_network = None;
         self.game_lan_ipv4 = None;
         self.status()
@@ -158,7 +129,6 @@ impl EasyTierPluginState {
 
 impl Drop for EasyTierPluginState {
     fn drop(&mut self) {
-        self.voice.stop();
         self.game_lan.stop();
     }
 }
@@ -195,8 +165,17 @@ async fn emit_host_action(
     write_frame(writer, FrameKind::Event, 0, &encode_json(&ev)?).await
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    if let Some(code) = rushhush_core::sidecar::maybe_run_elevated_sidecar_helper() {
+        return ExitCode::from(code as u8);
+    }
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return ExitCode::from(1);
+    };
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     let Ok(ipc_path) = std::env::var(ENV_PLUGIN_IPC) else {
         eprintln!("[rushhush-plugin-easytier] missing {ENV_PLUGIN_IPC}");
         return ExitCode::from(2);
@@ -482,13 +461,8 @@ async fn main() -> ExitCode {
                             emit_host_action(&mut writer, "open_easytier_config", action.value)
                                 .await
                         }
-                        "btn_stop_voice" => {
-                            let status = state.stop_voice();
-                            if push_status_and_ui(&mut writer, &status).await.is_err() {
-                                state.stop_all();
-                                break;
-                            }
-                            emit_host_action(&mut writer, "stop_voice", action.value).await
+                        "btn_start_game_lan" => {
+                            emit_host_action(&mut writer, "start_game_lan", action.value).await
                         }
                         "btn_stop_game_lan" => {
                             let status = state.stop_game_lan();

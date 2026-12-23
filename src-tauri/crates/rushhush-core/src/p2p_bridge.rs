@@ -80,6 +80,8 @@ pub struct P2PBridgeHandle {
     local_addr: String,
     stop_flag: Arc<AtomicBool>,
     target_tier: Arc<AtomicU8>,
+    route_to_p2p: Arc<AtomicBool>,
+    targets: Arc<StdMutex<Vec<SocketAddr>>>,
     metrics: Arc<BridgeMetrics>,
     worker: Option<JoinHandle<()>>,
 }
@@ -111,13 +113,14 @@ impl P2PBridgeHandle {
         let metrics = Arc::new(BridgeMetrics::new(route_to_p2p.load(Ordering::Relaxed)));
         let metrics_clone = Arc::clone(&metrics);
         let route_clone = Arc::clone(&route_to_p2p);
+        let targets_shared = Arc::new(StdMutex::new(cfg.peer_targets));
+        let targets_clone = Arc::clone(&targets_shared);
         let channel_id = cfg.channel_id.clone();
 
         let worker = thread::spawn(move || {
             let my_hash = sender_hash(&cfg.user_id);
             let mut next_seq: u16 = 1;
             let mut timestamp: u32 = 0;
-            let mut targets = cfg.peer_targets;
             let key_rev = cfg.key_revision;
 
             let mut current_tier = AudioTier::from_u8(tier_clone.load(Ordering::Relaxed));
@@ -139,7 +142,11 @@ impl P2PBridgeHandle {
                 let now = Instant::now();
 
                 // 1. Periodic ProbePing to all targets.
-                if !targets.is_empty() && now.duration_since(last_probe) >= PROBE_INTERVAL {
+                let snapshot_targets = targets_clone
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if !snapshot_targets.is_empty() && now.duration_since(last_probe) >= PROBE_INTERVAL {
                     let now_ms = now_unix_ms();
                     let ping = AudioFrame {
                         header: AudioPacketHeader {
@@ -156,7 +163,7 @@ impl P2PBridgeHandle {
                     };
                     next_seq = next_seq.wrapping_add(1);
                     let encoded = ping.encode();
-                    for target in &targets {
+                    for target in &snapshot_targets {
                         let _ = socket.send_to(&encoded, target);
                     }
                     last_probe = now;
@@ -191,8 +198,10 @@ impl P2PBridgeHandle {
                                         payload: frame.payload,
                                     };
                                     let _ = socket.send_to(&pong.encode(), src);
-                                    if !targets.contains(&src) {
-                                        targets.push(src);
+                                    if let Ok(mut guard) = targets_clone.lock() {
+                                        if !guard.contains(&src) {
+                                            guard.push(src);
+                                        }
                                     }
                                 }
                                 PacketType::ProbePong => {
@@ -258,8 +267,12 @@ impl P2PBridgeHandle {
                 // 4. Encode and send outbound mic frames when audio routing points to P2P.
                 let enabled = route_clone.load(Ordering::Relaxed);
                 metrics_clone.audio_enabled.store(enabled, Ordering::Relaxed);
+                let send_targets = targets_clone
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 while let Ok(frame10) = mic_rx.try_recv() {
-                    if !enabled || targets.is_empty() {
+                    if !enabled || send_targets.is_empty() {
                         filled_frames = 0;
                         energy_sum = 0.0;
                         continue;
@@ -320,7 +333,7 @@ impl P2PBridgeHandle {
                                 next_seq = next_seq.wrapping_add(1);
                                 timestamp = timestamp.wrapping_add(target_samples as u32);
                                 let raw = frame.encode();
-                                for target in &targets {
+                                for target in &send_targets {
                                     let _ = socket.send_to(&raw, target);
                                 }
                                 metrics_clone.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -368,9 +381,22 @@ impl P2PBridgeHandle {
             local_addr,
             stop_flag,
             target_tier,
+            route_to_p2p,
+            targets: targets_shared,
             metrics,
             worker: Some(worker),
         })
+    }
+
+    pub fn set_targets(&self, new_targets: Vec<SocketAddr>) {
+        let is_empty = new_targets.is_empty();
+        if let Ok(mut guard) = self.targets.lock() {
+            *guard = new_targets;
+        }
+        if is_empty {
+            self.metrics.peer_ready.store(false, Ordering::Relaxed);
+            self.route_to_p2p.store(false, Ordering::Relaxed);
+        }
     }
 
     pub fn set_audio_tier(&self, tier: AudioTier) {
@@ -630,5 +656,33 @@ mod tests {
         peer_hifi.stop();
         peer_low.stop();
         receiver.stop();
+    }
+
+    #[test]
+    fn set_targets_empty_clears_peer_ready_and_route() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mixer = Arc::new(StdMutex::new(PeerMixer::new(48000)));
+        let route = Arc::new(AtomicBool::new(true));
+        let mut handle = P2PBridgeHandle::start(
+            P2PBridgeConfig {
+                channel_id: "ch_test".to_string(),
+                user_id: "u1".to_string(),
+                local_bind_addr: "127.0.0.1:0".to_string(),
+                peer_targets: vec!["127.0.0.1:19100".parse().unwrap()],
+                key_revision: 1,
+                initial_tier: AudioTier::Voice,
+                relay_only: false,
+            },
+            rx,
+            mixer,
+            None,
+            Arc::clone(&route),
+        )
+        .unwrap();
+        handle.metrics.peer_ready.store(true, Ordering::Relaxed);
+        handle.set_targets(Vec::new());
+        assert!(!handle.is_peer_ready());
+        assert!(!route.load(Ordering::Relaxed));
+        handle.stop();
     }
 }

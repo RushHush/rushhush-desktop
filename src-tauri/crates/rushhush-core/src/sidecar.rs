@@ -2,21 +2,32 @@
 //! Aligns with rushhush-docs/specs/mesh-ticket.md (LGPL-3.0 isolated process).
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use crate::plugin_ipc::{generate_ipc_token, verify_token_constant_time};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Self-reexec flag used when launching the elevated Windows sidecar helper via UAC.
+pub const ELEVATED_SIDECAR_FLAG: &str = "--elevated-sidecar";
+
 /// Maximum number of stdout/stderr lines retained in the sidecar ring buffer.
 pub const MAX_SIDECAR_LOG_LINES: usize = 120;
+
+static ELEVATED_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,13 +127,23 @@ impl MeshLaunchConfig {
         if self.no_listener {
             args.push("--no-listener".to_string());
         } else {
+            let mut added_listener = false;
             for listener in &self.listeners {
                 if !listener.trim().is_empty() {
                     args.push("-l".to_string());
                     args.push(listener.trim().to_string());
+                    added_listener = true;
                 }
             }
+            if !added_listener {
+                args.push("-l".to_string());
+                args.push("tcp://0.0.0.0:0".to_string());
+                args.push("-l".to_string());
+                args.push("udp://0.0.0.0:0".to_string());
+            }
         }
+        args.push("--rpc-portal".to_string());
+        args.push("127.0.0.1:0".to_string());
         for cidr in &self.subnet_proxies {
             if !cidr.trim().is_empty() {
                 args.push("-n".to_string());
@@ -505,10 +526,520 @@ fn spawn_log_drainer<R: io::Read + Send + 'static>(
         });
 }
 
+/// Returns `true` if the current process already has elevated privileges
+/// (Administrator on Windows, always `true` on non-Windows since UAC is Windows-only).
+pub fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        use std::mem::size_of;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ElevatedLaunchSpec {
+    port: u16,
+    token: String,
+    binary_path: PathBuf,
+    args: Vec<String>,
+    current_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum HelperEvent {
+    Hello {
+        token: String,
+        ok: bool,
+        #[serde(default)]
+        pid: Option<u32>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    Log {
+        line: String,
+    },
+    Exited {
+        code: Option<i32>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HelperCmd {
+    cmd: String,
+}
+
+fn push_log_line(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    if let Ok(mut guard) = logs.lock() {
+        if guard.len() >= MAX_SIDECAR_LOG_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
+}
+
+fn send_helper_event(stream: &Arc<Mutex<TcpStream>>, ev: &HelperEvent) -> io::Result<()> {
+    let mut line = serde_json::to_string(ev)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    line.push('\n');
+    let mut guard = stream
+        .lock()
+        .map_err(|_| io::Error::other("helper stream lock poisoned"))?;
+    guard.write_all(line.as_bytes())?;
+    guard.flush()
+}
+
+fn spawn_helper_pipe_drainer<R: io::Read + Send + 'static>(
+    reader: R,
+    tag: &'static str,
+    stream: Arc<Mutex<TcpStream>>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name(format!("easytier-helper-{tag}"))
+        .spawn(move || {
+            let buf = BufReader::new(reader);
+            for line in buf.lines() {
+                match line {
+                    Ok(text) => {
+                        let _ = send_helper_event(
+                            &stream,
+                            &HelperEvent::Log {
+                                line: format!("[{tag}] {text}"),
+                            },
+                        );
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .expect("spawn helper pipe drainer")
+}
+
+/// Entrypoint for the UAC-elevated `--elevated-sidecar <req_file>` helper mode.
+/// Reads and deletes `<req_file>`, connects back to the parent over authenticated loopback TCP,
+/// runs `easytier-core` hidden, streams stdout/stderr logs, and exits cleanly when told to stop
+/// or when the parent disconnects.
+pub fn maybe_run_elevated_sidecar_helper() -> Option<i32> {
+    let mut args = std::env::args_os();
+    let _exe = args.next()?;
+    let flag = args.next()?;
+    if flag.to_string_lossy() != ELEVATED_SIDECAR_FLAG {
+        return None;
+    }
+    let req_path = PathBuf::from(args.next()?);
+    let raw = match fs::read_to_string(&req_path) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = fs::remove_file(&req_path);
+            return Some(2);
+        }
+    };
+    let _ = fs::remove_file(&req_path);
+
+    let spec: ElevatedLaunchSpec = match serde_json::from_str(&raw) {
+        Ok(s) => s,
+        Err(_) => return Some(3),
+    };
+
+    let addr: SocketAddr = format!("127.0.0.1:{}", spec.port).parse().ok()?;
+    let stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+        Ok(s) => s,
+        Err(_) => return Some(4),
+    };
+    let _ = stream.set_nodelay(true);
+    let ctrl_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return Some(4),
+    };
+    let writer = Arc::new(Mutex::new(stream));
+
+    let mut cmd = Command::new(&spec.binary_path);
+    if let Some(dir) = &spec.current_dir {
+        if !dir.as_os_str().is_empty() {
+            cmd.current_dir(dir);
+        }
+    } else if let Some(parent) = spec.binary_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            cmd.current_dir(parent);
+        }
+    }
+    cmd.args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = send_helper_event(
+                &writer,
+                &HelperEvent::Hello {
+                    token: spec.token,
+                    ok: false,
+                    pid: None,
+                    error: Some(format!("启动 easytier-core 失败: {e}")),
+                },
+            );
+            return Some(5);
+        }
+    };
+
+    let child_pid = child.id();
+    if send_helper_event(
+        &writer,
+        &HelperEvent::Hello {
+            token: spec.token,
+            ok: true,
+            pid: Some(child_pid),
+            error: None,
+        },
+    )
+    .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Some(6);
+    }
+
+    let drain_out = child
+        .stdout
+        .take()
+        .map(|s| spawn_helper_pipe_drainer(s, "stdout", Arc::clone(&writer)));
+    let drain_err = child
+        .stderr
+        .take()
+        .map(|s| spawn_helper_pipe_drainer(s, "stderr", Arc::clone(&writer)));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_ctrl = Arc::clone(&stop_flag);
+    let _ = thread::Builder::new()
+        .name("easytier-helper-ctrl".to_string())
+        .spawn(move || {
+            let mut reader = BufReader::new(ctrl_stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        stop_ctrl.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(_) => {
+                        if let Ok(cmd) = serde_json::from_str::<HelperCmd>(line.trim()) {
+                            if cmd.cmd == "stop" {
+                                stop_ctrl.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+    let exit_code: Option<i32> = loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Some(0);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => thread::sleep(Duration::from_millis(30)),
+            Err(_) => break None,
+        }
+    };
+
+    // Give stdout/stderr drainers a brief moment to flush trailing error lines.
+    thread::sleep(Duration::from_millis(120));
+    let _ = send_helper_event(&writer, &HelperEvent::Exited { code: exit_code });
+    if let Ok(guard) = writer.lock() {
+        let _ = guard.shutdown(Shutdown::Both);
+    }
+    drop(drain_out);
+    drop(drain_err);
+    Some(0)
+}
+
+fn spawn_elevated_reader_thread(
+    reader: BufReader<TcpStream>,
+    alive: Arc<AtomicBool>,
+    logs: Arc<Mutex<VecDeque<String>>>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("easytier-elevated-rx".to_string())
+        .spawn(move || {
+            let mut buf = reader;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match buf.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => match serde_json::from_str::<HelperEvent>(line.trim()) {
+                        Ok(HelperEvent::Log { line }) => push_log_line(&logs, line),
+                        Ok(HelperEvent::Exited { code }) => {
+                            if let Some(c) = code {
+                                if c != 0 {
+                                    push_log_line(
+                                        &logs,
+                                        format!("[host] easytier-core exited with code {c}"),
+                                    );
+                                }
+                            }
+                            break;
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            alive.store(false, Ordering::SeqCst);
+        })
+        .expect("spawn elevated reader thread")
+}
+
+struct ElevatedSidecarHandle {
+    pid: u32,
+    alive: Arc<AtomicBool>,
+    stream: Arc<Mutex<Option<TcpStream>>>,
+    reader_thread: Option<JoinHandle<()>>,
+}
+
+impl ElevatedSidecarHandle {
+    fn from_connected(
+        stream: TcpStream,
+        expected_token: &str,
+        logs: Arc<Mutex<VecDeque<String>>>,
+    ) -> io::Result<Self> {
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut first_line = String::new();
+        let n = reader.read_line(&mut first_line)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "提权助手连接后立即断开",
+            ));
+        }
+        let hello: HelperEvent = serde_json::from_str(first_line.trim())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("提权握手无效: {e}")))?;
+        let pid = match hello {
+            HelperEvent::Hello {
+                token,
+                ok,
+                pid,
+                error,
+            } => {
+                if !verify_token_constant_time(expected_token, &token) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "提权助手鉴权令牌不匹配",
+                    ));
+                }
+                if !ok {
+                    return Err(io::Error::other(
+                        error.unwrap_or_else(|| "提权助手启动 easytier-core 失败".to_string()),
+                    ));
+                }
+                pid.unwrap_or(0)
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "提权助手未返回 Hello 握手帧",
+                ));
+            }
+        };
+
+        // Switch back to blocking reads without timeout so idle healthy sessions stay connected.
+        let _ = reader.get_ref().set_read_timeout(None);
+        let alive = Arc::new(AtomicBool::new(true));
+        let reader_thread = spawn_elevated_reader_thread(reader, Arc::clone(&alive), logs);
+        Ok(Self {
+            pid,
+            alive,
+            stream: Arc::new(Mutex::new(Some(stream))),
+            reader_thread: Some(reader_thread),
+        })
+    }
+
+    fn is_running(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    fn stop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.stream.lock() {
+            if let Some(mut s) = guard.take() {
+                let _ = s.write_all(b"{\"cmd\":\"stop\"}\n");
+                let _ = s.flush();
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+        if let Some(j) = self.reader_thread.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn start_elevated_windows_sidecar(
+    binary_path: &Path,
+    args: Vec<String>,
+    logs: Arc<Mutex<VecDeque<String>>>,
+) -> io::Result<ElevatedSidecarHandle> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+
+    let token = generate_ipc_token();
+    let current_dir = binary_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
+    let seq = ELEVATED_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let req_path = std::env::temp_dir().join(format!(
+        "rh-et-elev-{}-{}.json",
+        std::process::id(),
+        seq
+    ));
+    let spec = ElevatedLaunchSpec {
+        port,
+        token: token.clone(),
+        binary_path: binary_path.to_path_buf(),
+        args,
+        current_dir,
+    };
+    let spec_json = serde_json::to_vec(&spec)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fs::write(&req_path, spec_json)?;
+
+    let helper_exe = std::env::current_exe().inspect_err(|_| {
+        let _ = fs::remove_file(&req_path);
+    })?;
+    let verb = to_wide_null("runas");
+    let file = to_wide_null(&helper_exe.to_string_lossy());
+    let params = to_wide_null(&format!(
+        "{ELEVATED_SIDECAR_FLAG} \"{}\"",
+        req_path.to_string_lossy()
+    ));
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = verb.as_ptr();
+    sei.lpFile = file.as_ptr();
+    sei.lpParameters = params.as_ptr();
+    sei.nShow = SW_HIDE;
+
+    let launched = unsafe { ShellExecuteExW(&mut sei) };
+    if launched == 0 {
+        let err_code = unsafe { GetLastError() };
+        let _ = fs::remove_file(&req_path);
+        if err_code == ERROR_CANCELLED {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "已取消管理员权限授权（Windows 创建 TUN 虚拟网卡需要管理员权限）",
+            ));
+        }
+        return Err(io::Error::from_raw_os_error(err_code as i32));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let accepted = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break Ok(stream),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if !sei.hProcess.is_null() {
+                    let mut exit_code: u32 = 0;
+                    let ok = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
+                    if ok != 0 && exit_code != STILL_ACTIVE as u32 {
+                        break Err(io::Error::other(format!(
+                            "提权助手在连接前退出 (code={exit_code})"
+                        )));
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "等待提权助手连接超时",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => break Err(e),
+        }
+    };
+
+    if !sei.hProcess.is_null() {
+        unsafe { CloseHandle(sei.hProcess) };
+    }
+
+    let stream = accepted.inspect_err(|_| {
+        let _ = fs::remove_file(&req_path);
+    })?;
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let handle = ElevatedSidecarHandle::from_connected(stream, &token, logs)?;
+    let _ = fs::remove_file(&req_path);
+    Ok(handle)
+}
+
+enum RunningSidecar {
+    Direct(Child),
+    Elevated(ElevatedSidecarHandle),
+}
+
 /// Manages the lifecycle of the bundled `easytier-core` sidecar child process.
 pub struct SidecarManager {
     binary_path: PathBuf,
-    child: Option<Child>,
+    running: Option<RunningSidecar>,
     logs: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -516,7 +1047,7 @@ impl SidecarManager {
     pub fn new(binary_path: impl Into<PathBuf>) -> Self {
         Self {
             binary_path: binary_path.into(),
-            child: None,
+            running: None,
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_SIDECAR_LOG_LINES))),
         }
     }
@@ -534,7 +1065,24 @@ impl SidecarManager {
         if let Ok(mut guard) = self.logs.lock() {
             guard.clear();
         }
+
+        #[cfg(windows)]
+        if cfg.enable_tun && !is_process_elevated() {
+            let elevated = start_elevated_windows_sidecar(
+                &self.binary_path,
+                cfg.to_cli_args(),
+                Arc::clone(&self.logs),
+            )?;
+            self.running = Some(RunningSidecar::Elevated(elevated));
+            return Ok(());
+        }
+
         let mut cmd = Command::new(&self.binary_path);
+        if let Some(parent) = self.binary_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                cmd.current_dir(parent);
+            }
+        }
         cmd.args(cfg.to_cli_args())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -548,25 +1096,37 @@ impl SidecarManager {
         if let Some(stderr) = child.stderr.take() {
             spawn_log_drainer(stderr, "stderr", Arc::clone(&self.logs));
         }
-        self.child = Some(child);
+        self.running = Some(RunningSidecar::Direct(child));
         Ok(())
     }
 
     pub fn is_running(&mut self) -> bool {
-        match self.child.as_mut() {
-            Some(c) => match c.try_wait() {
+        match self.running.as_mut() {
+            Some(RunningSidecar::Direct(c)) => match c.try_wait() {
                 Ok(None) => true,
                 Ok(Some(_)) | Err(_) => {
-                    self.child = None;
+                    self.running = None;
                     false
                 }
             },
+            Some(RunningSidecar::Elevated(h)) => {
+                if h.is_running() {
+                    true
+                } else {
+                    self.running = None;
+                    false
+                }
+            }
             None => false,
         }
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
+        match self.running.as_ref() {
+            Some(RunningSidecar::Direct(c)) => Some(c.id()),
+            Some(RunningSidecar::Elevated(h)) => Some(h.pid),
+            None => None,
+        }
     }
 
     pub fn recent_logs(&self) -> Vec<String> {
@@ -577,9 +1137,16 @@ impl SidecarManager {
     }
 
     pub fn stop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+        if let Some(running) = self.running.take() {
+            match running {
+                RunningSidecar::Direct(mut c) => {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                RunningSidecar::Elevated(mut h) => {
+                    h.stop();
+                }
+            }
         }
     }
 }
@@ -624,6 +1191,10 @@ mod tests {
         assert!(args.contains(&"true".to_string()));
         assert!(args.contains(&"--enable-kcp-proxy".to_string()));
         assert!(args.contains(&"--latency-first".to_string()));
+        assert!(args.contains(&"tcp://0.0.0.0:0".to_string()));
+        assert!(args.contains(&"udp://0.0.0.0:0".to_string()));
+        assert!(args.contains(&"--rpc-portal".to_string()));
+        assert!(args.contains(&"127.0.0.1:0".to_string()));
         assert!(args.contains(&"udp://127.0.0.1:29100/10.144.12.5:19100".to_string()));
         assert!(!args.contains(&"--disable-p2p".to_string()));
     }
@@ -699,5 +1270,68 @@ mod tests {
         let preview = cfg.to_redacted_cli_preview();
         assert!(preview.contains("--network-secret ***"));
         assert!(!preview.contains("super-secret-xyz"));
+    }
+
+    #[test]
+    fn elevated_protocol_roundtrip_streams_logs_and_stops_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_ipc_token();
+        let helper_token = token.clone();
+        let got_stop = Arc::new(AtomicBool::new(false));
+        let got_stop_clone = Arc::clone(&got_stop);
+
+        let helper = thread::spawn(move || {
+            let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+            send_helper_event(
+                &writer,
+                &HelperEvent::Hello {
+                    token: helper_token,
+                    ok: true,
+                    pid: Some(42424),
+                    error: None,
+                },
+            )
+            .unwrap();
+            send_helper_event(
+                &writer,
+                &HelperEvent::Log {
+                    line: "[stderr] tun ready".to_string(),
+                },
+            )
+            .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) > 0 && line.contains("\"stop\"") {
+                got_stop_clone.store(true, Ordering::SeqCst);
+            }
+            let _ = send_helper_event(&writer, &HelperEvent::Exited { code: Some(0) });
+        });
+
+        let (server_stream, _) = listener.accept().unwrap();
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+        let mut handle =
+            ElevatedSidecarHandle::from_connected(server_stream, &token, Arc::clone(&logs))
+                .unwrap();
+        assert_eq!(handle.pid, 42424);
+        assert!(handle.is_running());
+
+        for _ in 0..40 {
+            if logs
+                .lock()
+                .map(|g| g.iter().any(|l| l.contains("tun ready")))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(logs.lock().unwrap().iter().any(|l| l.contains("tun ready")));
+
+        handle.stop();
+        assert!(!handle.is_running());
+        helper.join().unwrap();
+        assert!(got_stop.load(Ordering::SeqCst));
     }
 }

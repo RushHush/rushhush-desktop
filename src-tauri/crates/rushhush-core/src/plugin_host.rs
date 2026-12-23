@@ -383,25 +383,17 @@ pub fn build_easytier_ui_specs(status: &EasyTierPluginStatus) -> BTreeMap<Plugin
         _ => UiTone::Danger,
     };
 
-    let voice_text = if status.voice.running {
-        format!(
-            "Voice Mesh: Running ({})",
-            status.voice.virtual_ipv4.as_deref().unwrap_or("active")
-        )
-    } else {
-        "Voice Mesh: Idle".to_string()
-    };
     let lan_text = if status.game_lan.running {
         format!(
             "Game LAN (TUN): Running ({})",
             status.game_lan.virtual_ipv4.as_deref().unwrap_or("active")
         )
     } else {
-        "Game LAN (TUN): Idle".to_string()
+        "Game LAN (TUN): Idle (开启后支持同频道语音 P2P 直连)".to_string()
     };
 
     let panel_nodes = vec![UiNode::Card {
-        title: Some("EasyTier Mesh Plugin".to_string()),
+        title: Some("EasyTier Game LAN Plugin".to_string()),
         children: vec![UiNode::Column {
             gap: 8,
             children: vec![
@@ -427,14 +419,6 @@ pub fn build_easytier_ui_specs(status: &EasyTierPluginStatus) -> BTreeMap<Plugin
                     ],
                 },
                 UiNode::Text {
-                    text: voice_text,
-                    tone: if status.voice.running {
-                        UiTone::Success
-                    } else {
-                        UiTone::Muted
-                    },
-                },
-                UiNode::Text {
                     text: lan_text,
                     tone: if status.game_lan.running {
                         UiTone::Success
@@ -449,7 +433,7 @@ pub fn build_easytier_ui_specs(status: &EasyTierPluginStatus) -> BTreeMap<Plugin
                         UiNode::Button {
                             id: "btn_open_game_lan".to_string(),
                             label: "Open Game LAN".to_string(),
-                            style: UiButtonStyle::Primary,
+                            style: UiButtonStyle::Secondary,
                             disabled: false,
                         },
                         UiNode::Button {
@@ -459,10 +443,10 @@ pub fn build_easytier_ui_specs(status: &EasyTierPluginStatus) -> BTreeMap<Plugin
                             disabled: false,
                         },
                         UiNode::Button {
-                            id: "btn_stop_voice".to_string(),
-                            label: "Stop Voice Mesh".to_string(),
-                            style: UiButtonStyle::Danger,
-                            disabled: !status.voice.running,
+                            id: "btn_start_game_lan".to_string(),
+                            label: "Start Game LAN".to_string(),
+                            style: UiButtonStyle::Primary,
+                            disabled: status.game_lan.running,
                         },
                         UiNode::Button {
                             id: "btn_stop_game_lan".to_string(),
@@ -487,14 +471,9 @@ pub fn build_easytier_ui_specs(status: &EasyTierPluginStatus) -> BTreeMap<Plugin
             text: "LAN ON".to_string(),
             tone: UiTone::Success,
         }
-    } else if status.voice.running {
-        UiNode::Badge {
-            text: "Mesh ON".to_string(),
-            tone: UiTone::Success,
-        }
     } else {
         UiNode::Badge {
-            text: "Mesh".to_string(),
+            text: "LAN".to_string(),
             tone: UiTone::Muted,
         }
     };
@@ -515,12 +494,10 @@ pub fn build_easytier_ui_specs(status: &EasyTierPluginStatus) -> BTreeMap<Plugin
     let overlay_nodes = vec![UiNode::Badge {
         text: if status.game_lan.running {
             "LAN ON".to_string()
-        } else if status.voice.running {
-            "MESH ON".to_string()
         } else {
-            "MESH OFF".to_string()
+            "LAN OFF".to_string()
         },
-        tone: if status.game_lan.running || status.voice.running {
+        tone: if status.game_lan.running {
             UiTone::Success
         } else {
             UiTone::Muted
@@ -839,9 +816,6 @@ impl HostState {
 struct BuiltinEasyTier {
     binary_path: PathBuf,
     user_config: EasyTierUserConfig,
-    voice: SidecarManager,
-    voice_network: Option<String>,
-    voice_ipv4: Option<String>,
     game_lan: SidecarManager,
     game_lan_network: Option<String>,
     game_lan_ipv4: Option<String>,
@@ -852,12 +826,9 @@ impl BuiltinEasyTier {
         let user_config = load_easytier_config();
         let bin = resolve_easytier_binary_with_override(Some(&user_config.custom_binary_path), &[]);
         Self {
-            voice: SidecarManager::new(&bin),
             game_lan: SidecarManager::new(&bin),
             binary_path: bin,
             user_config,
-            voice_network: None,
-            voice_ipv4: None,
             game_lan_network: None,
             game_lan_ipv4: None,
         }
@@ -866,17 +837,11 @@ impl BuiltinEasyTier {
     fn refresh_binary(&mut self) {
         self.binary_path =
             resolve_easytier_binary_with_override(Some(&self.user_config.custom_binary_path), &[]);
-        self.voice.set_binary_path(&self.binary_path);
         self.game_lan.set_binary_path(&self.binary_path);
     }
 
     fn status(&mut self) -> EasyTierPluginStatus {
-        let voice_running = self.voice.is_running();
         let lan_running = self.game_lan.is_running();
-        if !voice_running {
-            self.voice_network = None;
-            self.voice_ipv4 = None;
-        }
         if !lan_running {
             self.game_lan_network = None;
             self.game_lan_ipv4 = None;
@@ -885,14 +850,7 @@ impl BuiltinEasyTier {
             backend: "builtin".to_string(),
             easytier_path: self.binary_path.display().to_string(),
             easytier_available: self.binary_path.exists(),
-            voice: EasyTierSessionStatus {
-                running: voice_running,
-                pid: if voice_running { self.voice.pid() } else { None },
-                active_network: self.voice_network.clone(),
-                virtual_ipv4: self.voice_ipv4.clone(),
-                enable_tun: false,
-                recent_logs: self.voice.recent_logs(),
-            },
+            voice: EasyTierSessionStatus::default(),
             game_lan: EasyTierSessionStatus {
                 running: lan_running,
                 pid: if lan_running {
@@ -908,21 +866,12 @@ impl BuiltinEasyTier {
         }
     }
 
-    fn start_voice(&mut self, mut cfg: MeshLaunchConfig) -> Result<EasyTierPluginStatus, String> {
-        self.refresh_binary();
-        cfg.enable_tun = false;
-        self.voice
-            .start(&cfg)
-            .map_err(|e| format!("failed to start builtin EasyTier voice sidecar: {e}"))?;
-        self.voice_network = Some(cfg.network_name);
-        self.voice_ipv4 = Some(cfg.virtual_ipv4);
+    fn start_voice(&mut self, _cfg: MeshLaunchConfig) -> Result<EasyTierPluginStatus, String> {
+        // Voice P2P attaches to the single Game LAN easytier-core instance; never spawn a second process.
         Ok(self.status())
     }
 
     fn stop_voice(&mut self) -> EasyTierPluginStatus {
-        self.voice.stop();
-        self.voice_network = None;
-        self.voice_ipv4 = None;
         self.status()
     }
 
@@ -944,10 +893,7 @@ impl BuiltinEasyTier {
     }
 
     fn stop_all(&mut self) -> EasyTierPluginStatus {
-        self.voice.stop();
         self.game_lan.stop();
-        self.voice_network = None;
-        self.voice_ipv4 = None;
         self.game_lan_network = None;
         self.game_lan_ipv4 = None;
         self.status()
@@ -2003,6 +1949,8 @@ impl PluginHost {
         if is_builtin_easytier {
             let (host_action, new_status) = match control_id {
                 "btn_open_game_lan" => (Some("open_game_lan"), None),
+                "btn_open_config" => (Some("open_easytier_config"), None),
+                "btn_start_game_lan" => (Some("start_game_lan"), None),
                 "btn_stop_voice" => {
                     let s = self.core().builtin_easytier.lock().unwrap().stop_voice();
                     (Some("stop_voice"), Some(s))
@@ -2286,6 +2234,17 @@ impl PluginHost {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        self.send_control_req_with_timeout(plugin_id, method, params, RPC_TIMEOUT)
+            .await
+    }
+
+    async fn send_control_req_with_timeout(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
         let (outbound_tx, pending) = {
             let st = self.core().state.lock().unwrap();
             let Some(entry) = st.plugins.get(plugin_id) else {
@@ -2321,7 +2280,7 @@ impl PluginHost {
             return Err(format!("plugin '{plugin_id}' disconnected"));
         }
 
-        let resp = match tokio::time::timeout(RPC_TIMEOUT, resp_rx).await {
+        let resp = match tokio::time::timeout(timeout, resp_rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => return Err(format!("plugin '{plugin_id}' dropped RPC response")),
             Err(_) => {
@@ -2344,8 +2303,18 @@ impl PluginHost {
         method: &str,
         params: serde_json::Value,
     ) -> Result<EasyTierPluginStatus, String> {
+        self.call_easytier_status_rpc_with_timeout(method, params, RPC_TIMEOUT)
+            .await
+    }
+
+    async fn call_easytier_status_rpc_with_timeout(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<EasyTierPluginStatus, String> {
         let value = self
-            .send_control_req(EASYTIER_PLUGIN_ID, method, params)
+            .send_control_req_with_timeout(EASYTIER_PLUGIN_ID, method, params, timeout)
             .await?;
         let status: EasyTierPluginStatus = serde_json::from_value(value)
             .map_err(|e| format!("invalid EasyTierPluginStatus response: {e}"))?;
@@ -2402,16 +2371,47 @@ impl PluginHost {
         match self.easytier_backend_mode() {
             EasyTierBackendMode::External => {
                 let params = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
-                self.call_easytier_status_rpc("mesh.game_lan.start", params)
-                    .await
+                // Allow up to 45s for the user to confirm a Windows UAC elevation prompt.
+                let mut latest = self
+                    .call_easytier_status_rpc_with_timeout(
+                        "mesh.game_lan.start",
+                        params,
+                        Duration::from_secs(45),
+                    )
+                    .await?;
+                if latest.game_lan.running {
+                    // Check at 400ms and 800ms so immediate WinTun/adapter errors are caught reliably.
+                    for _ in 0..2 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        if let Ok(refreshed) = self.easytier_refresh_status().await {
+                            latest = refreshed;
+                            if !latest.game_lan.running {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(latest)
             }
             EasyTierBackendMode::Builtin => {
-                let status = self
-                    .core()
-                    .builtin_easytier
-                    .lock()
-                    .unwrap()
-                    .start_game_lan(cfg)?;
+                let core = Arc::clone(self.core());
+                let initial = tokio::task::spawn_blocking(move || {
+                    core.builtin_easytier.lock().unwrap().start_game_lan(cfg)
+                })
+                .await
+                .map_err(|e| format!("spawn_blocking failed: {e}"))??;
+                if initial.game_lan.running {
+                    for _ in 0..2 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        let st_now = self.core().builtin_easytier.lock().unwrap().status();
+                        if !st_now.game_lan.running {
+                            let mut st = self.core().state.lock().unwrap();
+                            self.apply_builtin_easytier_status_locked(&mut st, st_now.clone());
+                            return Ok(st_now);
+                        }
+                    }
+                }
+                let status = self.core().builtin_easytier.lock().unwrap().status();
                 let mut st = self.core().state.lock().unwrap();
                 self.apply_builtin_easytier_status_locked(&mut st, status.clone());
                 Ok(status)
@@ -3313,10 +3313,26 @@ mod tests {
         assert!(snaps[0].ui_specs.contains_key(&PluginSlot::VoiceDockAction));
         assert!(snaps[0].ui_specs.contains_key(&PluginSlot::OverlayBadge));
 
+        let panel_json = serde_json::to_string(
+            snaps[0]
+                .ui_specs
+                .get(&PluginSlot::SettingsPluginPanel)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(panel_json.contains("btn_start_game_lan"));
+
         host.send_ui_action(
             EASYTIER_PLUGIN_ID,
             PluginSlot::VoiceDockAction,
             "btn_open_game_lan",
+            "click",
+            serde_json::Value::Null,
+        );
+        host.send_ui_action(
+            EASYTIER_PLUGIN_ID,
+            PluginSlot::SettingsPluginPanel,
+            "btn_start_game_lan",
             "click",
             serde_json::Value::Null,
         );
@@ -3325,6 +3341,11 @@ mod tests {
             ev,
             HostEvent::HostAction { plugin_id, action, .. }
             if plugin_id == EASYTIER_PLUGIN_ID && action == "open_game_lan"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            HostEvent::HostAction { plugin_id, action, .. }
+            if plugin_id == EASYTIER_PLUGIN_ID && action == "start_game_lan"
         )));
 
         host.disable_plugin(EASYTIER_PLUGIN_ID);

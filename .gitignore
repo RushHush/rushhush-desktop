@@ -2,4 +2,6 @@ src-tauri/target/
 src-tauri/gen/
 src-tauri/binaries/easytier-core*
 !src-tauri/binaries/.gitkeep
+src-tauri/binaries/wintun.dll
+dist/
 *.exe
