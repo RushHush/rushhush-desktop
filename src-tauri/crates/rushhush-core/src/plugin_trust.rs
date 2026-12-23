@@ -48,7 +48,11 @@ pub struct OfficialPublicKey {
 /// Populated when the offline release signing key for `RushHush/rushhush-plugins`
 /// is published under `keys/official.json`. The spec fixture test key MUST NOT
 /// be added here.
-pub const OFFICIAL_PUBLIC_KEYS: &[OfficialPublicKey] = &[];
+pub const OFFICIAL_PUBLIC_KEYS: &[OfficialPublicKey] = &[OfficialPublicKey {
+    name: "RushHush Official Release Key 2026",
+    key_id: "sha256:2d94352beed5b15df7062a7bacb5d28aac54dce6603e767e8f13ea96b0ee051a",
+    public_key_b64: "2ZYoEaguB29NLNJLYmNaR6gqte4SKSNtzBCDoMzwEXE=",
+}];
 
 /// Built-in revoked official signing key IDs (always rejected, even in dev mode).
 pub const OFFICIAL_REVOKED_KEY_IDS: &[&str] = &[];
