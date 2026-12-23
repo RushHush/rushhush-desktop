@@ -820,6 +820,7 @@ enum Message {
         result: Result<VerifiedInstalledPackage, PluginError>,
         tokio_handle: Option<tokio::runtime::Handle>,
         save_approved_trust: bool,
+        pending_trusted_update: Option<RoomPluginTrustRecord>,
     },
     RevokeRoomPluginTrust {
         server_origin: String,
@@ -1414,6 +1415,7 @@ impl RushHushApp {
     fn launch_verified_web_ext(
         &mut self,
         package: VerifiedInstalledPackage,
+        granted_permissions: Vec<String>,
         launch_source: LaunchSource,
         server_origin: String,
         fixed_channel_id: Option<String>,
@@ -1425,7 +1427,6 @@ impl RushHushApp {
         }
         let plugin_id = package.manifest.id.clone();
         let plugin_name = package.manifest.name.clone();
-        let granted_permissions = package.manifest.permissions.clone();
         let pkg_key_id = package.key_id.clone();
         let pkg_sig_status = package.signature_status;
         if self.open_web_ext_ids.remove(&plugin_id) {
@@ -5781,11 +5782,13 @@ impl RushHushApp {
                         };
                         match self.room_plugin_trust_store.evaluate(&check) {
                             TrustEvaluation::Trusted { updated_record } => {
+                                let granted = updated_record.granted_permissions.clone();
                                 self.room_plugin_trust_store
                                     .apply_trusted_update(updated_record);
                                 let _ = self.room_plugin_trust_store.save();
                                 self.launch_verified_web_ext(
                                     verified,
+                                    granted,
                                     LaunchSource::User,
                                     LOCAL_SERVER_ORIGIN.to_string(),
                                     None,
@@ -5848,19 +5851,26 @@ impl RushHushApp {
                 self.room_plugin_busy_ids.remove(&plugin.id);
                 match result {
                     Ok(prepared) => {
-                        // Guard against channel.updated removing the entry while downloading.
-                        let ch_still_declares = self
+                        // Guard against logout, server switch, or channel.updated
+                        // removing/mutating the declaration while downloading.
+                        let same_server = self.user.is_some()
+                            && self.current_server_origin_opt().as_deref()
+                                == Some(prepared.server_origin.as_str());
+                        if !same_server {
+                            return Task::none();
+                        }
+                        let ch_still_matches = self
                             .channels
                             .iter()
                             .find(|c| c.id == channel_id)
                             .is_some_and(|ch| {
                                 effective_room_plugins(ch)
                                     .iter()
-                                    .any(|rp| rp.id == plugin.id)
+                                    .any(|rp| rp == &plugin)
                             });
-                        if !ch_still_declares {
+                        if !ch_still_matches {
                             self.notice = Some(format!(
-                                "频道已移除房间插件 {}，打开已取消",
+                                "频道房间插件 {} 声明已移除或变更，请重新点击打开",
                                 plugin.id
                             ));
                             return Task::none();
@@ -5883,10 +5893,6 @@ impl RushHushApp {
 
                         match self.room_plugin_trust_store.evaluate(&check) {
                             TrustEvaluation::Trusted { updated_record } => {
-                                self.room_plugin_trust_store
-                                    .apply_trusted_update(updated_record);
-                                let _ = self.room_plugin_trust_store.save();
-
                                 let server_origin = prepared.server_origin.clone();
                                 let package_source = prepared.package_source.clone();
                                 let opened_decl = Some(prepared.declaration.clone());
@@ -5913,6 +5919,7 @@ impl RushHushApp {
                                             package_source,
                                             mat,
                                             tokio_handle,
+                                            Some(updated_record),
                                         )
                                     },
                                     |(
@@ -5922,6 +5929,7 @@ impl RushHushApp {
                                         package_source,
                                         result,
                                         tokio_handle,
+                                        pending_trusted_update,
                                     )| {
                                         Message::RoomPluginMaterialized {
                                             server_origin,
@@ -5932,6 +5940,7 @@ impl RushHushApp {
                                             result,
                                             tokio_handle,
                                             save_approved_trust: false,
+                                            pending_trusted_update,
                                         }
                                     },
                                 );
@@ -6065,13 +6074,18 @@ impl RushHushApp {
                             manifest_permissions: &package.manifest.permissions,
                             channel_id: None,
                         };
-                        if let Err(e) = self.room_plugin_trust_store.approve(&check) {
-                            self.plugin_v2_notice = Some((true, format!("保存信任记录失败: {e}")));
-                            return Task::none();
-                        }
+                        let approved_rec = match self.room_plugin_trust_store.approve(&check) {
+                            Ok(rec) => rec,
+                            Err(e) => {
+                                self.plugin_v2_notice =
+                                    Some((true, format!("保存信任记录失败: {e}")));
+                                return Task::none();
+                            }
+                        };
                         let _ = self.room_plugin_trust_store.save();
                         self.launch_verified_web_ext(
                             *package,
+                            approved_rec.granted_permissions,
                             LaunchSource::User,
                             LOCAL_SERVER_ORIGIN.to_string(),
                             None,
@@ -6133,6 +6147,7 @@ impl RushHushApp {
                                     result,
                                     tokio_handle,
                                     save_approved_trust: true,
+                                    pending_trusted_update: None,
                                 }
                             },
                         )
@@ -6148,6 +6163,7 @@ impl RushHushApp {
                 result,
                 tokio_handle,
                 save_approved_trust,
+                pending_trusted_update,
             } => {
                 if let Some(decl) = &opened_decl {
                     self.room_plugin_busy_ids.remove(&decl.id);
@@ -6155,25 +6171,37 @@ impl RushHushApp {
                 match result {
                     Ok(installed) => {
                         self.room_plugin_busy_ids.remove(&installed.manifest.id);
+                        if launch_source == LaunchSource::RoomPlugin {
+                            let same_server = self.user.is_some()
+                                && self.current_server_origin_opt().as_deref()
+                                    == Some(server_origin.as_str());
+                            if !same_server {
+                                return Task::none();
+                            }
+                        }
                         if let Some(cid) = &channel_id {
                             let still_present = self
                                 .channels
                                 .iter()
                                 .find(|c| c.id == *cid)
                                 .is_some_and(|ch| {
-                                    effective_room_plugins(ch)
-                                        .iter()
-                                        .any(|rp| rp.id == installed.manifest.id)
+                                    effective_room_plugins(ch).iter().any(|rp| {
+                                        if let Some(expected_decl) = &opened_decl {
+                                            rp == expected_decl
+                                        } else {
+                                            rp.id == installed.manifest.id
+                                        }
+                                    })
                                 });
                             if !still_present {
                                 self.notice = Some(format!(
-                                    "频道已移除房间插件 {}，未启动窗口",
+                                    "频道房间插件 {} 声明已移除或变更，未启动窗口",
                                     installed.manifest.id
                                 ));
                                 return Task::none();
                             }
                         }
-                        if save_approved_trust {
+                        let granted_permissions = if save_approved_trust {
                             let source_key = package_source.canonical_key();
                             let source_label = package_source.display_label();
                             let check = TrustCheckInput {
@@ -6188,15 +6216,29 @@ impl RushHushApp {
                                 manifest_permissions: &installed.manifest.permissions,
                                 channel_id: channel_id.as_deref(),
                             };
-                            if let Err(e) = self.room_plugin_trust_store.approve(&check) {
-                                self.plugin_v2_notice =
-                                    Some((true, format!("保存房间插件信任记录失败: {e}")));
-                                return Task::none();
+                            match self.room_plugin_trust_store.approve(&check) {
+                                Ok(rec) => {
+                                    let _ = self.room_plugin_trust_store.save();
+                                    rec.granted_permissions
+                                }
+                                Err(e) => {
+                                    self.plugin_v2_notice =
+                                        Some((true, format!("保存房间插件信任记录失败: {e}")));
+                                    return Task::none();
+                                }
                             }
+                        } else if let Some(updated_rec) = pending_trusted_update {
+                            let granted = updated_rec.granted_permissions.clone();
+                            self.room_plugin_trust_store
+                                .apply_trusted_update(updated_rec);
                             let _ = self.room_plugin_trust_store.save();
-                        }
+                            granted
+                        } else {
+                            installed.manifest.permissions.clone()
+                        };
                         self.launch_verified_web_ext(
                             installed,
+                            granted_permissions,
                             launch_source,
                             server_origin,
                             channel_id,
@@ -6352,6 +6394,25 @@ impl RushHushApp {
                     .unconfirm_server_key(&srv_url, &key_id)
                 {
                     let _ = self.plugin_trust_store.save();
+                    if !self.plugin_developer_mode {
+                        let norm_origin = normalize_server_origin(&srv_url).ok();
+                        let affected: Vec<String> = self
+                            .open_web_ext_meta
+                            .iter()
+                            .filter(|(_, info)| {
+                                info.key_id.as_deref() == Some(key_id.as_str())
+                                    && (norm_origin.as_deref() == Some(info.server_origin.as_str())
+                                        || info.server_origin == LOCAL_SERVER_ORIGIN)
+                            })
+                            .map(|(pid, _)| pid.clone())
+                            .collect();
+                        for pid in affected {
+                            self.open_web_ext_ids.remove(&pid);
+                            self.open_web_ext_meta.remove(&pid);
+                            self.web_ext_mgr
+                                .close_plugin(&pid, ClosingReason::PermissionRevoked);
+                        }
+                    }
                     self.plugin_v2_notice =
                         Some((false, format!("已取消信任服务器公钥 {key_id}")));
                     let tasks = self.sync_plugin_host_security();

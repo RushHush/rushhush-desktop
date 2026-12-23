@@ -975,7 +975,22 @@ pub async fn prepare_room_plugin(
             expected_sha,
         );
 
-        if let Some(cached_res) = room_cache.try_load_cached(&cache_key, &decl.id, &opts) {
+        let cache_for_load = room_cache.clone();
+        let cache_key_for_load = cache_key.clone();
+        let decl_id_for_load = decl.id.clone();
+        let opts_for_load = opts.clone();
+        let cached_opt = tokio::task::spawn_blocking(move || {
+            cache_for_load.try_load_cached(&cache_key_for_load, &decl_id_for_load, &opts_for_load)
+        })
+        .await
+        .map_err(|e| {
+            PluginError::new(
+                PluginErrorCode::PluginPackageInvalid,
+                format!("room plugin cache verify worker panicked: {e}"),
+            )
+        })?;
+
+        if let Some(cached_res) = cached_opt {
             match cached_res {
                 Ok(installed) if installed.record.package_sha256 == expected_sha => {
                     verify_room_plugin_declaration_installed(decl, &installed)?;
@@ -1012,8 +1027,19 @@ pub async fn prepare_room_plugin(
             dev_mode,
         )
         .await?;
-        let verified = verify_package(&bytes, &opts)?;
-        verify_room_plugin_declaration(decl, &verified)?;
+        let decl_for_verify = decl.clone();
+        let (bytes, verified) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, VerifiedPackage), PluginError> {
+            let verified = verify_package(&bytes, &opts)?;
+            verify_room_plugin_declaration(&decl_for_verify, &verified)?;
+            Ok((bytes, verified))
+        })
+        .await
+        .map_err(|e| {
+            PluginError::new(
+                PluginErrorCode::PluginPackageInvalid,
+                format!("room plugin verify worker panicked: {e}"),
+            )
+        })??;
 
         let manifest = verified.manifest.clone();
         let signature_status = verified.signature_status;
@@ -1152,7 +1178,22 @@ pub async fn prepare_room_plugin(
             &entry.sha256,
         );
 
-        if let Some(cached_res) = room_cache.try_load_cached(&cache_key, &decl.id, &opts) {
+        let cache_for_load = room_cache.clone();
+        let cache_key_for_load = cache_key.clone();
+        let decl_id_for_load = decl.id.clone();
+        let opts_for_load = opts.clone();
+        let cached_opt = tokio::task::spawn_blocking(move || {
+            cache_for_load.try_load_cached(&cache_key_for_load, &decl_id_for_load, &opts_for_load)
+        })
+        .await
+        .map_err(|e| {
+            PluginError::new(
+                PluginErrorCode::PluginPackageInvalid,
+                format!("room plugin cache verify worker panicked: {e}"),
+            )
+        })?;
+
+        if let Some(cached_res) = cached_opt {
             match cached_res {
                 Ok(installed)
                     if installed.record.package_sha256 == entry.sha256
@@ -1189,8 +1230,19 @@ pub async fn prepare_room_plugin(
 
         let bytes =
             plugin_registry::download_plugin_package(&resolved_reg.url, entry, dev_mode).await?;
-        let verified = verify_package(&bytes, &opts)?;
-        verify_room_plugin_declaration(decl, &verified)?;
+        let decl_for_verify = decl.clone();
+        let (bytes, verified) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, VerifiedPackage), PluginError> {
+            let verified = verify_package(&bytes, &opts)?;
+            verify_room_plugin_declaration(&decl_for_verify, &verified)?;
+            Ok((bytes, verified))
+        })
+        .await
+        .map_err(|e| {
+            PluginError::new(
+                PluginErrorCode::PluginPackageInvalid,
+                format!("room plugin verify worker panicked: {e}"),
+            )
+        })??;
 
         let manifest = verified.manifest.clone();
         let signature_status = verified.signature_status;
