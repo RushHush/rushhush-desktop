@@ -420,6 +420,8 @@ struct RushHushApp {
     high_pass_on: bool,
     gate_enabled: bool,
     vad_threshold: f32,
+    allow_plugin_audio_inject: bool,
+    plugin_audio_gain: f32,
     ptt_enabled: bool,
     ptt_key: String,
     ptt_keys: Vec<String>,
@@ -640,6 +642,8 @@ enum Message {
     PttToggled(bool),
     PttKeySelected(String),
     CuesToggled(bool),
+    AllowPluginAudioInjectToggled(bool),
+    PluginAudioGainChanged(f32),
     CloseToTrayToggled(bool),
     OverlayWindowOpened(window::Id),
     OverlayRawIdReady(u64),
@@ -845,6 +849,9 @@ impl RushHushApp {
         runtime.native_audio_set_input_gain(cfg.input_volume.round() as u32);
         runtime.native_audio_set_output_volume(cfg.output_volume.round() as u32);
         runtime.native_audio_set_cues_enabled(cfg.cues_enabled);
+        runtime.native_audio_set_plugin_audio_inject(cfg.allow_plugin_audio_inject);
+        runtime.native_audio_set_plugin_audio_gain(cfg.plugin_audio_gain);
+        let clip_mixer = runtime.native_audio_clip_mixer();
         let _ = runtime.set_ptt_key(cfg.ptt_key.clone());
         let initial_overlay_enabled = cfg.overlay_enabled || cfg.overlay_compact;
         let _ = runtime.set_overlay_enabled(initial_overlay_enabled);
@@ -996,7 +1003,10 @@ impl RushHushApp {
             room_plugin_trust_store: RoomPluginTrustStore::load(),
             room_plugin_busy_ids: HashSet::new(),
             plugin_trust_modal: None,
-            web_ext_mgr: WebExtWindowManager::new(PluginKvStore::default_user()),
+            web_ext_mgr: WebExtWindowManager::new_with_clip_mixer(
+                PluginKvStore::default_user(),
+                clip_mixer,
+            ),
             open_web_ext_ids: HashSet::new(),
             open_web_ext_meta: HashMap::new(),
             web_ext_last_voice_push: Instant::now() - Duration::from_secs(1),
@@ -1041,6 +1051,8 @@ impl RushHushApp {
             high_pass_on: cfg.high_pass_on,
             gate_enabled: cfg.gate_enabled,
             vad_threshold: cfg.vad_threshold,
+            allow_plugin_audio_inject: cfg.allow_plugin_audio_inject,
+            plugin_audio_gain: cfg.plugin_audio_gain,
             send_bitrate_pref: cfg.send_bitrate_pref,
             adaptive_bitrate: cfg.adaptive_bitrate,
             adaptive_tier_cap: None,
@@ -1243,6 +1255,8 @@ impl RushHushApp {
         self.config.overlay_lock_hotkey = self.overlay_lock_hotkey.clone();
         self.config.disabled_plugins = self.disabled_plugins.clone();
         self.config.plugin_developer_mode = self.plugin_developer_mode;
+        self.config.allow_plugin_audio_inject = self.allow_plugin_audio_inject;
+        self.config.plugin_audio_gain = self.plugin_audio_gain;
         if let Some(u) = &self.user {
             self.config.last_username = u.username.clone();
             self.config.last_display_name = u.display_name.clone();
@@ -3137,6 +3151,7 @@ impl RushHushApp {
         self.adaptive_last_lost = 0;
         self.ptt_held = false;
         self.speaking_user_ids.clear();
+        self.runtime.native_audio_clear_plugin_audio();
         // Game LAN lifecycle is manually controlled; leaving voice never stops Game LAN.
         Task::none()
     }
@@ -4178,6 +4193,7 @@ impl RushHushApp {
                 self.online_users.clear();
                 self.voice_states.clear();
                 self.speaking_user_ids.clear();
+        self.runtime.native_audio_clear_plugin_audio();
                 self.messages.clear();
                 self.clear_attachment_state();
                 self.member_ctx_menu = None;
@@ -4456,6 +4472,7 @@ impl RushHushApp {
                 self.online_users.clear();
                 self.voice_states.clear();
                 self.speaking_user_ids.clear();
+        self.runtime.native_audio_clear_plugin_audio();
                 self.messages.clear();
                 self.clear_attachment_state();
                 self.member_ctx_menu = None;
@@ -6848,6 +6865,19 @@ impl RushHushApp {
             Message::CuesToggled(v) => {
                 self.cues_enabled = v;
                 self.runtime.native_audio_set_cues_enabled(v);
+                self.persist_config();
+                Task::none()
+            }
+            Message::AllowPluginAudioInjectToggled(v) => {
+                self.allow_plugin_audio_inject = v;
+                self.runtime.native_audio_set_plugin_audio_inject(v);
+                self.persist_config();
+                Task::none()
+            }
+            Message::PluginAudioGainChanged(v) => {
+                let clamped = v.clamp(0.0, 1.0);
+                self.plugin_audio_gain = clamped;
+                self.runtime.native_audio_set_plugin_audio_gain(clamped);
                 self.persist_config();
                 Task::none()
             }
@@ -12578,6 +12608,50 @@ impl RushHushApp {
                             .width(Length::Fill)
                             .style(th::card_style(th::BORDER_SUBTLE));
 
+                        let mut plugin_audio_col = column![
+                            text("插件音效注入（Soundboard）")
+                                .size(15)
+                                .color(th::TEXT_PRIMARY),
+                            checkbox(self.allow_plugin_audio_inject)
+                                .label("允许已授权插件向语音频道注入短音效（voice.playClip）")
+                                .on_toggle(Message::AllowPluginAudioInjectToggled)
+                                .text_size(12),
+                            text("默认关闭；在降噪 / VAD 门限之后独立混入上行音频，不开启 WebView 麦克风权限。")
+                                .size(11)
+                                .color(th::TEXT_MUTED),
+                        ]
+                        .spacing(10);
+
+                        if self.allow_plugin_audio_inject {
+                            plugin_audio_col = plugin_audio_col.push(
+                                column![
+                                    row![
+                                        text("插件音频增益").size(11).color(th::TEXT_MUTED),
+                                        container("").width(Length::Fill),
+                                        text(format!(
+                                            "{}%",
+                                            (self.plugin_audio_gain * 100.0).round() as u32
+                                        ))
+                                        .size(11)
+                                        .font(th::MONO_FONT)
+                                        .color(th::ACCENT_SFU),
+                                    ],
+                                    slider(
+                                        0.0..=1.0,
+                                        self.plugin_audio_gain,
+                                        Message::PluginAudioGainChanged,
+                                    )
+                                    .step(0.05_f32),
+                                ]
+                                .spacing(4),
+                            );
+                        }
+
+                        let plugin_audio_card = container(plugin_audio_col)
+                            .padding(18)
+                            .width(Length::Fill)
+                            .style(th::card_style(th::BORDER_SUBTLE));
+
                         let bitrate_card = container(
                             column![
                                 text("发送音质与自适应码率")
@@ -12626,7 +12700,7 @@ impl RushHushApp {
                         .width(Length::Fill)
                         .style(th::card_style(th::BORDER_SUBTLE));
 
-                        column![devices_card, dsp_card, bitrate_card]
+                        column![devices_card, dsp_card, plugin_audio_card, bitrate_card]
                             .spacing(14)
                             .into()
                     }

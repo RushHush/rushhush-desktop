@@ -308,6 +308,29 @@ impl AppRuntime {
         }
     }
 
+    pub fn native_audio_clip_mixer(&self) -> Arc<crate::native_audio::AudioClipMixer> {
+        let guard = self.inner.lock().expect("runtime lock");
+        guard.native_audio.clip_mixer()
+    }
+
+    pub fn native_audio_set_plugin_audio_inject(&self, enabled: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.native_audio.set_plugin_audio_inject_enabled(enabled);
+        }
+    }
+
+    pub fn native_audio_set_plugin_audio_gain(&self, gain: f32) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.native_audio.set_plugin_audio_gain(gain);
+        }
+    }
+
+    pub fn native_audio_clear_plugin_audio(&self) {
+        if let Ok(guard) = self.inner.lock() {
+            guard.native_audio.clear_plugin_audio();
+        }
+    }
+
     pub fn native_audio_set_input_gain(&self, pct: u32) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.native_audio.set_input_gain(pct);

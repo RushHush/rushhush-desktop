@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio_dsp::NoiseMode;
 use crate::audio_quality::UserBitratePref;
+use crate::native_audio::DEFAULT_PLUGIN_AUDIO_GAIN;
 use crate::overlay::OverlayAnchor;
 
 pub const DEFAULT_SERVER_URL: &str = "http://8.156.68.40:8080";
@@ -74,6 +75,16 @@ pub struct AppConfig {
     /// Relaxes ONLY missing signature (`unsigned`) and untrusted key (`untrusted`);
     /// never relaxes invalid signatures, hash mismatches, zip-slip, or revoked keys.
     pub plugin_developer_mode: bool,
+    /// Opt-in gate for plugin `voice.playClip` short-audio PCM uplink injection (default `false`).
+    #[serde(default)]
+    pub allow_plugin_audio_inject: bool,
+    /// Independent linear gain `[0.0, 1.0]` for injected plugin audio clips (default `0.7`).
+    #[serde(default = "default_plugin_audio_gain")]
+    pub plugin_audio_gain: f32,
+}
+
+fn default_plugin_audio_gain() -> f32 {
+    DEFAULT_PLUGIN_AUDIO_GAIN
 }
 
 impl Default for AppConfig {
@@ -118,6 +129,8 @@ impl Default for AppConfig {
             overlay_lock_hotkey: "Alt+F10".to_string(),
             disabled_plugins: Vec::new(),
             plugin_developer_mode: false,
+            allow_plugin_audio_inject: false,
+            plugin_audio_gain: DEFAULT_PLUGIN_AUDIO_GAIN,
         }
     }
 }
@@ -225,6 +238,11 @@ impl AppConfig {
             }
         }
         self.disabled_plugins = deduped;
+        self.plugin_audio_gain = if self.plugin_audio_gain.is_finite() {
+            self.plugin_audio_gain.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_PLUGIN_AUDIO_GAIN
+        };
     }
 }
 
@@ -337,7 +355,11 @@ mod tests {
         cfg.send_bitrate_pref = UserBitratePref::Low;
         cfg.adaptive_bitrate = true;
         assert!(!cfg.plugin_developer_mode);
+        assert!(!cfg.allow_plugin_audio_inject);
+        assert!((cfg.plugin_audio_gain - DEFAULT_PLUGIN_AUDIO_GAIN).abs() < 1e-6);
         cfg.plugin_developer_mode = true;
+        cfg.allow_plugin_audio_inject = true;
+        cfg.plugin_audio_gain = 0.42;
         cfg.disabled_plugins = vec![
             " rushhush.easytier ".to_string(),
             "".to_string(),
@@ -376,6 +398,8 @@ mod tests {
             vec!["rushhush.easytier".to_string(), "com.example.demo".to_string()]
         );
         assert!(loaded.plugin_developer_mode);
+        assert!(loaded.allow_plugin_audio_inject);
+        assert!((loaded.plugin_audio_gain - 0.42).abs() < 1e-6);
         assert!(loaded.servers.iter().any(|s| s.name == "My Squad"));
 
         if let Some(p) = path.parent() {
@@ -412,5 +436,26 @@ mod tests {
         assert!(cfg.remove_server("http://10.0.0.2:8080/"));
         assert_eq!(cfg.servers.len(), 1);
         assert_eq!(cfg.last_server_url, DEFAULT_SERVER_URL);
+    }
+
+    #[test]
+    fn plugin_audio_settings_default_and_sanitize() {
+        let path = temp_config_file("plugin-audio-legacy");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"inputVolume": 90.0}"#).unwrap();
+        let legacy = load_config_from(&path);
+        assert!(!legacy.allow_plugin_audio_inject);
+        assert!((legacy.plugin_audio_gain - DEFAULT_PLUGIN_AUDIO_GAIN).abs() < 1e-6);
+
+        fs::write(&path, r#"{"allowPluginAudioInject": true, "pluginAudioGain": 2.5}"#).unwrap();
+        let clamped_hi = load_config_from(&path);
+        assert!(clamped_hi.allow_plugin_audio_inject);
+        assert_eq!(clamped_hi.plugin_audio_gain, 1.0);
+
+        fs::write(&path, r#"{"pluginAudioGain": -0.5}"#).unwrap();
+        let clamped_lo = load_config_from(&path);
+        assert_eq!(clamped_lo.plugin_audio_gain, 0.0);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

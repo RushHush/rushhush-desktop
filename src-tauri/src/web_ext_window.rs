@@ -27,11 +27,12 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rushhush_core::native_audio::AudioClipMixer;
 use rushhush_core::plugin_bridge::{
     build_init_script, execute_net_fetch, generate_receiver_name, plugin_origin,
     proxy_message_list, proxy_message_send, BridgeAction, BridgeAuditEntry, BridgeError,
     BridgeErrorCode, BridgeEventKind, BridgeIncomingOutcome, BridgeSession, BridgeSessionConfig,
-    ChannelSummary, ClosingReason, LaunchSource, PluginKvStore, VoiceState,
+    ChannelSummary, ClosingReason, LaunchSource, PluginKvStore, VoiceState, PLAY_CLIP_COOLDOWN_MS,
 };
 use rushhush_core::plugin_package::{
     FileHashEntry, PluginError, PluginErrorCode, PluginKind, VerifiedInstalledPackage,
@@ -235,6 +236,7 @@ struct OpenWindowEntry {
 /// child windows cleanly on [`Drop`].
 pub struct WebExtWindowManager {
     kv_store: PluginKvStore,
+    clip_mixer: Arc<AudioClipMixer>,
     snapshot: Arc<Mutex<HostBridgeSnapshot>>,
     notices: Arc<Mutex<VecDeque<WebExtHostNotice>>>,
     windows: HashMap<String, OpenWindowEntry>,
@@ -244,8 +246,13 @@ pub struct WebExtWindowManager {
 
 impl WebExtWindowManager {
     pub fn new(kv_store: PluginKvStore) -> Self {
+        Self::new_with_clip_mixer(kv_store, Arc::new(AudioClipMixer::new()))
+    }
+
+    pub fn new_with_clip_mixer(kv_store: PluginKvStore, clip_mixer: Arc<AudioClipMixer>) -> Self {
         Self {
             kv_store,
+            clip_mixer,
             snapshot: Arc::new(Mutex::new(HostBridgeSnapshot::default())),
             notices: Arc::new(Mutex::new(VecDeque::new())),
             windows: HashMap::new(),
@@ -531,6 +538,7 @@ impl WebExtWindowManager {
             cancel_tokens: Arc::clone(&cancel_tokens),
             closed_flag: Arc::clone(&closed_flag),
             snapshot: Arc::clone(&self.snapshot),
+            clip_mixer: Arc::clone(&self.clip_mixer),
             kv_store: self.kv_store.clone(),
             notices: Arc::clone(&self.notices),
             audit_history: Arc::clone(&self.audit_history),
@@ -728,6 +736,7 @@ struct ReaderThreadCtx {
     cancel_tokens: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     closed_flag: Arc<AtomicBool>,
     snapshot: Arc<Mutex<HostBridgeSnapshot>>,
+    clip_mixer: Arc<AudioClipMixer>,
     kv_store: PluginKvStore,
     notices: Arc<Mutex<VecDeque<WebExtHostNotice>>>,
     audit_history: Arc<Mutex<HashMap<String, Vec<BridgeAuditEntry>>>>,
@@ -894,6 +903,41 @@ fn execute_bridge_action(
                 .map(|s| s.voice_state.to_wire_value())
                 .unwrap_or_else(|_| VoiceState::disconnected().to_wire_value());
             finish_sync(Ok(state));
+        }
+        BridgeAction::VoicePlayClip {
+            pcm16_le,
+            channels,
+            gain,
+            duration_ms,
+            ..
+        } => {
+            let in_voice = ctx
+                .snapshot
+                .lock()
+                .map(|s| s.voice_state.in_voice)
+                .unwrap_or(false);
+            if !in_voice || !ctx.clip_mixer.is_enabled() {
+                finish_sync(Ok(json!({
+                    "accepted": false,
+                    "durationMs": duration_ms,
+                })));
+                return;
+            }
+            match ctx.clip_mixer.enqueue_pcm16_le(&pcm16_le, channels, gain) {
+                Ok(true) => finish_sync(Ok(json!({
+                    "accepted": true,
+                    "durationMs": duration_ms,
+                    "cooldownMs": PLAY_CLIP_COOLDOWN_MS,
+                }))),
+                Ok(false) => finish_sync(Ok(json!({
+                    "accepted": false,
+                    "durationMs": duration_ms,
+                }))),
+                Err(msg) => finish_sync(Err(BridgeError::new(
+                    BridgeErrorCode::InvalidParams,
+                    msg,
+                ))),
+            }
         }
         BridgeAction::ChannelGetCurrent => {
             let ctx_ch_id = ctx
