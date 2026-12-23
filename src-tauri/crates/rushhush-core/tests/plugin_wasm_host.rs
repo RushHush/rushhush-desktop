@@ -1213,7 +1213,7 @@ fn ui_action_falls_back_to_rh_on_event_and_key_revocation_overrides_dev_mode() {
 }
 
 #[test]
-fn host_memory_cap_overrides_higher_manifest_limit_and_canvas_rejected_cleanly() {
+fn host_memory_cap_overrides_higher_manifest_limit_and_canvas_mode_publishes_draw_list() {
     let dir = temp_plugins_dir("host-mem-cap");
     let pkg_mgr = PluginPackageManager::new(dir.clone());
     let signer = TestSigner::deterministic(0x77);
@@ -1243,11 +1243,29 @@ fn host_memory_cap_overrides_higher_manifest_limit_and_canvas_rejected_cleanly()
         )
         .unwrap();
 
-    // ui.mode = "canvas" is reserved for Phase 2C (desktop#9) and rejected cleanly in Phase 2A.
-    let empty_wasm = wat::parse_str("(module)").unwrap();
+    // Phase 2C: ui.mode = "canvas" is now enabled and publishes 2D vector draw lists via `canvas_publish`.
+    let slot = "WorkspaceCustomTab";
+    let draw_list = r#"{"id":"latency_plot","width":320,"height":100,"commands":[{"op":"polyline","points":[{"x":0,"y":80},{"x":160,"y":30},{"x":320,"y":55}],"color":{"r":46,"g":204,"b":113},"strokeWidth":2.0},{"op":"circle","cx":160,"cy":30,"radius":4,"fill":{"r":255,"g":255,"b":255}}]}"#;
+    let canvas_wat = format!(
+        r#"
+        (module
+            (import "rushhush" "canvas_publish" (func $canvas_publish (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "{slot}")
+            (data (i32.const 64) {draw_lit})
+            (func (export "rh_init") (result i32)
+                (call $canvas_publish (i32.const 0) (i32.const {slot_len}) (i32.const 64) (i32.const {draw_len})))
+        )
+        "#,
+        slot = slot,
+        slot_len = slot.len(),
+        draw_lit = serde_json::to_string(draw_list).unwrap(),
+        draw_len = draw_list.len(),
+    );
+    let canvas_wasm = wat::parse_str(&canvas_wat).unwrap();
     let canvas_manifest = json!({
-        "id": "community.canvas-future",
-        "name": "Canvas Future",
+        "id": "community.canvas-live",
+        "name": "Canvas Live",
         "version": "1.0.0",
         "apiVersion": 2,
         "kind": "wasm",
@@ -1258,7 +1276,7 @@ fn host_memory_cap_overrides_higher_manifest_limit_and_canvas_rejected_cleanly()
     });
     pkg_mgr
         .verify_and_install(
-            &build_rhplugin(&canvas_manifest, &empty_wasm, Some(&signer)),
+            &build_rhplugin(&canvas_manifest, &canvas_wasm, Some(&signer)),
             &install_opts,
             None,
             Some(srv),
@@ -1280,13 +1298,13 @@ fn host_memory_cap_overrides_higher_manifest_limit_and_canvas_rejected_cleanly()
     );
     host.start_enabled_plugins();
 
-    wait_until("host cap and canvas both rejected as Crashed", Duration::from_secs(5), || {
+    wait_until("host cap rejected as Crashed and canvas plugin running", Duration::from_secs(5), || {
         matches!(
             host.plugin_snapshot("community.hostcap").map(|s| s.state),
             Some(PluginRuntimeState::Crashed(_))
         ) && matches!(
-            host.plugin_snapshot("community.canvas-future").map(|s| s.state),
-            Some(PluginRuntimeState::Crashed(_))
+            host.plugin_snapshot("community.canvas-live").map(|s| s.state),
+            Some(PluginRuntimeState::Running)
         )
     });
     assert!(host
@@ -1296,13 +1314,20 @@ fn host_memory_cap_overrides_higher_manifest_limit_and_canvas_rejected_cleanly()
         .unwrap()
         .to_ascii_lowercase()
         .contains("memory"));
-    assert!(host
-        .plugin_snapshot("community.canvas-future")
-        .unwrap()
-        .error
-        .unwrap()
-        .to_ascii_lowercase()
-        .contains("canvas"));
+
+    let slot_nodes = host.ui_nodes_for_slot(PluginSlot::WorkspaceCustomTab);
+    let (_, nodes) = slot_nodes
+        .iter()
+        .find(|(pid, _)| pid == "community.canvas-live")
+        .expect("expected WorkspaceCustomTab canvas nodes");
+    assert!(matches!(
+        nodes.first(),
+        Some(UiNode::Canvas { id, width: 320, height: 100, commands, .. })
+        if id == "latency_plot" && commands.len() == 2
+    ));
+
+    host.disable_plugin("community.canvas-live");
+    assert!(host.ui_nodes_for_slot(PluginSlot::WorkspaceCustomTab).is_empty());
 
     host.stop_all();
     let _ = fs::remove_dir_all(&dir);

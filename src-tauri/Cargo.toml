@@ -4,12 +4,14 @@ members = [
     ".",
     "crates/rushhush-core",
     "crates/rushhush-plugin-easytier",
+    "crates/rushhush-plugin-screenshare",
 ]
 # Plain `cargo build` / `cargo test` from `src-tauri/` covers every crate (same as `--workspace`).
 default-members = [
     ".",
     "crates/rushhush-core",
     "crates/rushhush-plugin-easytier",
+    "crates/rushhush-plugin-screenshare",
 ]
 
 [workspace.package]
@@ -29,7 +31,9 @@ futures-util = "0.3"
 getrandom = "0.2"
 hex = "0.4"
 http = "1"
-iced = { version = "0.14", features = ["tokio", "advanced-shaping", "image"] }
+iced = { version = "0.14", features = ["tokio", "advanced-shaping", "image", "canvas"] }
+libc = "0.2"
+memmap2 = "0.9"
 mousiki = "0.2"
 ndarray = "0.17"
 nnnoiseless = "0.5"

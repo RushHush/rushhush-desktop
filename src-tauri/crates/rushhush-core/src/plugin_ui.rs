@@ -1,13 +1,265 @@
-//! Declarative Plugin UI specification (12 safe primitives), validation, and local draft state.
+//! Declarative Plugin UI specification (safe primitives + V2 2D Canvas & TextureCanvas),
+//! validation, and local draft state.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::plugin_ipc::{sanitize_canvas_id, MAX_SHM_HEIGHT, MAX_SHM_WIDTH};
+
 /// Maximum total UI nodes permitted in a single plugin slot spec.
 pub const MAX_PLUGIN_UI_NODES: usize = 256;
 /// Maximum container nesting depth permitted in a single plugin slot spec.
 pub const MAX_PLUGIN_UI_DEPTH: usize = 16;
+/// Maximum 2D vector draw commands permitted in a single `Canvas` node or `canvas_publish` call.
+pub const MAX_CANVAS_COMMANDS: usize = 512;
+/// Maximum cumulative 2D vector draw commands across all `Canvas` nodes in one slot spec.
+pub const MAX_SPEC_CANVAS_COMMANDS: usize = 2048;
+/// Maximum points in a single `CanvasDrawCommand::Polyline`.
+pub const MAX_CANVAS_POLYLINE_POINTS: usize = 256;
+/// Maximum UTF-8 byte length of a `CanvasDrawCommand::Text` label.
+pub const MAX_CANVAS_TEXT_LEN: usize = 256;
+/// Maximum logical width or height for a 2D vector `Canvas`.
+pub const MAX_CANVAS_DIM: u32 = 4096;
+/// Maximum stroke width for 2D vector draw commands.
+pub const MAX_CANVAS_STROKE_WIDTH: f32 = 64.0;
+
+fn default_alpha() -> u8 {
+    255
+}
+
+fn default_stroke_width() -> f32 {
+    1.5
+}
+
+fn default_canvas_font_size() -> f32 {
+    12.0
+}
+
+/// RGBA8 color for 2D Canvas vector primitives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    #[serde(default = "default_alpha")]
+    pub a: u8,
+}
+
+impl CanvasColor {
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+}
+
+/// 2D point in logical canvas coordinates `(0..width, 0..height)`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Bounded 2D vector drawing commands rendered natively via `iced::widget::canvas`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum CanvasDrawCommand {
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        color: CanvasColor,
+        #[serde(default = "default_stroke_width")]
+        stroke_width: f32,
+    },
+    Rect {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        #[serde(default)]
+        fill: Option<CanvasColor>,
+        #[serde(default)]
+        stroke: Option<CanvasColor>,
+        #[serde(default = "default_stroke_width")]
+        stroke_width: f32,
+    },
+    Circle {
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        #[serde(default)]
+        fill: Option<CanvasColor>,
+        #[serde(default)]
+        stroke: Option<CanvasColor>,
+        #[serde(default = "default_stroke_width")]
+        stroke_width: f32,
+    },
+    Polyline {
+        points: Vec<CanvasPoint>,
+        color: CanvasColor,
+        #[serde(default = "default_stroke_width")]
+        stroke_width: f32,
+        #[serde(default)]
+        closed: bool,
+    },
+    Text {
+        x: f32,
+        y: f32,
+        text: String,
+        color: CanvasColor,
+        #[serde(default = "default_canvas_font_size")]
+        size: f32,
+    },
+}
+
+/// Complete 2D vector draw list published by `ui.mode: "canvas"` Wasm plugins or `UiNode::Canvas`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasDrawList {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub background: Option<CanvasColor>,
+    #[serde(default)]
+    pub commands: Vec<CanvasDrawCommand>,
+}
+
+fn validate_stroke_width(stroke_width: f32) -> Result<(), String> {
+    if !stroke_width.is_finite() || stroke_width <= 0.0 || stroke_width > MAX_CANVAS_STROKE_WIDTH {
+        return Err(format!(
+            "Canvas strokeWidth {stroke_width} must be finite and in (0, {MAX_CANVAS_STROKE_WIDTH}]"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a single 2D Canvas draw command against numeric finiteness and resource caps.
+pub fn validate_canvas_command(cmd: &CanvasDrawCommand) -> Result<(), String> {
+    match cmd {
+        CanvasDrawCommand::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            stroke_width,
+            ..
+        } => {
+            if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+                return Err("Canvas Line coordinates must be finite".to_string());
+            }
+            validate_stroke_width(*stroke_width)
+        }
+        CanvasDrawCommand::Rect {
+            x,
+            y,
+            width,
+            height,
+            stroke_width,
+            stroke,
+            ..
+        } => {
+            if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+                return Err("Canvas Rect dimensions must be finite".to_string());
+            }
+            if *width < 0.0 || *height < 0.0 {
+                return Err("Canvas Rect width/height must be non-negative".to_string());
+            }
+            if stroke.is_some() {
+                validate_stroke_width(*stroke_width)?;
+            }
+            Ok(())
+        }
+        CanvasDrawCommand::Circle {
+            cx,
+            cy,
+            radius,
+            stroke_width,
+            stroke,
+            ..
+        } => {
+            if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() {
+                return Err("Canvas Circle geometry must be finite".to_string());
+            }
+            if *radius < 0.0 {
+                return Err("Canvas Circle radius must be non-negative".to_string());
+            }
+            if stroke.is_some() {
+                validate_stroke_width(*stroke_width)?;
+            }
+            Ok(())
+        }
+        CanvasDrawCommand::Polyline {
+            points,
+            stroke_width,
+            ..
+        } => {
+            if points.len() < 2 || points.len() > MAX_CANVAS_POLYLINE_POINTS {
+                return Err(format!(
+                    "Canvas Polyline point count {} outside 2..={MAX_CANVAS_POLYLINE_POINTS}",
+                    points.len()
+                ));
+            }
+            if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+                return Err("Canvas Polyline points must be finite".to_string());
+            }
+            validate_stroke_width(*stroke_width)
+        }
+        CanvasDrawCommand::Text {
+            x, y, text, size, ..
+        } => {
+            if !x.is_finite() || !y.is_finite() || !size.is_finite() {
+                return Err("Canvas Text coordinates and size must be finite".to_string());
+            }
+            if *size < 6.0 || *size > 128.0 {
+                return Err(format!("Canvas Text size {size} outside 6..=128"));
+            }
+            if text.len() > MAX_CANVAS_TEXT_LEN {
+                return Err(format!(
+                    "Canvas Text length {} exceeds cap {MAX_CANVAS_TEXT_LEN}",
+                    text.len()
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validates a full `CanvasDrawList` (dimensions, id, command count cap, and every command).
+pub fn validate_canvas_draw_list(list: &CanvasDrawList) -> Result<(), String> {
+    if !sanitize_canvas_id(&list.id) {
+        return Err(format!("invalid Canvas id: {:?}", list.id));
+    }
+    if list.width == 0 || list.width > MAX_CANVAS_DIM {
+        return Err(format!(
+            "Canvas width {} outside 1..={MAX_CANVAS_DIM}",
+            list.width
+        ));
+    }
+    if list.height == 0 || list.height > MAX_CANVAS_DIM {
+        return Err(format!(
+            "Canvas height {} outside 1..={MAX_CANVAS_DIM}",
+            list.height
+        ));
+    }
+    if list.commands.len() > MAX_CANVAS_COMMANDS {
+        return Err(format!(
+            "Canvas command count {} exceeds cap {MAX_CANVAS_COMMANDS}",
+            list.commands.len()
+        ));
+    }
+    for cmd in &list.commands {
+        validate_canvas_command(cmd)?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PluginSlot {
@@ -162,6 +414,22 @@ pub enum UiNode {
         #[serde(default)]
         disabled: bool,
     },
+    /// V2 lightweight 2D vector canvas rendered via `iced::widget::canvas`.
+    Canvas {
+        id: String,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        background: Option<CanvasColor>,
+        #[serde(default)]
+        commands: Vec<CanvasDrawCommand>,
+    },
+    /// V2 OS shared-memory texture canvas bound to `FrameKind::ShmFrame (9)`.
+    TextureCanvas {
+        id: String,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// Counts total nodes recursively inside a UI spec tree.
@@ -182,9 +450,14 @@ pub fn count_ui_nodes(nodes: &[UiNode]) -> usize {
     total
 }
 
-/// Validates node count cap, nesting depth, finite numeric values, and control IDs.
+/// Validates node count cap, nesting depth, finite numeric values, canvas caps, and control IDs.
 pub fn validate_ui_spec(nodes: &[UiNode]) -> Result<(), String> {
-    fn walk(nodes: &[UiNode], depth: usize, total: &mut usize) -> Result<(), String> {
+    fn walk(
+        nodes: &[UiNode],
+        depth: usize,
+        total: &mut usize,
+        total_canvas_cmds: &mut usize,
+    ) -> Result<(), String> {
         if depth > MAX_PLUGIN_UI_DEPTH {
             return Err(format!("UI spec nesting exceeds max depth {MAX_PLUGIN_UI_DEPTH}"));
         }
@@ -196,7 +469,9 @@ pub fn validate_ui_spec(nodes: &[UiNode]) -> Result<(), String> {
             match node {
                 UiNode::Column { children, .. }
                 | UiNode::Row { children, .. }
-                | UiNode::Card { children, .. } => walk(children, depth + 1, total)?,
+                | UiNode::Card { children, .. } => {
+                    walk(children, depth + 1, total, total_canvas_cmds)?
+                }
                 UiNode::ProgressBar { value, .. } => {
                     if !value.is_finite() {
                         return Err("ProgressBar value must be finite".to_string());
@@ -228,6 +503,43 @@ pub fn validate_ui_spec(nodes: &[UiNode]) -> Result<(), String> {
                         return Err("Slider min must be <= max".to_string());
                     }
                 }
+                UiNode::Canvas {
+                    id,
+                    width,
+                    height,
+                    background,
+                    commands,
+                } => {
+                    let list = CanvasDrawList {
+                        id: id.clone(),
+                        width: *width,
+                        height: *height,
+                        background: *background,
+                        commands: commands.clone(),
+                    };
+                    validate_canvas_draw_list(&list)?;
+                    *total_canvas_cmds = total_canvas_cmds.saturating_add(commands.len());
+                    if *total_canvas_cmds > MAX_SPEC_CANVAS_COMMANDS {
+                        return Err(format!(
+                            "total Canvas commands across UI spec exceed cap {MAX_SPEC_CANVAS_COMMANDS}"
+                        ));
+                    }
+                }
+                UiNode::TextureCanvas { id, width, height } => {
+                    if !sanitize_canvas_id(id) {
+                        return Err(format!("invalid TextureCanvas id: {id:?}"));
+                    }
+                    if *width == 0 || *width > MAX_SHM_WIDTH {
+                        return Err(format!(
+                            "TextureCanvas width {width} outside 1..={MAX_SHM_WIDTH}"
+                        ));
+                    }
+                    if *height == 0 || *height > MAX_SHM_HEIGHT {
+                        return Err(format!(
+                            "TextureCanvas height {height} outside 1..={MAX_SHM_HEIGHT}"
+                        ));
+                    }
+                }
                 UiNode::Divider | UiNode::Text { .. } | UiNode::Badge { .. } => {}
             }
         }
@@ -235,7 +547,8 @@ pub fn validate_ui_spec(nodes: &[UiNode]) -> Result<(), String> {
     }
 
     let mut total = 0usize;
-    walk(nodes, 1, &mut total)
+    let mut total_canvas_cmds = 0usize;
+    walk(nodes, 1, &mut total, &mut total_canvas_cmds)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -376,7 +689,9 @@ impl PluginUiDrafts {
                     | UiNode::Text { .. }
                     | UiNode::Badge { .. }
                     | UiNode::ProgressBar { .. }
-                    | UiNode::Button { .. } => {}
+                    | UiNode::Button { .. }
+                    | UiNode::Canvas { .. }
+                    | UiNode::TextureCanvas { .. } => {}
                 }
             }
         }
@@ -504,5 +819,121 @@ mod tests {
 
         drafts.clear_plugin("p1");
         assert_eq!(drafts.get_text("p1", slot, "in1"), None);
+    }
+
+    #[test]
+    fn canvas_and_texture_canvas_validation_and_serde_roundtrip() {
+        let nodes = vec![
+            UiNode::Canvas {
+                id: "latency_graph".into(),
+                width: 320,
+                height: 120,
+                background: Some(CanvasColor::rgb(24, 24, 28)),
+                commands: vec![
+                    CanvasDrawCommand::Line {
+                        x1: 0.0,
+                        y1: 100.0,
+                        x2: 320.0,
+                        y2: 100.0,
+                        color: CanvasColor::rgba(120, 120, 130, 180),
+                        stroke_width: 1.0,
+                    },
+                    CanvasDrawCommand::Rect {
+                        x: 10.0,
+                        y: 10.0,
+                        width: 40.0,
+                        height: 20.0,
+                        fill: Some(CanvasColor::rgb(46, 204, 113)),
+                        stroke: Some(CanvasColor::rgb(255, 255, 255)),
+                        stroke_width: 1.5,
+                    },
+                    CanvasDrawCommand::Circle {
+                        cx: 160.0,
+                        cy: 60.0,
+                        radius: 12.0,
+                        fill: Some(CanvasColor::rgb(52, 152, 219)),
+                        stroke: None,
+                        stroke_width: 1.0,
+                    },
+                    CanvasDrawCommand::Polyline {
+                        points: vec![
+                            CanvasPoint { x: 0.0, y: 80.0 },
+                            CanvasPoint { x: 80.0, y: 50.0 },
+                            CanvasPoint { x: 160.0, y: 70.0 },
+                        ],
+                        color: CanvasColor::rgb(46, 204, 113),
+                        stroke_width: 2.0,
+                        closed: false,
+                    },
+                    CanvasDrawCommand::Text {
+                        x: 12.0,
+                        y: 12.0,
+                        text: "RTT 18ms".into(),
+                        color: CanvasColor::rgb(240, 240, 245),
+                        size: 12.0,
+                    },
+                ],
+            },
+            UiNode::TextureCanvas {
+                id: "screenshare_preview".into(),
+                width: 640,
+                height: 360,
+            },
+        ];
+        assert!(validate_ui_spec(&nodes).is_ok());
+        let json = serde_json::to_string(&nodes).expect("serialize");
+        let back: Vec<UiNode> = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, nodes);
+
+        // Exceed command cap
+        let too_many_cmds: Vec<CanvasDrawCommand> = (0..=MAX_CANVAS_COMMANDS)
+            .map(|i| CanvasDrawCommand::Line {
+                x1: 0.0,
+                y1: i as f32,
+                x2: 10.0,
+                y2: i as f32,
+                color: CanvasColor::rgb(255, 255, 255),
+                stroke_width: 1.0,
+            })
+            .collect();
+        assert!(validate_ui_spec(&[UiNode::Canvas {
+            id: "overflow".into(),
+            width: 100,
+            height: 100,
+            background: None,
+            commands: too_many_cmds,
+        }])
+        .is_err());
+
+        // Non-finite coordinate rejected
+        assert!(validate_ui_spec(&[UiNode::Canvas {
+            id: "nan".into(),
+            width: 100,
+            height: 100,
+            background: None,
+            commands: vec![CanvasDrawCommand::Circle {
+                cx: f32::NAN,
+                cy: 10.0,
+                radius: 5.0,
+                fill: None,
+                stroke: Some(CanvasColor::rgb(255, 0, 0)),
+                stroke_width: 1.0,
+            }],
+        }])
+        .is_err());
+
+        // Invalid TextureCanvas id / oversized dim rejected
+        assert!(validate_ui_spec(&[UiNode::TextureCanvas {
+            id: "../bad".into(),
+            width: 320,
+            height: 180,
+        }])
+        .is_err());
+        assert!(validate_ui_spec(&[UiNode::TextureCanvas {
+            id: "ok".into(),
+            width: MAX_SHM_WIDTH + 1,
+            height: 180,
+        }])
+        .is_err());
     }
 }

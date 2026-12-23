@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod plugin_canvas;
 mod ui_theme;
 mod web_ext_window;
 
@@ -24,8 +25,8 @@ use tokio::sync::mpsc;
 
 use rushhush_core::api_client::{
     self, AdminUpdateUserRequest, Attachment, AuthResponse, Channel, ChatMessage,
-    CreateChannelRequest, IceServerConfig, JoinChannelResponse, ServerInfo, TokenPair,
-    UpdateChannelRequest, User, VoiceMemberState, WsEvent, WsHandle,
+    CreateChannelRequest, IceServerConfig, JoinChannelResponse, MediaStreamState, ServerInfo,
+    TokenPair, UpdateChannelRequest, User, VoiceMemberState, WsEvent, WsHandle,
 };
 use rushhush_core::audio_dsp::{NoiseMode, FRAME_SAMPLES};
 use rushhush_core::audio_quality::{AudioTier, UserBitratePref};
@@ -48,8 +49,9 @@ use rushhush_core::plugin_bridge::{
 };
 use rushhush_core::plugin_host::{
     EasyTierPluginStatus, HostEvent, PluginHost, PluginRuntimeState, PluginStatusSnapshot,
-    CAP_MESH_EASYTIER, EASYTIER_PLUGIN_ID,
+    CAP_MEDIA_SCREEN, CAP_MESH_EASYTIER, EASYTIER_PLUGIN_ID, SCREENSHARE_PLUGIN_ID,
 };
+use rushhush_core::plugin_ipc::VideoCodecId;
 use rushhush_core::plugin_manifest::{current_platform_key, PluginSource};
 use rushhush_core::plugin_package::{
     InstalledPackageRecord, PluginError, PluginErrorCode, PluginKind, PluginPackageManager,
@@ -66,7 +68,7 @@ use rushhush_core::plugin_ui::{
 };
 use rushhush_core::plugin_wasm::WasmEventKind;
 use rushhush_core::ptt;
-use rushhush_core::sfu_client::SfuClientHandle;
+use rushhush_core::sfu_client::{SfuClientHandle, SfuClientOptions};
 use rushhush_core::sidecar::PortForward;
 use ui_theme as th;
 use web_ext_window::{
@@ -291,6 +293,8 @@ struct RushHushApp {
     plugin_host: PluginHost,
     plugin_ui_drafts: PluginUiDrafts,
     plugin_snapshots: Vec<PluginStatusSnapshot>,
+    plugin_textures: HashMap<(String, String), (String, u64, image::Handle)>,
+    room_media_streams: HashMap<String, Vec<MediaStreamState>>,
     disabled_plugins: Vec<String>,
     // Plugin V2 registry, .rhplugin verification, trust & developer mode
     plugin_developer_mode: bool,
@@ -877,6 +881,8 @@ impl RushHushApp {
             plugin_host,
             plugin_ui_drafts: PluginUiDrafts::new(),
             plugin_snapshots,
+            plugin_textures: HashMap::new(),
+            room_media_streams: HashMap::new(),
             disabled_plugins,
             plugin_developer_mode,
             plugin_pkg_mgr,
@@ -2425,11 +2431,42 @@ impl RushHushApp {
                 }
                 HostEvent::PluginCrashed { plugin_id, error } => {
                     self.plugin_ui_drafts.clear_plugin(&plugin_id);
+                    self.plugin_textures
+                        .retain(|(pid, _), _| pid != &plugin_id);
                     need_refresh_snapshots = true;
                     if plugin_id == EASYTIER_PLUGIN_ID {
                         need_refresh_easytier = true;
                     }
+                    if plugin_id == SCREENSHARE_PLUGIN_ID {
+                        self.plugin_host.set_media_video_sink(None);
+                        self.plugin_host.set_media_audio_sink(None);
+                        if let Some(sfu) = &self.sfu {
+                            sfu.unpublish_screen_video();
+                            sfu.unpublish_screen_audio();
+                        }
+                    }
                     self.notice = Some(format!("插件 {plugin_id} 异常退出：{error}"));
+                }
+                HostEvent::ShmFrameReady { plugin_id, frame } => {
+                    let key = (plugin_id.clone(), frame.canvas_id.clone());
+                    let stale = self
+                        .plugin_textures
+                        .get(&key)
+                        .map(|(cached_shm, seq, _)| {
+                            *cached_shm == frame.shm_name && *seq >= frame.seq
+                        })
+                        .unwrap_or(false);
+                    if !stale {
+                        if let Ok(Some(snap)) = self
+                            .plugin_host
+                            .read_shm_frame_rgba(&plugin_id, &frame.canvas_id)
+                        {
+                            let handle =
+                                image::Handle::from_rgba(snap.width, snap.height, snap.rgba);
+                            self.plugin_textures
+                                .insert(key, (frame.shm_name.clone(), snap.seq, handle));
+                        }
+                    }
                 }
                 HostEvent::CapabilitiesChanged { capabilities } => {
                     need_refresh_snapshots = true;
@@ -2461,7 +2498,11 @@ impl RushHushApp {
                         }
                     }
                 }
-                HostEvent::HostAction { action, .. } => match action.as_str() {
+                HostEvent::HostAction {
+                    plugin_id,
+                    action,
+                    value,
+                } => match action.as_str() {
                     "open_game_lan" => {
                         self.center_tab = CenterTab::GameLan;
                         self.game_lan_tab = GameLanSubTab::Console;
@@ -2493,6 +2534,40 @@ impl RushHushApp {
                     "refresh_status" => {
                         tasks.push(self.refresh_easytier_task());
                     }
+                    "screenshare_started" if plugin_id == SCREENSHARE_PLUGIN_ID => {
+                        let codec = value
+                            .get("codec")
+                            .and_then(|v| serde_json::from_value::<VideoCodecId>(v.clone()).ok())
+                            .unwrap_or(VideoCodecId::Vp8);
+                        let include_audio = value
+                            .get("includeAudio")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        self.attach_screenshare_sfu_sinks();
+                        if let Some(sfu) = &self.sfu {
+                            if sfu.media_screen_enabled() {
+                                let uid = self
+                                    .user
+                                    .as_ref()
+                                    .map(|u| u.id.as_str())
+                                    .unwrap_or("local");
+                                sfu.publish_screen_video(codec, uid);
+                                if include_audio {
+                                    sfu.publish_screen_audio(uid);
+                                }
+                            }
+                        }
+                    }
+                    "screenshare_stopped" if plugin_id == SCREENSHARE_PLUGIN_ID => {
+                        self.plugin_textures
+                            .retain(|(pid, _), _| pid != SCREENSHARE_PLUGIN_ID);
+                        self.plugin_host.set_media_video_sink(None);
+                        self.plugin_host.set_media_audio_sink(None);
+                        if let Some(sfu) = &self.sfu {
+                            sfu.unpublish_screen_video();
+                            sfu.unpublish_screen_audio();
+                        }
+                    }
                     _ => {}
                 },
             }
@@ -2507,6 +2582,40 @@ impl RushHushApp {
         tasks
     }
 
+    fn attach_screenshare_sfu_sinks(&self) {
+        let Some(sfu) = &self.sfu else {
+            return;
+        };
+        if !sfu.media_screen_enabled() {
+            return;
+        }
+        let (vid_tx, mut vid_rx) = mpsc::channel(32);
+        let (aud_tx, mut aud_rx) = mpsc::channel(32);
+        self.plugin_host.set_media_video_sink(Some(vid_tx));
+        self.plugin_host.set_media_audio_sink(Some(aud_tx));
+        let media_sender = sfu.screen_media_sender();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    v = vid_rx.recv() => match v {
+                        Some((pid, frame)) if pid == SCREENSHARE_PLUGIN_ID => {
+                            media_sender.push_video(frame.payload, Duration::from_millis(66));
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                    a = aud_rx.recv() => match a {
+                        Some((pid, frame)) if pid == SCREENSHARE_PLUGIN_ID => {
+                            media_sender.push_audio(frame.payload, Duration::from_millis(20));
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
+        });
+    }
+
     fn teardown_voice_media(&mut self) -> Task<Message> {
         if let Some(stop) = self.mic_fanout_stop.take() {
             stop.store(true, Ordering::SeqCst);
@@ -2514,7 +2623,10 @@ impl RushHushApp {
         self.route_to_p2p.store(false, Ordering::SeqCst);
         self.p2p = None;
         self.p2p_status = P2PBridgeStatus::default();
+        self.plugin_host.set_media_video_sink(None);
+        self.plugin_host.set_media_audio_sink(None);
         self.sfu = None;
+        self.room_media_streams.clear();
         self.active_mesh_ticket = None;
         self.active_transport = "sfu".to_string();
         self.active_rtt_ms = None;
@@ -2632,15 +2744,23 @@ impl RushHushApp {
                 self.mic_fanout_stop = Some(fanout_stop);
 
                 if let Some(ws) = &self.ws {
-                    let handle = SfuClientHandle::connect(
+                    let enable_media_screen = self.plugin_host.has_capability(CAP_MEDIA_SCREEN);
+                    let handle = SfuClientHandle::connect_with_options(
                         channel_id.clone(),
                         ice_servers,
                         ws.signal_sender(),
                         sfu_rx,
                         Arc::clone(&mixer),
                         initial_tier,
+                        SfuClientOptions {
+                            enable_media_screen,
+                            screen_video_tx: None,
+                        },
                     );
                     self.sfu = Some(handle);
+                    if enable_media_screen {
+                        self.attach_screenshare_sfu_sinks();
+                    }
                 }
 
                 // Launch EasyTier voice sidecar (--no-tun) via PluginHost + P2P UDP bridge when capability is active.
@@ -3369,6 +3489,15 @@ impl RushHushApp {
                             }
                             WsEvent::SfuError { message, .. } => {
                                 self.notice = Some(format!("SFU 错误：{message}"));
+                            }
+                            WsEvent::MediaState {
+                                channel_id,
+                                streams,
+                            } => {
+                                self.room_media_streams.insert(channel_id, streams);
+                            }
+                            WsEvent::MediaError { message, .. } => {
+                                self.notice = Some(format!("媒体信令错误：{message}"));
                             }
                             WsEvent::TransportSwitch {
                                 channel_id,
@@ -4919,6 +5048,16 @@ impl RushHushApp {
                     }
                     self.persist_config();
                     self.plugin_ui_drafts.clear_plugin(&plugin_id);
+                    self.plugin_textures
+                        .retain(|(pid, _), _| pid != &plugin_id);
+                    if plugin_id == SCREENSHARE_PLUGIN_ID {
+                        self.plugin_host.set_media_video_sink(None);
+                        self.plugin_host.set_media_audio_sink(None);
+                        if let Some(sfu) = &self.sfu {
+                            sfu.unpublish_screen_video();
+                            sfu.unpublish_screen_audio();
+                        }
+                    }
                     self.plugin_host.disable_plugin(&plugin_id);
                     self.notice = Some(format!("已停用插件 {plugin_id}"));
                 }
@@ -4933,6 +5072,16 @@ impl RushHushApp {
             }
             Message::ReloadPlugin(plugin_id) => {
                 self.plugin_ui_drafts.clear_plugin(&plugin_id);
+                self.plugin_textures
+                    .retain(|(pid, _), _| pid != &plugin_id);
+                if plugin_id == SCREENSHARE_PLUGIN_ID {
+                    self.plugin_host.set_media_video_sink(None);
+                    self.plugin_host.set_media_audio_sink(None);
+                    if let Some(sfu) = &self.sfu {
+                        sfu.unpublish_screen_video();
+                        sfu.unpublish_screen_audio();
+                    }
+                }
                 self.plugin_host.reload_plugin(&plugin_id);
                 self.plugin_snapshots = self.plugin_host.snapshots();
                 self.easytier_status = self.plugin_host.easytier_cached_status();
@@ -13289,6 +13438,56 @@ impl RushHushApp {
                 .spacing(4)
                 .width(Length::Fill)
                 .into()
+            }
+            UiNode::Canvas {
+                width,
+                height,
+                background,
+                commands,
+                ..
+            } => container(plugin_canvas::view_vector_canvas(
+                *width,
+                *height,
+                *background,
+                commands,
+                compact,
+            ))
+            .padding(2)
+            .width(if compact { Length::Shrink } else { Length::Fill })
+            .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0))
+            .into(),
+            UiNode::TextureCanvas { id, width, height } => {
+                let key = (plugin_id.to_string(), id.clone());
+                let max_h = if compact { 64.0 } else { 240.0 };
+                let display_h = (*height as f32).clamp(48.0, max_h);
+                if let Some((_, _, handle)) = self.plugin_textures.get(&key) {
+                    container(
+                        image::Image::new(handle.clone())
+                            .width(Length::Fill)
+                            .height(Length::Fixed(display_h)),
+                    )
+                    .padding(2)
+                    .width(if compact {
+                        Length::Fixed(((*width as f32) * (display_h / (*height).max(1) as f32)).min(160.0))
+                    } else {
+                        Length::Fill
+                    })
+                    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0))
+                    .into()
+                } else {
+                    container(
+                        text(format!("等待画面帧 ({width}x{height})..."))
+                            .size(if compact { 10 } else { 11 })
+                            .color(th::TEXT_MUTED),
+                    )
+                    .padding(12)
+                    .width(if compact { Length::Shrink } else { Length::Fill })
+                    .height(Length::Fixed(if compact { 32.0 } else { 120.0 }))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0))
+                    .into()
+                }
             }
         }
     }

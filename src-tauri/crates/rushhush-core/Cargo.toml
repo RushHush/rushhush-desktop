@@ -36,5 +36,9 @@ url = { workspace = true }
 wasmtime = { workspace = true }
 webrtc = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+memmap2 = { workspace = true }
+
 [dev-dependencies]
 wat = { workspace = true }

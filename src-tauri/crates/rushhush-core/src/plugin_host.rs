@@ -16,16 +16,18 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::easytier_config::{load_easytier_config, save_easytier_config, EasyTierUserConfig};
 use crate::plugin_ipc::{
-    decode_json, encode_json, generate_ipc_token, ipc_endpoint_path, read_frame,
-    verify_token_constant_time, write_frame, ControlReqPayload, ControlRespPayload, EventPayload,
-    FrameKind, HelloPayload, PluginIpcServer, UiActionPayload, UiSpecPayload, ENV_PLUGIN_ID,
-    ENV_PLUGIN_IPC, ENV_PLUGIN_TOKEN, PLUGIN_API_VERSION,
+    decode_json, decode_media_audio, decode_media_video, decode_shm_frame, encode_json,
+    generate_ipc_token, ipc_endpoint_path, read_frame, verify_token_constant_time, write_frame,
+    ControlReqPayload, ControlRespPayload, EventPayload, FrameKind, HelloPayload, MediaAudioFrame,
+    MediaVideoFrame, PluginIpcServer, ShmFramePayload, UiActionPayload, UiSpecPayload,
+    VideoCodecId, ENV_PLUGIN_ID, ENV_PLUGIN_IPC, ENV_PLUGIN_TOKEN, PLUGIN_API_VERSION,
 };
 use crate::plugin_manifest::{discover_plugins, PluginDescriptor, PluginManifest, PluginSource};
 use crate::plugin_package::{
     InstalledPackageRecord, PluginKind, PluginPackageManager, PluginPlatform, PluginUiMode,
     SignatureStatus, VerifyOptions,
 };
+use crate::plugin_shm::{ShmRgbaSnapshot, ShmRingReader};
 use crate::plugin_trust::TrustStore;
 use crate::plugin_ui::{validate_ui_spec, PluginSlot, UiButtonStyle, UiNode, UiTone};
 use crate::plugin_wasm::{
@@ -38,11 +40,14 @@ use crate::sidecar::{resolve_easytier_binary_with_override, MeshLaunchConfig, Si
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const EASYTIER_PLUGIN_ID: &str = "rushhush.easytier";
+pub const SCREENSHARE_PLUGIN_ID: &str = "rushhush.screenshare";
 pub const CAP_MESH_EASYTIER: &str = "mesh.easytier";
 pub const CAP_GAME_LAN: &str = "game.lan";
 pub const CAP_VOICE_OPUS: &str = "voice.opus";
+pub const CAP_MEDIA_SCREEN: &str = "media.screen";
 
 const MAX_HOST_EVENTS: usize = 256;
+const MAX_SHM_CANVASES_PER_PLUGIN: usize = 16;
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -122,6 +127,215 @@ pub enum HostEvent {
         action: String,
         value: serde_json::Value,
     },
+    ShmFrameReady {
+        plugin_id: String,
+        frame: ShmFramePayload,
+    },
+}
+
+/// Capturable screen / window / synthetic test source advertised by `rushhush.screenshare`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenCaptureSource {
+    pub id: String,
+    pub name: String,
+    /// `"synthetic"` | `"display"` | `"window"`.
+    pub kind: String,
+    pub width: u32,
+    pub height: u32,
+    /// `"synthetic"` | `"dxgi"` | `"pipewire"` | `"screencapturekit"`.
+    pub backend: String,
+}
+
+/// Parameters for `screenshare.start` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshareStartParams {
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub codec: Option<VideoCodecId>,
+    #[serde(default)]
+    pub include_audio: bool,
+    #[serde(default)]
+    pub canvas_id: Option<String>,
+}
+
+impl Default for ScreenshareStartParams {
+    fn default() -> Self {
+        Self {
+            source_id: Some("synthetic-bars".to_string()),
+            width: Some(640),
+            height: Some(360),
+            fps: Some(15),
+            codec: Some(VideoCodecId::Vp8),
+            include_audio: false,
+            canvas_id: Some("screenshare_preview".to_string()),
+        }
+    }
+}
+
+/// Runtime status of `rushhush.screenshare`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshareStatus {
+    pub backend: String,
+    pub sharing: bool,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: VideoCodecId,
+    pub include_audio: bool,
+    pub canvas_id: String,
+    #[serde(default)]
+    pub shm_name: Option<String>,
+    pub frames_sent: u64,
+    #[serde(default)]
+    pub recent_logs: Vec<String>,
+}
+
+impl ScreenshareStatus {
+    pub fn idle() -> Self {
+        Self {
+            backend: "unavailable".to_string(),
+            sharing: false,
+            source_id: None,
+            width: 640,
+            height: 360,
+            fps: 15,
+            codec: VideoCodecId::Vp8,
+            include_audio: false,
+            canvas_id: "screenshare_preview".to_string(),
+            shm_name: None,
+            frames_sent: 0,
+            recent_logs: Vec::new(),
+        }
+    }
+}
+
+/// Per-plugin counters for V2 high-throughput frames (`kind=7/8/9`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PluginMediaCounters {
+    pub shm_frames: u64,
+    pub media_video_frames: u64,
+    pub media_audio_frames: u64,
+}
+
+/// Builds canonical declarative + `TextureCanvas` UI specs for `rushhush.screenshare`.
+pub fn build_screenshare_ui_specs(
+    status: &ScreenshareStatus,
+) -> BTreeMap<PluginSlot, Vec<UiNode>> {
+    let mut specs = BTreeMap::new();
+    let preview_w = status.width.clamp(160, 1280);
+    let preview_h = status.height.clamp(90, 720);
+
+    let panel_nodes = vec![UiNode::Card {
+        title: Some("Screen Share Sidecar Plugin".to_string()),
+        children: vec![UiNode::Column {
+            gap: 8,
+            children: vec![
+                UiNode::Row {
+                    gap: 8,
+                    children: vec![
+                        UiNode::Badge {
+                            text: if status.sharing {
+                                format!("LIVE {}x{} @{}fps", status.width, status.height, status.fps)
+                            } else {
+                                "IDLE".to_string()
+                            },
+                            tone: if status.sharing {
+                                UiTone::Success
+                            } else {
+                                UiTone::Muted
+                            },
+                        },
+                        UiNode::Badge {
+                            text: format!("Backend: {}", status.backend),
+                            tone: UiTone::Secondary,
+                        },
+                        UiNode::Badge {
+                            text: status.codec.mime_type().to_string(),
+                            tone: UiTone::Primary,
+                        },
+                    ],
+                },
+                UiNode::TextureCanvas {
+                    id: status.canvas_id.clone(),
+                    width: preview_w,
+                    height: preview_h,
+                },
+                UiNode::Divider,
+                UiNode::Row {
+                    gap: 8,
+                    children: vec![
+                        UiNode::Button {
+                            id: "btn_start_screenshare".to_string(),
+                            label: "Start Screen Share".to_string(),
+                            style: UiButtonStyle::Primary,
+                            disabled: status.sharing,
+                        },
+                        UiNode::Button {
+                            id: "btn_stop_screenshare".to_string(),
+                            label: "Stop Screen Share".to_string(),
+                            style: UiButtonStyle::Danger,
+                            disabled: !status.sharing,
+                        },
+                    ],
+                },
+            ],
+        }],
+    }];
+
+    let dock_nodes = vec![UiNode::Button {
+        id: "btn_toggle_screenshare".to_string(),
+        label: if status.sharing {
+            "停止共享".to_string()
+        } else {
+            "共享屏幕".to_string()
+        },
+        style: if status.sharing {
+            UiButtonStyle::Danger
+        } else {
+            UiButtonStyle::Secondary
+        },
+        disabled: false,
+    }];
+
+    let overlay_nodes = vec![UiNode::Badge {
+        text: if status.sharing {
+            "SCREEN LIVE".to_string()
+        } else {
+            "SCREEN IDLE".to_string()
+        },
+        tone: if status.sharing {
+            UiTone::Success
+        } else {
+            UiTone::Muted
+        },
+    }];
+
+    let workspace_nodes = vec![UiNode::Card {
+        title: Some("屏幕共享预览（ShmFrame TextureCanvas）".to_string()),
+        children: vec![UiNode::TextureCanvas {
+            id: status.canvas_id.clone(),
+            width: preview_w,
+            height: preview_h,
+        }],
+    }];
+
+    specs.insert(PluginSlot::SettingsPluginPanel, panel_nodes);
+    specs.insert(PluginSlot::VoiceDockAction, dock_nodes);
+    specs.insert(PluginSlot::OverlayBadge, overlay_nodes);
+    specs.insert(PluginSlot::WorkspaceCustomTab, workspace_nodes);
+    specs
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,6 +757,28 @@ struct HostState {
     disabled_ids: BTreeSet<String>,
     events: VecDeque<HostEvent>,
     easytier_cached: EasyTierPluginStatus,
+    screenshare_cached: ScreenshareStatus,
+}
+
+#[derive(Default)]
+struct MediaPlaneState {
+    latest_shm: HashMap<(String, String), ShmFramePayload>,
+    shm_readers: HashMap<(String, String), ShmRingReader>,
+    video_sink: Option<mpsc::Sender<(String, MediaVideoFrame)>>,
+    audio_sink: Option<mpsc::Sender<(String, MediaAudioFrame)>>,
+    counts: HashMap<String, PluginMediaCounters>,
+}
+
+impl MediaPlaneState {
+    fn clear_plugin(&mut self, plugin_id: &str) {
+        self.latest_shm.retain(|(pid, _), _| pid != plugin_id);
+        self.shm_readers.retain(|(pid, _), _| pid != plugin_id);
+    }
+
+    fn clear_all(&mut self) {
+        self.latest_shm.clear();
+        self.shm_readers.clear();
+    }
 }
 
 impl HostState {
@@ -551,6 +787,22 @@ impl HostState {
             self.events.pop_front();
         }
         self.events.push_back(ev);
+    }
+
+    fn push_shm_ready_coalesced(&mut self, plugin_id: String, frame: ShmFramePayload) {
+        for ev in self.events.iter_mut().rev() {
+            if let HostEvent::ShmFrameReady {
+                plugin_id: pid,
+                frame: existing,
+            } = ev
+            {
+                if *pid == plugin_id && existing.canvas_id == frame.canvas_id {
+                    *existing = frame;
+                    return;
+                }
+            }
+        }
+        self.push_event(HostEvent::ShmFrameReady { plugin_id, frame });
     }
 
     fn emit_cleared_slots(&mut self, plugin_id: &str, slots: Vec<PluginSlot>) {
@@ -727,6 +979,7 @@ struct RuntimeCore {
     state: Mutex<HostState>,
     builtin_easytier: Mutex<BuiltinEasyTier>,
     v2_security: Mutex<V2SecurityState>,
+    media_plane: Mutex<MediaPlaneState>,
     next_req_id: AtomicU32,
 }
 
@@ -774,7 +1027,11 @@ impl RuntimeCore {
                 st.emit_cleared_slots(&pid, slots);
             }
             st.easytier_cached = EasyTierPluginStatus::unavailable();
+            st.screenshare_cached = ScreenshareStatus::idle();
             st.emit_capabilities_changed();
+        }
+        if let Ok(mut mp) = self.media_plane.lock() {
+            mp.clear_all();
         }
         for tx in stops {
             let _ = tx.send(());
@@ -1061,9 +1318,11 @@ impl PluginHost {
                 disabled_ids: disabled,
                 events: VecDeque::with_capacity(MAX_HOST_EVENTS),
                 easytier_cached: EasyTierPluginStatus::unavailable(),
+                screenshare_cached: ScreenshareStatus::idle(),
             }),
             builtin_easytier: Mutex::new(BuiltinEasyTier::new()),
             v2_security: Mutex::new(V2SecurityState::default()),
+            media_plane: Mutex::new(MediaPlaneState::default()),
             next_req_id: AtomicU32::new(1),
         });
         Self {
@@ -1510,10 +1769,16 @@ impl PluginHost {
             if id == EASYTIER_PLUGIN_ID {
                 st.easytier_cached = EasyTierPluginStatus::unavailable();
             }
+            if id == SCREENSHARE_PLUGIN_ID {
+                st.screenshare_cached = ScreenshareStatus::idle();
+            }
             st.emit_cleared_slots(id, cleared);
             st.emit_capabilities_changed();
             tx
         };
+        if let Ok(mut mp) = self.core().media_plane.lock() {
+            mp.clear_plugin(id);
+        }
         if let Some(tx) = stop_tx {
             let _ = tx.send(());
         }
@@ -1562,6 +1827,9 @@ impl PluginHost {
             st.emit_capabilities_changed();
             (tx, enabled)
         };
+        if let Ok(mut mp) = self.core().media_plane.lock() {
+            mp.clear_plugin(id);
+        }
         if let Some(tx) = stop_tx {
             let _ = tx.send(());
         }
@@ -1803,6 +2071,161 @@ impl PluginHost {
                 });
             }
         }
+    }
+
+    /// Registers a non-blocking bounded sink for incoming `FrameKind::MediaVideo (8)` frames.
+    pub fn set_media_video_sink(&self, sink: Option<mpsc::Sender<(String, MediaVideoFrame)>>) {
+        if let Ok(mut mp) = self.core().media_plane.lock() {
+            mp.video_sink = sink;
+        }
+    }
+
+    /// Registers a non-blocking bounded sink for incoming `FrameKind::MediaAudio (7)` frames.
+    pub fn set_media_audio_sink(&self, sink: Option<mpsc::Sender<(String, MediaAudioFrame)>>) {
+        if let Ok(mut mp) = self.core().media_plane.lock() {
+            mp.audio_sink = sink;
+        }
+    }
+
+    /// Returns the latest `ShmFramePayload` metadata announced for `(plugin_id, canvas_id)`.
+    pub fn latest_shm_frame(&self, plugin_id: &str, canvas_id: &str) -> Option<ShmFramePayload> {
+        let mp = self.core().media_plane.lock().ok()?;
+        mp.latest_shm
+            .get(&(plugin_id.to_string(), canvas_id.to_string()))
+            .cloned()
+    }
+
+    /// Reads an untorn RGBA8 frame snapshot directly from the OS shared-memory ring announced by
+    /// `plugin_id` for `canvas_id` (read-only mapping + seqlock guard).
+    pub fn read_shm_frame_rgba(
+        &self,
+        plugin_id: &str,
+        canvas_id: &str,
+    ) -> std::io::Result<Option<ShmRgbaSnapshot>> {
+        let mut mp = self
+            .core()
+            .media_plane
+            .lock()
+            .map_err(|_| std::io::Error::other("media_plane lock poisoned"))?;
+        let Some(frame) = mp
+            .latest_shm
+            .get(&(plugin_id.to_string(), canvas_id.to_string()))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let reader_key = (plugin_id.to_string(), frame.shm_name.clone());
+        if !mp.shm_readers.contains_key(&reader_key) {
+            // Evict stale mappings for the same plugin when it rotates shm_name.
+            mp.shm_readers
+                .retain(|(pid, name), _| pid != plugin_id || *name == frame.shm_name);
+            let reader = ShmRingReader::open(&frame.shm_name)?;
+            mp.shm_readers.insert(reader_key.clone(), reader);
+        }
+        let Some(reader) = mp.shm_readers.get(&reader_key) else {
+            return Ok(None);
+        };
+        match reader.read_slot_rgba(frame.slot_id) {
+            Ok(snap) => Ok(Some(snap)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => {
+                // Drop cached reader on error so next frame can re-open cleanly if rotated.
+                mp.shm_readers.remove(&reader_key);
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns V2 high-throughput frame counters for diagnostics and integration tests.
+    pub fn media_frame_counts(&self, plugin_id: &str) -> PluginMediaCounters {
+        self.core()
+            .media_plane
+            .lock()
+            .ok()
+            .and_then(|mp| mp.counts.get(plugin_id).copied())
+            .unwrap_or_default()
+    }
+
+    /// Sends a generic `ControlReq` RPC to any running sidecar plugin.
+    pub async fn call_plugin_rpc(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.send_control_req(plugin_id, method, params).await
+    }
+
+    /// Returns the latest cached status of `rushhush.screenshare` without blocking on IPC.
+    pub fn screenshare_cached_status(&self) -> ScreenshareStatus {
+        let st = self.core().state.lock().unwrap();
+        st.screenshare_cached.clone()
+    }
+
+    pub async fn screenshare_list_sources(&self) -> Result<Vec<ScreenCaptureSource>, String> {
+        let val = self
+            .send_control_req(
+                SCREENSHARE_PLUGIN_ID,
+                "screenshare.list_sources",
+                serde_json::Value::Null,
+            )
+            .await?;
+        if let Some(arr) = val.get("sources") {
+            serde_json::from_value(arr.clone())
+                .map_err(|e| format!("invalid screenshare sources response: {e}"))
+        } else {
+            serde_json::from_value(val)
+                .map_err(|e| format!("invalid screenshare sources response: {e}"))
+        }
+    }
+
+    pub async fn screenshare_start(
+        &self,
+        params: ScreenshareStartParams,
+    ) -> Result<ScreenshareStatus, String> {
+        let raw = serde_json::to_value(&params).map_err(|e| e.to_string())?;
+        let val = self
+            .send_control_req(SCREENSHARE_PLUGIN_ID, "screenshare.start", raw)
+            .await?;
+        let status: ScreenshareStatus = serde_json::from_value(val)
+            .map_err(|e| format!("invalid ScreenshareStatus response: {e}"))?;
+        let mut st = self.core().state.lock().unwrap();
+        st.screenshare_cached = status.clone();
+        Ok(status)
+    }
+
+    pub async fn screenshare_stop(&self) -> Result<ScreenshareStatus, String> {
+        let val = self
+            .send_control_req(
+                SCREENSHARE_PLUGIN_ID,
+                "screenshare.stop",
+                serde_json::Value::Null,
+            )
+            .await?;
+        let status: ScreenshareStatus = serde_json::from_value(val)
+            .map_err(|e| format!("invalid ScreenshareStatus response: {e}"))?;
+        let mut st = self.core().state.lock().unwrap();
+        st.screenshare_cached = status.clone();
+        drop(st);
+        if let Ok(mut mp) = self.core().media_plane.lock() {
+            mp.clear_plugin(SCREENSHARE_PLUGIN_ID);
+        }
+        Ok(status)
+    }
+
+    pub async fn screenshare_status(&self) -> Result<ScreenshareStatus, String> {
+        let val = self
+            .send_control_req(
+                SCREENSHARE_PLUGIN_ID,
+                "screenshare.status",
+                serde_json::Value::Null,
+            )
+            .await?;
+        let status: ScreenshareStatus = serde_json::from_value(val)
+            .map_err(|e| format!("invalid ScreenshareStatus response: {e}"))?;
+        let mut st = self.core().state.lock().unwrap();
+        st.screenshare_cached = status.clone();
+        Ok(status)
     }
 
     /// Returns the latest EasyTier status without blocking on IPC.
@@ -2465,15 +2888,102 @@ async fn run_external_plugin(
                                     if let Ok(status) = serde_json::from_value::<EasyTierPluginStatus>(ev.payload) {
                                         st.easytier_cached = status;
                                     }
+                                } else if ev.event == "screenshare.status" && plugin_id == SCREENSHARE_PLUGIN_ID {
+                                    if let Ok(status) = serde_json::from_value::<ScreenshareStatus>(ev.payload) {
+                                        let stopped = !status.sharing;
+                                        st.screenshare_cached = status;
+                                        drop(st);
+                                        if stopped {
+                                            if let Ok(mut mp) = core.media_plane.lock() {
+                                                mp.clear_plugin(SCREENSHARE_PLUGIN_ID);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        FrameKind::ShmFrame => {
+                            if let Ok(shm_frame) = decode_shm_frame(&frame.payload) {
+                                let is_current = {
+                                    let st = core.state.lock().unwrap();
+                                    st.plugins
+                                        .get(&plugin_id)
+                                        .map(|e| e.generation == generation)
+                                        .unwrap_or(false)
+                                };
+                                if is_current {
+                                    let mut accepted = false;
+                                    if let Ok(mut mp) = core.media_plane.lock() {
+                                        let key = (plugin_id.clone(), shm_frame.canvas_id.clone());
+                                        let current_canvases = mp
+                                            .latest_shm
+                                            .keys()
+                                            .filter(|(pid, _)| pid == &plugin_id)
+                                            .count();
+                                        if mp.latest_shm.contains_key(&key)
+                                            || current_canvases < MAX_SHM_CANVASES_PER_PLUGIN
+                                        {
+                                            mp.counts
+                                                .entry(plugin_id.clone())
+                                                .or_default()
+                                                .shm_frames += 1;
+                                            mp.latest_shm.insert(key, shm_frame.clone());
+                                            accepted = true;
+                                        }
+                                    }
+                                    if accepted {
+                                        let mut st = core.state.lock().unwrap();
+                                        if st
+                                            .plugins
+                                            .get(&plugin_id)
+                                            .map(|e| e.generation == generation)
+                                            .unwrap_or(false)
+                                        {
+                                            st.push_shm_ready_coalesced(
+                                                plugin_id.clone(),
+                                                shm_frame,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        FrameKind::MediaVideo => {
+                            if let Ok(video) = decode_media_video(&frame.payload) {
+                                let sink = if let Ok(mut mp) = core.media_plane.lock() {
+                                    mp.counts
+                                        .entry(plugin_id.clone())
+                                        .or_default()
+                                        .media_video_frames += 1;
+                                    mp.video_sink.clone()
+                                } else {
+                                    None
+                                };
+                                if let Some(tx) = sink {
+                                    let _ = tx.try_send((plugin_id.clone(), video));
+                                }
+                            }
+                        }
+                        FrameKind::MediaAudio => {
+                            if let Ok(audio) = decode_media_audio(&frame.payload) {
+                                let sink = if let Ok(mut mp) = core.media_plane.lock() {
+                                    mp.counts
+                                        .entry(plugin_id.clone())
+                                        .or_default()
+                                        .media_audio_frames += 1;
+                                    mp.audio_sink.clone()
+                                } else {
+                                    None
+                                };
+                                if let Some(tx) = sink {
+                                    let _ = tx.try_send((plugin_id.clone(), audio));
                                 }
                             }
                         }
                         FrameKind::Hello
                         | FrameKind::ControlReq
-                        | FrameKind::UiAction
-                        | FrameKind::MediaAudio
-                        | FrameKind::MediaVideo
-                        | FrameKind::ShmFrame => {}
+                        | FrameKind::UiAction => {}
                     },
                     Err(e) => {
                         crash_reason = Some(format!("IPC disconnected: {e}"));
@@ -2728,8 +3238,15 @@ fn mark_stopped_if_current(core: &RuntimeCore, plugin_id: &str, generation: u64)
     if plugin_id == EASYTIER_PLUGIN_ID {
         st.easytier_cached = EasyTierPluginStatus::unavailable();
     }
+    if plugin_id == SCREENSHARE_PLUGIN_ID {
+        st.screenshare_cached = ScreenshareStatus::idle();
+    }
     st.emit_cleared_slots(plugin_id, cleared);
     st.emit_capabilities_changed();
+    drop(st);
+    if let Ok(mut mp) = core.media_plane.lock() {
+        mp.clear_plugin(plugin_id);
+    }
 }
 
 fn mark_crashed_if_current(
@@ -2760,12 +3277,19 @@ fn mark_crashed_if_current(
     if plugin_id == EASYTIER_PLUGIN_ID {
         st.easytier_cached = EasyTierPluginStatus::unavailable();
     }
+    if plugin_id == SCREENSHARE_PLUGIN_ID {
+        st.screenshare_cached = ScreenshareStatus::idle();
+    }
     st.emit_cleared_slots(plugin_id, cleared);
     st.push_event(HostEvent::PluginCrashed {
         plugin_id: plugin_id.to_string(),
         error: reason,
     });
     st.emit_capabilities_changed();
+    drop(st);
+    if let Ok(mut mp) = core.media_plane.lock() {
+        mp.clear_plugin(plugin_id);
+    }
 }
 
 #[cfg(test)]
