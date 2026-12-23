@@ -1057,7 +1057,15 @@ impl RegistryCache {
             )
         })?;
         let target = self.path_for(registry_url);
-        let tmp = target.with_extension("json.tmp");
+        let mut rand_bytes = [0u8; 8];
+        if getrandom::getrandom(&mut rand_bytes).is_err() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            rand_bytes = (nanos as u64).to_le_bytes();
+        }
+        let tmp = target.with_extension(format!("json.tmp-{}", hex::encode(rand_bytes)));
         fs::write(&tmp, &encoded).map_err(|e| {
             PluginError::new(
                 PluginErrorCode::PluginRegistryUnavailable,
@@ -1098,7 +1106,9 @@ fn build_http_client(
     dev_mode: bool,
 ) -> Result<reqwest::Client, PluginError> {
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
+        // `attempt.previous()` already contains the current redirect's origin chain
+        // (1 on first redirect, 3 on third redirect, 4 on fourth redirect).
+        if attempt.previous().len() > MAX_REDIRECTS {
             return attempt.error(format!("too many redirects (limit {MAX_REDIRECTS})"));
         }
         let target = attempt.url();

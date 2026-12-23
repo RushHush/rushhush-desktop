@@ -488,6 +488,27 @@ fn verifier_vectors_return_exact_normative_error_codes() {
         PluginErrorCode::PluginPackageTooLarge,
     );
 
+    // Lying ZIP central-directory uncompressed_size (forged smaller than real stream)
+    let mut lying_zip = build_package_from_map(&[], &[]);
+    // Patch plugin.wasm's CDH uncompressed_size (offset 24 from PK\x01\x02) from 8 down to 4
+    let mut off = 0usize;
+    while let Some(pos) = lying_zip[off..].windows(4).position(|w| w == b"PK\x01\x02") {
+        let cd = off + pos;
+        let name_len = u16::from_le_bytes([lying_zip[cd + 28], lying_zip[cd + 29]]) as usize;
+        let name = &lying_zip[cd + 46..cd + 46 + name_len];
+        if name == b"plugin.wasm" {
+            lying_zip[cd + 24..cd + 28].copy_from_slice(&4u32.to_le_bytes());
+            break;
+        }
+        off = cd + 4;
+    }
+    expect_err(
+        "lying-cd-uncompressed-size",
+        &lying_zip,
+        base_opts(),
+        PluginErrorCode::PluginPackageInvalid,
+    );
+
     // Invalid ZIP, encrypted entry, unsupported compression & missing required files
     expect_err("not-a-zip", b"PK nope", base_opts(), PluginErrorCode::PluginPackageInvalid);
     let mut enc_zip = build_package_from_map(&[], &[]);
@@ -658,6 +679,17 @@ fn install_reverify_tamper_uninstall_and_v1_coexistence() {
             .code,
         PluginErrorCode::PluginSignatureKeyRevoked
     );
+
+    // Extra unhashed file smuggled into installed package dir is caught at load time
+    let evil_extra = rec.package_dir.join("smuggled.js");
+    fs::write(&evil_extra, b"alert(1)").unwrap();
+    assert_eq!(
+        mgr.load_verified_package("community.room-bot", &opts)
+            .unwrap_err()
+            .code,
+        PluginErrorCode::PluginFileSetMismatch
+    );
+    fs::remove_file(&evil_extra).unwrap();
 
     // On-disk tampering is caught at load time
     fs::write(rec.package_dir.join("plugin.wasm"), b"tampered").unwrap();
@@ -896,7 +928,15 @@ async fn registry_fetch_cache_isolation_redirects_and_e2e_install() {
         .unwrap();
     assert_eq!(downloaded, good_pkg);
 
-    // >3 redirects rejected
+    // Exactly 3 redirects (/r2 -> /r3 -> /r4 -> /pkg/bot.rhplugin) succeed per spec
+    let mut ok3_entry = entry.clone();
+    ok3_entry.download_url = "/r2".into();
+    let ok3_bytes = download_plugin_package(&url_a2, &ok3_entry, false)
+        .await
+        .expect("3 redirects should succeed");
+    assert_eq!(ok3_bytes, good_pkg);
+
+    // 4 redirects (/r1 -> /r2 -> /r3 -> /r4 -> /pkg/bot.rhplugin) rejected
     let mut redir_entry = entry.clone();
     redir_entry.download_url = "/r1".into();
     let redir_err = download_plugin_package(&url_a2, &redir_entry, false)

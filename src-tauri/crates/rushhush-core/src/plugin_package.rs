@@ -1739,7 +1739,8 @@ fn read_archive_json(
     if entry.uncompressed_size > MAX_JSON_BYTES {
         return Err(PluginError::new(code, format!("{name} exceeds 1 MiB")));
     }
-    let bytes = read_entry(archive.data, entry, MAX_JSON_BYTES).map_err(|e| match e {
+    let cap = entry.uncompressed_size.min(MAX_JSON_BYTES);
+    let bytes = read_entry(archive.data, entry, cap).map_err(|e| match e {
         ZipError::TooLarge(m) => PluginError::new(code, format!("{name}: {m}")),
         ZipError::Invalid(m) => PluginError::new(PluginErrorCode::PluginPackageInvalid, format!("{name}: {m}")),
     })?;
@@ -2523,6 +2524,72 @@ impl PluginPackageManager {
         };
         let (_, signature_status, key_id) =
             verify_signature_block(&raw_manifest, &raw_hashes, raw_sig.as_ref(), opts)?;
+
+        // Walk installed package_dir to ensure no unexpected files or symlinks were added on disk.
+        let mut disk_files = BTreeSet::new();
+        let mut stack = vec![(pkg_dir.clone(), String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            let entries = fs::read_dir(&dir).map_err(|e| {
+                PluginError::new(
+                    PluginErrorCode::PluginPackageInvalid,
+                    format!("failed to scan installed package dir: {e}"),
+                )
+            })?;
+            for ent in entries {
+                let ent = ent.map_err(|e| {
+                    PluginError::new(
+                        PluginErrorCode::PluginPackageInvalid,
+                        format!("failed to read installed dir entry: {e}"),
+                    )
+                })?;
+                let path = ent.path();
+                let meta = fs::symlink_metadata(&path).map_err(|e| {
+                    PluginError::new(
+                        PluginErrorCode::PluginPackageUnsafePath,
+                        format!("failed to stat installed entry: {e}"),
+                    )
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(PluginError::new(
+                        PluginErrorCode::PluginPackageUnsafePath,
+                        format!("symlink detected in installed package: {}", path.display()),
+                    ));
+                }
+                let name = ent.file_name();
+                let name_str = name.to_str().ok_or_else(|| {
+                    PluginError::new(
+                        PluginErrorCode::PluginPackageUnsafePath,
+                        "non-UTF-8 filename in installed package",
+                    )
+                })?;
+                let rel = if prefix.is_empty() {
+                    name_str.to_string()
+                } else {
+                    format!("{prefix}/{name_str}")
+                };
+                if meta.is_dir() {
+                    stack.push((path, rel));
+                } else if meta.is_file() {
+                    if rel != "hashes.json" && rel != "signature.json" {
+                        disk_files.insert(rel);
+                    }
+                } else {
+                    return Err(PluginError::new(
+                        PluginErrorCode::PluginPackageUnsafePath,
+                        format!("non-regular file in installed package: {rel:?}"),
+                    ));
+                }
+            }
+        }
+        let expected_set: BTreeSet<String> = hashes.files.keys().cloned().collect();
+        if disk_files != expected_set {
+            let extra: Vec<&String> = disk_files.difference(&expected_set).collect();
+            let missing: Vec<&String> = expected_set.difference(&disk_files).collect();
+            return Err(PluginError::new(
+                PluginErrorCode::PluginFileSetMismatch,
+                format!("on-disk file set mismatch: extra={extra:?} missing={missing:?}"),
+            ));
+        }
 
         // Re-verify every file listed in hashes.json on disk.
         for (rel, expected) in &hashes.files {

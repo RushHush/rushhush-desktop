@@ -48,7 +48,7 @@ use rushhush_core::plugin_host::{
 use rushhush_core::plugin_manifest::{current_platform_key, PluginSource};
 use rushhush_core::plugin_package::{
     InstalledPackageRecord, PluginError, PluginErrorCode, PluginKind, PluginPackageManager,
-    SemVer, SignatureStatus, VerifyOptions,
+    SemVer, SignatureStatus, VerifyOptions, MAX_PACKAGE_BYTES,
 };
 use rushhush_core::plugin_registry::{
     self, FetchIndexOutcome, RegistryCache, RegistryIndex, RegistryPluginEntry,
@@ -1314,6 +1314,18 @@ impl RushHushApp {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
+                    let meta = std::fs::metadata(&path).map_err(|e| {
+                        PluginError::new(
+                            PluginErrorCode::PluginPackageInvalid,
+                            format!("无法读取本地插件包信息: {e}"),
+                        )
+                    })?;
+                    if meta.len() > MAX_PACKAGE_BYTES {
+                        return Err(PluginError::new(
+                            PluginErrorCode::PluginPackageTooLarge,
+                            format!("本地插件包大小 {} 超过 128 MiB 上限", meta.len()),
+                        ));
+                    }
                     let bytes = std::fs::read(&path).map_err(|e| {
                         PluginError::new(
                             PluginErrorCode::PluginPackageInvalid,
@@ -5386,6 +5398,13 @@ impl RushHushApp {
             Message::EscapePressed => {
                 if self.trust_key_prompt.is_some() {
                     self.trust_key_prompt = None;
+                    self.plugin_v2_notice = Some((
+                        true,
+                        format!(
+                            "{}: 已拒绝信任服务器自定义公钥，操作已取消",
+                            PluginErrorCode::PluginTrustDenied
+                        ),
+                    ));
                 } else if self.image_preview.is_some() {
                     self.image_preview = None;
                 } else if self.edit_nick_user.is_some() {

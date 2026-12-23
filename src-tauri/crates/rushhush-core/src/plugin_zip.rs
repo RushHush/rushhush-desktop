@@ -231,6 +231,12 @@ pub fn stream_entry(
                 "entry produced more than {limit} bytes"
             )));
         }
+        if total > entry.uncompressed_size {
+            return Err(ZipError::Invalid(format!(
+                "entry decompressed past central-directory size {}",
+                entry.uncompressed_size
+            )));
+        }
         crc.update(&buf[..n]);
         sink(&buf[..n])?;
     }
