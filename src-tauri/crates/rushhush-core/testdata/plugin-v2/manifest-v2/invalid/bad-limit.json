@@ -1,0 +1,35 @@
+{
+  "id": "community.room-bot",
+  "name": "房间指令机器人",
+  "version": "0.1.0",
+  "apiVersion": 2,
+  "kind": "wasm",
+  "platforms": [
+    "server",
+    "desktop"
+  ],
+  "description": "在频道内响应 !roll、!vote 等聊天指令。",
+  "author": {
+    "name": "RushHush Community",
+    "url": "https://github.com/RushHush"
+  },
+  "license": "MIT",
+  "minDesktopVersion": "0.2.0",
+  "minServerVersion": "0.2.0",
+  "entrypoint": "plugin.wasm",
+  "ui": {
+    "mode": "declarative",
+    "slots": [
+      "SettingsPluginPanel"
+    ]
+  },
+  "permissions": [
+    "message.read",
+    "message.send",
+    "storage.kv",
+    "ui.slots"
+  ],
+  "limits": {
+    "maxMemoryMiB": 0
+  }
+}

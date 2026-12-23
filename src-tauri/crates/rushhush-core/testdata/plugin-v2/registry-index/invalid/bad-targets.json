@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "registryName": "RushHush Official Plugins",
+  "updatedAt": "2026-12-23T12:00:00Z",
+  "homepage": "https://rushhush.github.io/rushhush-plugins/",
+  "signingKeys": [],
+  "plugins": [
+    {
+      "id": "rushhush.easytier",
+      "name": "EasyTier P2P 与局域网联机",
+      "version": "0.2.0",
+      "apiVersion": 2,
+      "kind": "sidecar",
+      "platforms": [
+        "desktop"
+      ],
+      "targets": [
+        "windows-x64"
+      ],
+      "summary": "EasyTier P2P 与局域网联机",
+      "downloadUrl": "https://rushhush.github.io/rushhush-plugins/plugins/rushhush.easytier/0.2.0/rushhush.easytier-0.2.0.rhplugin",
+      "sha256": "0d1e6d9ce8762998fb17af73735dcdaea9f12044479c0d64922d3bd3045245ce",
+      "size": 31457280,
+      "keyId": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "minDesktopVersion": "0.2.0"
+    }
+  ]
+}

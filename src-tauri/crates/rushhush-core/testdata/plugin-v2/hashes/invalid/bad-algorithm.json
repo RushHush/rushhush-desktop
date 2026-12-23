@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "sha1",
+  "files": {
+    "manifest.json": {
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 10
+    }
+  }
+}

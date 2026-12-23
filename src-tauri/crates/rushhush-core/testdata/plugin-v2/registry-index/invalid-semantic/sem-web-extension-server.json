@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "registryName": "RushHush Official Plugins",
+  "updatedAt": "2026-12-23T12:00:00Z",
+  "homepage": "https://rushhush.github.io/rushhush-plugins/",
+  "signingKeys": [],
+  "plugins": [
+    {
+      "id": "community.soundboard",
+      "name": "Soundboard 音效台",
+      "version": "0.1.0",
+      "apiVersion": 2,
+      "kind": "web-extension",
+      "platforms": [
+        "server",
+        "desktop"
+      ],
+      "summary": "自定义快捷音效板面板",
+      "permissions": [
+        "voice.state",
+        "channel.read",
+        "storage.kv",
+        "ui.slots"
+      ],
+      "downloadUrl": "plugins/community.soundboard/0.1.0/community.soundboard-0.1.0.rhplugin",
+      "sha256": "c2d73077b733ec0f6faaa0ea736724a0f1e888c98147a71faa63c6ea530c80e2",
+      "size": 48213,
+      "keyId": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "minDesktopVersion": "0.2.0"
+    }
+  ]
+}

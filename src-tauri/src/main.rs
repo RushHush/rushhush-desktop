@@ -45,7 +45,16 @@ use rushhush_core::plugin_host::{
     EasyTierPluginStatus, HostEvent, PluginHost, PluginRuntimeState, PluginStatusSnapshot,
     CAP_MESH_EASYTIER, EASYTIER_PLUGIN_ID,
 };
-use rushhush_core::plugin_manifest::PluginSource;
+use rushhush_core::plugin_manifest::{current_platform_key, PluginSource};
+use rushhush_core::plugin_package::{
+    InstalledPackageRecord, PluginError, PluginErrorCode, PluginKind, PluginPackageManager,
+    SemVer, SignatureStatus, VerifyOptions, MAX_PACKAGE_BYTES,
+};
+use rushhush_core::plugin_registry::{
+    self, FetchIndexOutcome, RegistryCache, RegistryIndex, RegistryPluginEntry,
+    RegistrySourceKind, ResolvedRegistry,
+};
+use rushhush_core::plugin_trust::{PendingServerKey, TrustStore};
 use rushhush_core::plugin_ui::{
     PluginSlot, PluginUiDrafts, UiButtonStyle, UiNode, UiTone,
 };
@@ -134,6 +143,16 @@ enum SettingsTab {
     Plugins,
     Servers,
     About,
+}
+
+#[derive(Debug, Clone)]
+struct TrustKeyPromptState {
+    server_url: String,
+    server_name: String,
+    registry_url: String,
+    key_id: String,
+    public_key: String,
+    pending_install: Option<RegistryPluginEntry>,
 }
 
 fn sort_channels(channels: &mut [Channel]) {
@@ -263,6 +282,24 @@ struct RushHushApp {
     plugin_ui_drafts: PluginUiDrafts,
     plugin_snapshots: Vec<PluginStatusSnapshot>,
     disabled_plugins: Vec<String>,
+    // Plugin V2 registry, .rhplugin verification, trust & developer mode
+    plugin_developer_mode: bool,
+    plugin_pkg_mgr: PluginPackageManager,
+    plugin_registry_cache: RegistryCache,
+    plugin_trust_store: TrustStore,
+    installed_v2_plugins: Vec<InstalledPackageRecord>,
+    plugin_registry_resolved: Result<ResolvedRegistry, PluginError>,
+    plugin_registry_index: Option<RegistryIndex>,
+    plugin_registry_stale: bool,
+    plugin_registry_stale_reason: Option<String>,
+    plugin_registry_fetched_at: Option<String>,
+    plugin_registry_loading: bool,
+    plugin_registry_error: Option<String>,
+    plugin_registry_req_seq: u64,
+    plugin_busy_ids: HashSet<String>,
+    plugin_local_installing: bool,
+    plugin_v2_notice: Option<(bool, String)>,
+    trust_key_prompt: Option<TrustKeyPromptState>,
     easytier_status: EasyTierPluginStatus,
     last_has_mesh_easytier: bool,
     show_voice_logs: bool,
@@ -464,6 +501,27 @@ enum Message {
     ToggleGameLanLogs,
     TogglePluginEnabled(String, bool),
     ReloadPlugin(String),
+    // Plugin V2 registry, install/update/uninstall, trust prompt & dev mode
+    RefreshPluginRegistry,
+    PluginRegistryLoaded(u64, String, Result<FetchIndexOutcome, PluginError>),
+    TogglePluginDeveloperMode(bool),
+    InstallRegistryPlugin(RegistryPluginEntry),
+    PluginInstallCompleted {
+        plugin_id: String,
+        pending_entry: Option<RegistryPluginEntry>,
+        result: Result<InstalledPackageRecord, PluginError>,
+    },
+    UninstallV2Plugin(String),
+    PluginUninstallCompleted(String, Result<bool, PluginError>),
+    VerifyInstalledV2Plugin(String),
+    PluginVerifyCompleted(String, Result<SignatureStatus, PluginError>),
+    PickLocalRhplugin,
+    LocalRhpluginPicked(Option<PathBuf>),
+    OpenTrustServerKeyPrompt(PendingServerKey),
+    ConfirmTrustServerKey,
+    DenyTrustServerKey,
+    UnconfirmServerKey(String, String),
+    RevokePluginKey(String),
     PluginUiButton {
         plugin_id: String,
         slot: PluginSlot,
@@ -692,6 +750,13 @@ impl RushHushApp {
         let easytier_status = plugin_host.easytier_cached_status();
         let last_has_mesh_easytier = plugin_host.has_capability(CAP_MESH_EASYTIER);
         let disabled_plugins = cfg.disabled_plugins.clone();
+        let plugin_developer_mode = cfg.plugin_developer_mode;
+        let plugin_pkg_mgr = PluginPackageManager::default_user();
+        let plugin_registry_cache = RegistryCache::default_user();
+        let plugin_trust_store = TrustStore::load();
+        let installed_v2_plugins = plugin_pkg_mgr.list_installed();
+        let plugin_registry_resolved =
+            plugin_registry::resolve_registry(None, plugin_developer_mode);
         let et_saved_cfg = load_easytier_config();
         let et_cfg_warnings = et_saved_cfg.validate().unwrap_or_default();
         let native_metrics = runtime.native_audio_metrics();
@@ -785,6 +850,23 @@ impl RushHushApp {
             plugin_ui_drafts: PluginUiDrafts::new(),
             plugin_snapshots,
             disabled_plugins,
+            plugin_developer_mode,
+            plugin_pkg_mgr,
+            plugin_registry_cache,
+            plugin_trust_store,
+            installed_v2_plugins,
+            plugin_registry_resolved,
+            plugin_registry_index: None,
+            plugin_registry_stale: false,
+            plugin_registry_stale_reason: None,
+            plugin_registry_fetched_at: None,
+            plugin_registry_loading: false,
+            plugin_registry_error: None,
+            plugin_registry_req_seq: 0,
+            plugin_busy_ids: HashSet::new(),
+            plugin_local_installing: false,
+            plugin_v2_notice: None,
+            trust_key_prompt: None,
             easytier_status,
             last_has_mesh_easytier,
             show_voice_logs: false,
@@ -1016,6 +1098,7 @@ impl RushHushApp {
         self.config.overlay_toggle_hotkey = self.overlay_toggle_hotkey.clone();
         self.config.overlay_lock_hotkey = self.overlay_lock_hotkey.clone();
         self.config.disabled_plugins = self.disabled_plugins.clone();
+        self.config.plugin_developer_mode = self.plugin_developer_mode;
         if let Some(u) = &self.user {
             self.config.last_username = u.username.clone();
             self.config.last_display_name = u.display_name.clone();
@@ -1028,6 +1111,242 @@ impl RushHushApp {
         Task::perform(
             async move { host.easytier_refresh_status().await },
             Message::EasyTierStatusUpdated,
+        )
+    }
+
+    fn sync_registry_for_server_change(&mut self, force_fetch: bool) -> Task<Message> {
+        let prev_url = self
+            .plugin_registry_resolved
+            .as_ref()
+            .ok()
+            .map(|r| r.url.clone());
+        let next = plugin_registry::resolve_registry(
+            self.server_info.as_ref(),
+            self.plugin_developer_mode,
+        );
+        let next_url = next.as_ref().ok().map(|r| r.url.clone());
+        let url_changed = prev_url != next_url;
+        if url_changed {
+            self.plugin_registry_index = None;
+            self.plugin_registry_stale = false;
+            self.plugin_registry_stale_reason = None;
+            self.plugin_registry_fetched_at = None;
+            self.plugin_registry_error = None;
+            self.trust_key_prompt = None;
+        }
+        self.plugin_registry_resolved = next;
+        if force_fetch || url_changed {
+            self.refresh_plugin_registry_task()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn refresh_plugin_registry_task(&mut self) -> Task<Message> {
+        self.installed_v2_plugins = self.plugin_pkg_mgr.list_installed();
+        match &self.plugin_registry_resolved {
+            Err(err) => {
+                self.plugin_registry_loading = false;
+                self.plugin_registry_index = None;
+                self.plugin_registry_stale = false;
+                self.plugin_registry_stale_reason = None;
+                self.plugin_registry_error = Some(err.to_string());
+                Task::none()
+            }
+            Ok(resolved) => {
+                self.plugin_registry_req_seq = self.plugin_registry_req_seq.wrapping_add(1);
+                let seq = self.plugin_registry_req_seq;
+                let url = resolved.url.clone();
+                let cache = self.plugin_registry_cache.clone();
+                let dev_mode = self.plugin_developer_mode;
+                self.plugin_registry_loading = true;
+                self.plugin_registry_error = None;
+                Task::perform(
+                    async move {
+                        let res =
+                            plugin_registry::fetch_registry_index(&url, &cache, dev_mode).await;
+                        (seq, url, res)
+                    },
+                    |(seq, url, res)| Message::PluginRegistryLoaded(seq, url, res),
+                )
+            }
+        }
+    }
+
+    fn start_registry_install_task(&mut self, entry: RegistryPluginEntry) -> Task<Message> {
+        let index_url = match &self.plugin_registry_resolved {
+            Ok(r) => r.url.clone(),
+            Err(err) => {
+                self.plugin_v2_notice = Some((true, err.to_string()));
+                return Task::none();
+            }
+        };
+        let index_revoked = self
+            .plugin_registry_index
+            .as_ref()
+            .map(|i| i.revoked_key_ids())
+            .unwrap_or_default();
+        let server_keys = self
+            .server_info
+            .as_ref()
+            .map(|s| s.plugin_trusted_keys.as_slice())
+            .unwrap_or(&[]);
+        let server_url = if self.server_info.is_some() {
+            let norm = SavedServer::normalized_url(&self.server_url);
+            if norm.is_empty() {
+                None
+            } else {
+                Some(norm)
+            }
+        } else {
+            None
+        };
+
+        // Always require explicit first-use user confirmation for non-official
+        // server `pluginTrustedKeys` before installing a package signed by them.
+        if let Some(srv) = &server_url {
+            let pending =
+                self.plugin_trust_store
+                    .pending_server_keys(srv, server_keys, &index_revoked);
+            if let Some(pk) = pending.into_iter().find(|k| k.key_id == entry.key_id) {
+                let server_name = self
+                    .server_info
+                    .as_ref()
+                    .map(|s| s.name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| srv.clone());
+                self.trust_key_prompt = Some(TrustKeyPromptState {
+                    server_url: srv.clone(),
+                    server_name,
+                    registry_url: index_url,
+                    key_id: pk.key_id,
+                    public_key: pk.public_key,
+                    pending_install: Some(entry),
+                });
+                return Task::none();
+            }
+        }
+
+        let ks = self.plugin_trust_store.effective_keyset_for_server(
+            server_url.as_deref(),
+            server_keys,
+            &index_revoked,
+        );
+        let dev_mode = self.plugin_developer_mode;
+        let mut opts = VerifyOptions::desktop_default(ks.trusted_keys, ks.revoked_keys, dev_mode);
+        opts.index_entry = Some(entry.to_index_check());
+
+        let plugin_id = entry.id.clone();
+        self.plugin_busy_ids.insert(plugin_id.clone());
+        self.plugin_v2_notice = None;
+        let pkg_mgr = self.plugin_pkg_mgr.clone();
+        let entry_for_task = entry.clone();
+
+        Task::perform(
+            async move {
+                let res = async {
+                    let bytes = plugin_registry::download_plugin_package(
+                        &index_url,
+                        &entry_for_task,
+                        dev_mode,
+                    )
+                    .await?;
+                    tokio::task::spawn_blocking(move || {
+                        pkg_mgr.verify_and_install(
+                            &bytes,
+                            &opts,
+                            Some(&index_url),
+                            server_url.as_deref(),
+                            false,
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        PluginError::new(
+                            PluginErrorCode::PluginPackageInvalid,
+                            format!("install worker panicked: {e}"),
+                        )
+                    })?
+                }
+                .await;
+                (plugin_id, entry, res)
+            },
+            |(plugin_id, entry, result)| Message::PluginInstallCompleted {
+                plugin_id,
+                pending_entry: Some(entry),
+                result,
+            },
+        )
+    }
+
+    fn install_local_rhplugin_task(&mut self, path: PathBuf) -> Task<Message> {
+        let index_revoked = self
+            .plugin_registry_index
+            .as_ref()
+            .map(|i| i.revoked_key_ids())
+            .unwrap_or_default();
+        let server_keys = self
+            .server_info
+            .as_ref()
+            .map(|s| s.plugin_trusted_keys.as_slice())
+            .unwrap_or(&[]);
+        let server_url = if self.server_info.is_some() {
+            let norm = SavedServer::normalized_url(&self.server_url);
+            if norm.is_empty() {
+                None
+            } else {
+                Some(norm)
+            }
+        } else {
+            None
+        };
+        let ks = self.plugin_trust_store.effective_keyset_for_server(
+            server_url.as_deref(),
+            server_keys,
+            &index_revoked,
+        );
+        let dev_mode = self.plugin_developer_mode;
+        let opts = VerifyOptions::desktop_default(ks.trusted_keys, ks.revoked_keys, dev_mode);
+        let pkg_mgr = self.plugin_pkg_mgr.clone();
+        self.plugin_local_installing = true;
+        self.plugin_v2_notice = None;
+
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let meta = std::fs::metadata(&path).map_err(|e| {
+                        PluginError::new(
+                            PluginErrorCode::PluginPackageInvalid,
+                            format!("无法读取本地插件包信息: {e}"),
+                        )
+                    })?;
+                    if meta.len() > MAX_PACKAGE_BYTES {
+                        return Err(PluginError::new(
+                            PluginErrorCode::PluginPackageTooLarge,
+                            format!("本地插件包大小 {} 超过 128 MiB 上限", meta.len()),
+                        ));
+                    }
+                    let bytes = std::fs::read(&path).map_err(|e| {
+                        PluginError::new(
+                            PluginErrorCode::PluginPackageInvalid,
+                            format!("读取本地插件包失败: {e}"),
+                        )
+                    })?;
+                    pkg_mgr.verify_and_install(&bytes, &opts, None, None, true)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(PluginError::new(
+                        PluginErrorCode::PluginPackageInvalid,
+                        format!("install worker panicked: {e}"),
+                    ))
+                })
+            },
+            |result| Message::PluginInstallCompleted {
+                plugin_id: String::new(),
+                pending_entry: None,
+                result,
+            },
         )
     }
 
@@ -2733,6 +3052,7 @@ impl RushHushApp {
                                         &uname,
                                     );
                                     self.server_info = Some(info);
+                                    tick_tasks.push(self.sync_registry_for_server_change(false));
                                 }
                                 if let Some(u) = me {
                                     self.user = Some(u);
@@ -3044,13 +3364,14 @@ impl RushHushApp {
                         let _ = config_store::save_config(&self.config);
                         self.server_info = Some(info);
                         self.auth_error = None;
+                        return self.sync_registry_for_server_change(true);
                     }
                     Err(e) => {
                         self.server_info = None;
                         self.auth_error = Some(e);
+                        return self.sync_registry_for_server_change(false);
                     }
                 }
-                Task::none()
             }
             Message::SwitchSavedServer(target_url) => {
                 let norm = SavedServer::normalized_url(&target_url);
@@ -3121,6 +3442,18 @@ impl RushHushApp {
                 self.probing = true;
                 self.server_info = None;
                 self.auth_error = None;
+                // Isolate registry UI state immediately when switching servers.
+                self.plugin_registry_index = None;
+                self.plugin_registry_stale = false;
+                self.plugin_registry_stale_reason = None;
+                self.plugin_registry_fetched_at = None;
+                self.plugin_registry_error = None;
+                self.plugin_registry_loading = false;
+                self.plugin_registry_req_seq = self.plugin_registry_req_seq.wrapping_add(1);
+                self.trust_key_prompt = None;
+                self.plugin_v2_notice = None;
+                self.plugin_registry_resolved =
+                    plugin_registry::resolve_registry(None, self.plugin_developer_mode);
                 let mut tasks = vec![
                     self.sync_overlay_window(),
                     stop_all_task,
@@ -3807,8 +4140,14 @@ impl RushHushApp {
                 self.settings_tab = t;
                 if t == SettingsTab::Plugins {
                     self.plugin_snapshots = self.plugin_host.snapshots();
+                    self.installed_v2_plugins = self.plugin_pkg_mgr.list_installed();
                     self.easytier_status = self.plugin_host.easytier_cached_status();
-                    return self.refresh_easytier_task();
+                    let et_task = self.refresh_easytier_task();
+                    if self.plugin_registry_index.is_none() && !self.plugin_registry_loading {
+                        let reg_task = self.refresh_plugin_registry_task();
+                        return Task::batch(vec![et_task, reg_task]);
+                    }
+                    return et_task;
                 }
                 Task::none()
             }
@@ -3816,8 +4155,14 @@ impl RushHushApp {
                 self.center_tab = CenterTab::Settings;
                 self.settings_tab = SettingsTab::Plugins;
                 self.plugin_snapshots = self.plugin_host.snapshots();
+                self.installed_v2_plugins = self.plugin_pkg_mgr.list_installed();
                 self.easytier_status = self.plugin_host.easytier_cached_status();
-                self.refresh_easytier_task()
+                let et_task = self.refresh_easytier_task();
+                if self.plugin_registry_index.is_none() && !self.plugin_registry_loading {
+                    let reg_task = self.refresh_plugin_registry_task();
+                    return Task::batch(vec![et_task, reg_task]);
+                }
+                et_task
             }
             Message::RefreshSidecar => {
                 self.plugin_snapshots = self.plugin_host.snapshots();
@@ -4415,6 +4760,325 @@ impl RushHushApp {
                     Task::batch(tasks)
                 }
             }
+            Message::RefreshPluginRegistry => {
+                self.plugin_snapshots = self.plugin_host.snapshots();
+                self.installed_v2_plugins = self.plugin_pkg_mgr.list_installed();
+                self.plugin_registry_resolved = plugin_registry::resolve_registry(
+                    self.server_info.as_ref(),
+                    self.plugin_developer_mode,
+                );
+                let reg_task = self.refresh_plugin_registry_task();
+                let et_task = self.refresh_easytier_task();
+                Task::batch(vec![reg_task, et_task])
+            }
+            Message::PluginRegistryLoaded(seq, fetched_url, res) => {
+                // Discard stale responses from a previous server/registry switch.
+                if seq != self.plugin_registry_req_seq {
+                    return Task::none();
+                }
+                let expected_url = self
+                    .plugin_registry_resolved
+                    .as_ref()
+                    .ok()
+                    .map(|r| r.url.as_str());
+                if expected_url != Some(fetched_url.as_str()) {
+                    return Task::none();
+                }
+                self.plugin_registry_loading = false;
+                match res {
+                    Ok(outcome) => {
+                        self.plugin_registry_index = Some(outcome.index);
+                        self.plugin_registry_stale = outcome.stale;
+                        self.plugin_registry_stale_reason = outcome.stale_reason;
+                        self.plugin_registry_fetched_at = Some(outcome.fetched_at);
+                        self.plugin_registry_error = None;
+                    }
+                    Err(err) => {
+                        self.plugin_registry_error = Some(err.to_string());
+                    }
+                }
+                Task::none()
+            }
+            Message::TogglePluginDeveloperMode(enabled) => {
+                self.plugin_developer_mode = enabled;
+                self.persist_config();
+                self.plugin_v2_notice = Some((
+                    false,
+                    if enabled {
+                        "已开启插件开发者模式：允许安装未签名或未受信签名的本地插件（仍禁止篡改/无效签名/已吊销密钥）".to_string()
+                    } else {
+                        "已关闭插件开发者模式：仅允许已验签且受信的插件".to_string()
+                    },
+                ));
+                // Re-resolve registry URL in case http:// custom source policy changed.
+                self.sync_registry_for_server_change(false)
+            }
+            Message::InstallRegistryPlugin(entry) => self.start_registry_install_task(entry),
+            Message::PluginInstallCompleted {
+                plugin_id,
+                pending_entry,
+                result,
+            } => {
+                if !plugin_id.is_empty() {
+                    self.plugin_busy_ids.remove(&plugin_id);
+                } else {
+                    self.plugin_local_installing = false;
+                }
+                self.installed_v2_plugins = self.plugin_pkg_mgr.list_installed();
+                match result {
+                    Ok(rec) => {
+                        let status_cn = match rec.signature_status {
+                            SignatureStatus::Verified => "已验签",
+                            SignatureStatus::Untrusted => "未受信签名 · 开发者模式",
+                            SignatureStatus::Unsigned => "未签名 · 开发者模式",
+                        };
+                        let msg = format!(
+                            "已安装 {} ({}) v{} [{}]",
+                            rec.name, rec.id, rec.version, status_cn
+                        );
+                        self.plugin_v2_notice = Some((false, msg.clone()));
+                        self.notice = Some(msg);
+                    }
+                    Err(err) => {
+                        // If a server-advertised key triggered untrusted-key dynamically,
+                        // offer the trust confirmation modal instead of failing silently.
+                        if err.code == PluginErrorCode::PluginSignatureUntrustedKey {
+                            if let (Some((kid, pk)), Some(srv_info)) =
+                                (&err.untrusted_key, &self.server_info)
+                            {
+                                let srv_url = SavedServer::normalized_url(&self.server_url);
+                                let index_revoked = self
+                                    .plugin_registry_index
+                                    .as_ref()
+                                    .map(|i| i.revoked_key_ids())
+                                    .unwrap_or_default();
+                                let pending = self.plugin_trust_store.pending_server_keys(
+                                    &srv_url,
+                                    &srv_info.plugin_trusted_keys,
+                                    &index_revoked,
+                                );
+                                if pending.iter().any(|p| p.key_id == *kid && p.public_key == *pk) {
+                                    let reg_url = self
+                                        .plugin_registry_resolved
+                                        .as_ref()
+                                        .map(|r| r.url.clone())
+                                        .unwrap_or_default();
+                                    self.trust_key_prompt = Some(TrustKeyPromptState {
+                                        server_url: srv_url.clone(),
+                                        server_name: if srv_info.name.trim().is_empty() {
+                                            srv_url
+                                        } else {
+                                            srv_info.name.clone()
+                                        },
+                                        registry_url: reg_url,
+                                        key_id: kid.clone(),
+                                        public_key: pk.clone(),
+                                        pending_install: pending_entry,
+                                    });
+                                    return Task::none();
+                                }
+                            }
+                        }
+                        self.plugin_v2_notice = Some((true, format!("安装失败: {err}")));
+                    }
+                }
+                Task::none()
+            }
+            Message::UninstallV2Plugin(plugin_id) => {
+                self.plugin_busy_ids.insert(plugin_id.clone());
+                let pkg_mgr = self.plugin_pkg_mgr.clone();
+                let id_for_task = plugin_id.clone();
+                Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || pkg_mgr.uninstall(&id_for_task))
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(PluginError::new(
+                                    PluginErrorCode::PluginPackageInvalid,
+                                    format!("uninstall worker panicked: {e}"),
+                                ))
+                            });
+                        (plugin_id, res)
+                    },
+                    |(id, res)| Message::PluginUninstallCompleted(id, res),
+                )
+            }
+            Message::PluginUninstallCompleted(plugin_id, res) => {
+                self.plugin_busy_ids.remove(&plugin_id);
+                self.installed_v2_plugins = self.plugin_pkg_mgr.list_installed();
+                match res {
+                    Ok(true) => {
+                        let msg = format!("已卸载插件 {plugin_id}");
+                        self.plugin_v2_notice = Some((false, msg.clone()));
+                        self.notice = Some(msg);
+                    }
+                    Ok(false) => {
+                        self.plugin_v2_notice =
+                            Some((true, format!("未找到可卸载的 V2 插件包 {plugin_id}")));
+                    }
+                    Err(err) => {
+                        self.plugin_v2_notice = Some((true, format!("卸载失败: {err}")));
+                    }
+                }
+                Task::none()
+            }
+            Message::VerifyInstalledV2Plugin(plugin_id) => {
+                let rec = self
+                    .installed_v2_plugins
+                    .iter()
+                    .find(|r| r.id == plugin_id)
+                    .cloned();
+                let index_revoked = self
+                    .plugin_registry_index
+                    .as_ref()
+                    .map(|i| i.revoked_key_ids())
+                    .unwrap_or_default();
+                let origin_srv = rec.as_ref().and_then(|r| r.server_url.as_deref());
+                let ks = self
+                    .plugin_trust_store
+                    .effective_keyset_for_installed(origin_srv, &index_revoked);
+                let opts = VerifyOptions::desktop_default(
+                    ks.trusted_keys,
+                    ks.revoked_keys,
+                    self.plugin_developer_mode,
+                );
+                let pkg_mgr = self.plugin_pkg_mgr.clone();
+                let id_for_task = plugin_id.clone();
+                self.plugin_busy_ids.insert(plugin_id.clone());
+                Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            pkg_mgr
+                                .load_verified_package(&id_for_task, &opts)
+                                .map(|v| v.signature_status)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(PluginError::new(
+                                PluginErrorCode::PluginPackageInvalid,
+                                format!("verify worker panicked: {e}"),
+                            ))
+                        });
+                        (plugin_id, res)
+                    },
+                    |(id, res)| Message::PluginVerifyCompleted(id, res),
+                )
+            }
+            Message::PluginVerifyCompleted(plugin_id, res) => {
+                self.plugin_busy_ids.remove(&plugin_id);
+                match res {
+                    Ok(status) => {
+                        let label = match status {
+                            SignatureStatus::Verified => "完整校验通过（已验签）",
+                            SignatureStatus::Untrusted => "完整性通过（未受信签名 · 开发者模式）",
+                            SignatureStatus::Unsigned => "完整性通过（未签名 · 开发者模式）",
+                        };
+                        self.plugin_v2_notice = Some((false, format!("{plugin_id}: {label}")));
+                    }
+                    Err(err) => {
+                        self.plugin_v2_notice =
+                            Some((true, format!("{plugin_id} 复验失败: {err}")));
+                    }
+                }
+                Task::none()
+            }
+            Message::PickLocalRhplugin => Task::perform(
+                async move {
+                    let file = rfd::AsyncFileDialog::new()
+                        .set_title("选择本地 .rhplugin 插件包")
+                        .add_filter("RushHush Plugin Package", &["rhplugin"])
+                        .pick_file()
+                        .await;
+                    file.map(|f| f.path().to_path_buf())
+                },
+                Message::LocalRhpluginPicked,
+            ),
+            Message::LocalRhpluginPicked(Some(path)) => self.install_local_rhplugin_task(path),
+            Message::LocalRhpluginPicked(None) => Task::none(),
+            Message::OpenTrustServerKeyPrompt(pending_key) => {
+                let reg_url = self
+                    .plugin_registry_resolved
+                    .as_ref()
+                    .map(|r| r.url.clone())
+                    .unwrap_or_default();
+                let server_name = self
+                    .server_info
+                    .as_ref()
+                    .map(|s| s.name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| pending_key.server_url.clone());
+                self.trust_key_prompt = Some(TrustKeyPromptState {
+                    server_url: pending_key.server_url,
+                    server_name,
+                    registry_url: reg_url,
+                    key_id: pending_key.key_id,
+                    public_key: pending_key.public_key,
+                    pending_install: None,
+                });
+                Task::none()
+            }
+            Message::ConfirmTrustServerKey => {
+                let Some(prompt) = self.trust_key_prompt.take() else {
+                    return Task::none();
+                };
+                match self.plugin_trust_store.confirm_server_key(
+                    &prompt.server_url,
+                    Some(&prompt.registry_url),
+                    &prompt.public_key,
+                ) {
+                    Ok(_) => {
+                        let _ = self.plugin_trust_store.save();
+                        self.plugin_v2_notice = Some((
+                            false,
+                            format!("已确认信任服务器公钥 {}", prompt.key_id),
+                        ));
+                        if let Some(entry) = prompt.pending_install {
+                            return self.start_registry_install_task(entry);
+                        }
+                    }
+                    Err(e) => {
+                        self.plugin_v2_notice = Some((true, format!("信任公钥失败: {e}")));
+                    }
+                }
+                Task::none()
+            }
+            Message::DenyTrustServerKey => {
+                self.trust_key_prompt = None;
+                self.plugin_v2_notice = Some((
+                    true,
+                    format!(
+                        "{}: 已拒绝信任服务器自定义公钥，操作已取消",
+                        PluginErrorCode::PluginTrustDenied
+                    ),
+                ));
+                Task::none()
+            }
+            Message::UnconfirmServerKey(srv_url, key_id) => {
+                if self
+                    .plugin_trust_store
+                    .unconfirm_server_key(&srv_url, &key_id)
+                {
+                    let _ = self.plugin_trust_store.save();
+                    self.plugin_v2_notice =
+                        Some((false, format!("已取消信任服务器公钥 {key_id}")));
+                }
+                Task::none()
+            }
+            Message::RevokePluginKey(key_id) => {
+                match self.plugin_trust_store.revoke_key(&key_id) {
+                    Ok(()) => {
+                        let _ = self.plugin_trust_store.save();
+                        self.plugin_v2_notice = Some((
+                            false,
+                            format!("已永久吊销公钥 {key_id}（开发者模式也将拒绝）"),
+                        ));
+                    }
+                    Err(e) => {
+                        self.plugin_v2_notice = Some((true, format!("吊销失败: {e}")));
+                    }
+                }
+                Task::none()
+            }
             Message::PluginUiButton {
                 plugin_id,
                 slot,
@@ -4732,7 +5396,16 @@ impl RushHushApp {
 
             // Admin channel config & password join
             Message::EscapePressed => {
-                if self.image_preview.is_some() {
+                if self.trust_key_prompt.is_some() {
+                    self.trust_key_prompt = None;
+                    self.plugin_v2_notice = Some((
+                        true,
+                        format!(
+                            "{}: 已拒绝信任服务器自定义公钥，操作已取消",
+                            PluginErrorCode::PluginTrustDenied
+                        ),
+                    ));
+                } else if self.image_preview.is_some() {
                     self.image_preview = None;
                 } else if self.edit_nick_user.is_some() {
                     self.edit_nick_user = None;
@@ -7157,6 +7830,10 @@ impl RushHushApp {
 
         if let Some(preview) = &self.image_preview {
             root = stack![root, self.view_image_preview_modal(preview)].into();
+        }
+
+        if self.trust_key_prompt.is_some() {
+            root = stack![root, self.view_trust_key_modal()].into();
         }
 
         root
@@ -10908,45 +11585,789 @@ impl RushHushApp {
         mcol.into()
     }
 
+    fn view_trust_key_modal(&self) -> Element<'_, Message> {
+        let Some(prompt) = &self.trust_key_prompt else {
+            return container("").into();
+        };
+
+        let mut col = column![
+            row![
+                text("确认信任服务器自定义插件公钥")
+                    .size(16)
+                    .color(th::STATUS_RELAY),
+                container("").width(Length::Fill),
+                button(text("×").size(15))
+                    .padding([2, 8])
+                    .style(th::btn_secondary(false))
+                    .on_press(Message::DenyTrustServerKey),
+            ]
+            .align_y(Alignment::Center),
+            text(
+                "当前连接的服务器下发了一个非官方 Ed25519 签名公钥。确认后，仅对该服务器生效并持久化到本地信任列表；若不信任该服务器管理员，请点击拒绝。",
+            )
+            .size(12)
+            .color(th::TEXT_SECONDARY),
+            container(
+                column![
+                    text(format!("服务器：{} ({})", prompt.server_name, prompt.server_url))
+                        .size(11)
+                        .color(th::TEXT_PRIMARY),
+                    text(format!("插件库：{}", prompt.registry_url))
+                        .size(11)
+                        .font(th::MONO_FONT)
+                        .color(th::TEXT_MUTED),
+                    text(format!("密钥指纹 (keyId)：\n{}", prompt.key_id))
+                        .size(11)
+                        .font(th::MONO_FONT)
+                        .color(th::STATUS_RELAY),
+                    text(format!("Ed25519 公钥 (Base64)：\n{}", prompt.public_key))
+                        .size(11)
+                        .font(th::MONO_FONT)
+                        .color(th::TEXT_SECONDARY),
+                ]
+                .spacing(6),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+        ]
+        .spacing(12);
+
+        if let Some(entry) = &prompt.pending_install {
+            col = col.push(
+                text(format!(
+                    "确认后将继续安装：{} ({}) v{}",
+                    entry.name, entry.id, entry.version
+                ))
+                .size(12)
+                .color(th::ACCENT_SFU),
+            );
+        }
+
+        col = col.push(
+            row![
+                container("").width(Length::Fill),
+                button(text("拒绝").size(12))
+                    .padding([7, 14])
+                    .style(th::btn_danger)
+                    .on_press(Message::DenyTrustServerKey),
+                button(text("确认信任此公钥").size(12))
+                    .padding([7, 16])
+                    .style(th::btn_primary)
+                    .on_press(Message::ConfirmTrustServerKey),
+            ]
+            .spacing(8),
+        );
+
+        let card = mouse_area(
+            container(col)
+                .width(520)
+                .padding(22)
+                .style(th::box_style(th::BG_SIDEBAR, th::STATUS_RELAY, 10.0)),
+        )
+        .on_press(Message::Noop);
+
+        mouse_area(
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(th::panel(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.72))),
+        )
+        .on_press(Message::DenyTrustServerKey)
+        .into()
+    }
+
     fn view_settings_plugins(&self) -> Element<'_, Message> {
         let caps = self.plugin_host.active_capabilities();
         let mut cap_pills = row![text("当前激活能力：").size(11).color(th::TEXT_MUTED)].spacing(6);
-        for c in caps {
-            cap_pills = cap_pills.push(pill_mono(c, th::STATUS_P2P_SOFT, th::STATUS_P2P));
+        if caps.is_empty() {
+            cap_pills = cap_pills.push(text("无").size(11).color(th::TEXT_MUTED));
+        } else {
+            for c in caps {
+                cap_pills = cap_pills.push(pill_mono(c, th::STATUS_P2P_SOFT, th::STATUS_P2P));
+            }
         }
 
-        let header_card = container(
-            column![
-                row![
-                    column![
-                        text("插件管理（V1 Out-of-Process Host）")
-                            .size(15)
-                            .color(th::TEXT_PRIMARY),
-                        text("支持独立进程插件发现、SHA-256 校验、热启停与崩溃隔离。")
-                            .size(12)
-                            .color(th::TEXT_MUTED),
-                    ]
-                    .spacing(3),
-                    container("").width(Length::Fill),
-                    button(text("刷新状态").size(12))
-                        .padding([6, 12])
-                        .style(th::btn_secondary(false))
-                        .on_press(Message::RefreshSidecar),
+        // Source badge: `官方插件库` vs `服务器自定义插件库 (<host>)`
+        let (source_pill, registry_url_line) = match &self.plugin_registry_resolved {
+            Ok(resolved) => {
+                let (bg, fg) = match resolved.kind {
+                    RegistrySourceKind::Official => (th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                    RegistrySourceKind::Custom { .. } => (th::STATUS_RELAY_SOFT, th::STATUS_RELAY),
+                };
+                (
+                    pill(resolved.source_badge(), bg, fg),
+                    resolved.url.clone(),
+                )
+            }
+            Err(err) => (
+                pill("插件库 URL 无效", th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                err.to_string(),
+            ),
+        };
+
+        let mut source_row = row![
+            text("插件库来源：").size(11).color(th::TEXT_MUTED),
+            source_pill,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if self.plugin_registry_loading {
+            source_row = source_row.push(pill("正在拉取索引...", th::ACCENT_SFU_SOFT, th::ACCENT_SFU));
+        } else if self.plugin_registry_stale {
+            source_row = source_row.push(pill(
+                "离线缓存 · 可能过期",
+                th::STATUS_RELAY_SOFT,
+                th::STATUS_RELAY,
+            ));
+        }
+
+        let dev_toggle_row = row![
+            checkbox(self.plugin_developer_mode)
+                .label("开发者模式（允许未签名 / 未受信签名插件）")
+                .text_size(12)
+                .on_toggle(Message::TogglePluginDeveloperMode),
+            container("").width(Length::Fill),
+            if self.plugin_developer_mode {
+                pill("⚠ 开发者模式已开启", th::STATUS_DANGER_SOFT, th::STATUS_DANGER)
+            } else {
+                pill("严格验签模式", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+            },
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut header_col = column![
+            row![
+                column![
+                    text("插件管理（Plugin V2 + V1 兼容宿主）")
+                        .size(15)
+                        .color(th::TEXT_PRIMARY),
+                    text("支持官方/服务器自定义插件库拉取、.rhplugin 安全解包与 Ed25519 严格验签。")
+                        .size(12)
+                        .color(th::TEXT_MUTED),
                 ]
-                .align_y(Alignment::Center),
-                cap_pills,
+                .spacing(3),
+                container("").width(Length::Fill),
+                button(
+                    text(if self.plugin_local_installing {
+                        "安装中..."
+                    } else {
+                        "安装本地 .rhplugin"
+                    })
+                    .size(12),
+                )
+                .padding([6, 12])
+                .style(th::btn_secondary(false))
+                .on_press_maybe(if self.plugin_local_installing {
+                    None
+                } else {
+                    Some(Message::PickLocalRhplugin)
+                }),
+                button(text("刷新插件库").size(12))
+                    .padding([6, 12])
+                    .style(th::btn_primary)
+                    .on_press(Message::RefreshPluginRegistry),
             ]
-            .spacing(8),
-        )
-        .padding(16)
-        .width(Length::Fill)
-        .style(th::card_style(th::BORDER_SUBTLE));
+            .spacing(8)
+            .align_y(Alignment::Center),
+            source_row,
+            text(format!("索引地址：{registry_url_line}"))
+                .size(11)
+                .font(th::MONO_FONT)
+                .color(th::TEXT_MUTED),
+            dev_toggle_row,
+            cap_pills,
+        ]
+        .spacing(8);
+
+        if self.plugin_developer_mode {
+            header_col = header_col.push(
+                container(
+                    text("⚠ 开发者模式已启用：可安装并加载未签名或未受信公钥签名的本地插件；但篡改文件、无效签名、路径穿越及已吊销公钥仍会被强制拒绝。")
+                        .size(11)
+                        .color(th::STATUS_RELAY),
+                )
+                .padding(8)
+                .width(Length::Fill)
+                .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 6.0)),
+            );
+        }
+
+        if let Some((is_err, msg)) = &self.plugin_v2_notice {
+            let (bg, fg) = if *is_err {
+                (th::STATUS_DANGER_SOFT, th::STATUS_DANGER)
+            } else {
+                (th::STATUS_P2P_SOFT, th::STATUS_P2P)
+            };
+            header_col = header_col.push(
+                container(text(msg.as_str()).size(11).color(fg))
+                    .padding(8)
+                    .width(Length::Fill)
+                    .style(th::box_style(bg, fg, 6.0)),
+            );
+        }
+
+        let header_card = container(header_col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(th::card_style(th::BORDER_SUBTLE));
 
         let mut list_col = column![header_card].spacing(12);
 
+        // Server-advertised non-official keys pending first-use confirmation
+        let index_revoked = self
+            .plugin_registry_index
+            .as_ref()
+            .map(|i| i.revoked_key_ids())
+            .unwrap_or_default();
+        let current_srv_url = SavedServer::normalized_url(&self.server_url);
+        let server_keys = self
+            .server_info
+            .as_ref()
+            .map(|s| s.plugin_trusted_keys.as_slice())
+            .unwrap_or(&[]);
+        let pending_keys = if self.server_info.is_some() && !current_srv_url.is_empty() {
+            self.plugin_trust_store
+                .pending_server_keys(&current_srv_url, server_keys, &index_revoked)
+        } else {
+            Vec::new()
+        };
+
+        if !pending_keys.is_empty() {
+            let mut pk_col = column![
+                text(format!(
+                    "当前服务器下发了 {} 个待确认的自定义签名公钥（首次使用前需手动确认）：",
+                    pending_keys.len()
+                ))
+                .size(12)
+                .color(th::STATUS_RELAY),
+            ]
+            .spacing(8);
+            for pk in pending_keys {
+                let short_id = if pk.key_id.len() > 30 {
+                    format!("{}…{}", &pk.key_id[..19], &pk.key_id[pk.key_id.len() - 8..])
+                } else {
+                    pk.key_id.clone()
+                };
+                pk_col = pk_col.push(
+                    row![
+                        text(short_id)
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::TEXT_PRIMARY),
+                        container("").width(Length::Fill),
+                        button(text("查看并确认信任").size(11))
+                            .padding([4, 10])
+                            .style(th::btn_primary)
+                            .on_press(Message::OpenTrustServerKeyPrompt(pk)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            list_col = list_col.push(
+                container(pk_col)
+                    .padding(14)
+                    .width(Length::Fill)
+                    .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 8.0)),
+            );
+        }
+
+        // Confirmed custom server keys for the current server
+        let confirmed_for_srv: Vec<_> = self
+            .plugin_trust_store
+            .confirmed_server_keys
+            .iter()
+            .filter(|k| SavedServer::normalized_url(&k.server_url) == current_srv_url)
+            .collect();
+        if !confirmed_for_srv.is_empty() {
+            let mut ck_col = column![
+                text("当前服务器已信任的自定义签名公钥")
+                    .size(12)
+                    .color(th::TEXT_SECONDARY),
+            ]
+            .spacing(6);
+            for ck in confirmed_for_srv {
+                let short_id = if ck.key_id.len() > 30 {
+                    format!("{}…{}", &ck.key_id[..19], &ck.key_id[ck.key_id.len() - 8..])
+                } else {
+                    ck.key_id.clone()
+                };
+                ck_col = ck_col.push(
+                    row![
+                        text(short_id)
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::TEXT_PRIMARY),
+                        text(format!("确认于 {}", ck.confirmed_at))
+                            .size(10)
+                            .color(th::TEXT_MUTED),
+                        container("").width(Length::Fill),
+                        button(text("取消信任").size(11))
+                            .padding([3, 8])
+                            .style(th::btn_secondary(false))
+                            .on_press(Message::UnconfirmServerKey(
+                                ck.server_url.clone(),
+                                ck.key_id.clone(),
+                            )),
+                        button(text("吊销").size(11))
+                            .padding([3, 8])
+                            .style(th::btn_danger)
+                            .on_press(Message::RevokePluginKey(ck.key_id.clone())),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+            list_col = list_col.push(
+                container(ck_col)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(th::card_style(th::BORDER_SUBTLE)),
+            );
+        }
+
+        // Compute compatible registry candidates (used for both Update buttons and Available list)
+        let host_version = env!("CARGO_PKG_VERSION");
+        let target_key = current_platform_key();
+        let candidates: Vec<&RegistryPluginEntry> = self
+            .plugin_registry_index
+            .as_ref()
+            .map(|idx| idx.best_candidates("desktop", host_version, target_key))
+            .unwrap_or_default();
+
+        // Section 1: Installed V2 `.rhplugin` packages
+        let mut installed_section = column![
+            row![
+                text("已安装插件包（.rhplugin）")
+                    .size(13)
+                    .color(th::TEXT_PRIMARY),
+                container("").width(Length::Fill),
+                text(format!("{} 个", self.installed_v2_plugins.len()))
+                    .size(11)
+                    .color(th::TEXT_MUTED),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        if self.installed_v2_plugins.is_empty() {
+            installed_section = installed_section.push(
+                text("尚未安装任何 .rhplugin 插件包，可从下方插件库或本地文件安装。")
+                    .size(12)
+                    .color(th::TEXT_MUTED),
+            );
+        } else {
+            for rec in &self.installed_v2_plugins {
+                let busy = self.plugin_busy_ids.contains(&rec.id);
+                let kind_label = match rec.kind {
+                    PluginKind::Wasm => "WASM",
+                    PluginKind::WebExtension => "WebExtension",
+                    PluginKind::Sidecar => "Sidecar",
+                };
+                let (sig_label, sig_bg, sig_fg) = match rec.signature_status {
+                    SignatureStatus::Verified => ("已验签", th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                    SignatureStatus::Untrusted if self.plugin_developer_mode => (
+                        "⚠ 未受信签名 · 开发者模式",
+                        th::STATUS_RELAY_SOFT,
+                        th::STATUS_RELAY,
+                    ),
+                    SignatureStatus::Untrusted => (
+                        "⛔ 未受信签名 · 已拦截（需开发者模式）",
+                        th::STATUS_DANGER_SOFT,
+                        th::STATUS_DANGER,
+                    ),
+                    SignatureStatus::Unsigned if self.plugin_developer_mode => (
+                        "⚠ 未签名插件 · 开发者模式风险",
+                        th::STATUS_DANGER_SOFT,
+                        th::STATUS_DANGER,
+                    ),
+                    SignatureStatus::Unsigned => (
+                        "⛔ 未签名 · 已拦截（需开发者模式）",
+                        th::STATUS_DANGER_SOFT,
+                        th::STATUS_DANGER,
+                    ),
+                };
+
+                let update_candidate = candidates.iter().copied().find(|c| {
+                    c.id == rec.id
+                        && matches!(
+                            (SemVer::parse(&c.version), SemVer::parse(&rec.version)),
+                            (Some(cv), Some(iv)) if cv > iv
+                        )
+                });
+
+                let mut actions = row![].spacing(6).align_y(Alignment::Center);
+                if let Some(upd) = update_candidate {
+                    actions = actions.push(
+                        button(
+                            text(if busy {
+                                "处理中...".to_string()
+                            } else {
+                                format!("更新至 v{}", upd.version)
+                            })
+                            .size(11),
+                        )
+                        .padding([5, 10])
+                        .style(th::btn_primary)
+                        .on_press_maybe(if busy {
+                            None
+                        } else {
+                            Some(Message::InstallRegistryPlugin(upd.clone()))
+                        }),
+                    );
+                }
+                actions = actions.push(
+                    button(text("复验").size(11))
+                        .padding([5, 10])
+                        .style(th::btn_secondary(false))
+                        .on_press_maybe(if busy {
+                            None
+                        } else {
+                            Some(Message::VerifyInstalledV2Plugin(rec.id.clone()))
+                        }),
+                );
+                actions = actions.push(
+                    button(text("卸载").size(11))
+                        .padding([5, 10])
+                        .style(th::btn_danger)
+                        .on_press_maybe(if busy {
+                            None
+                        } else {
+                            Some(Message::UninstallV2Plugin(rec.id.clone()))
+                        }),
+                );
+
+                let mut badges = row![
+                    pill(kind_label, th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                    pill(sig_label, sig_bg, sig_fg),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if let Some(kid) = &rec.key_id {
+                    let short = if kid.len() > 22 {
+                        format!("{}…", &kid[..22])
+                    } else {
+                        kid.clone()
+                    };
+                    badges = badges.push(pill_mono(short, th::BG_INPUT, th::TEXT_MUTED));
+                }
+
+                let mut card_col = column![
+                    row![
+                        column![
+                            row![
+                                text(&rec.name).size(13).color(th::TEXT_PRIMARY),
+                                text(format!("v{}", rec.version))
+                                    .size(11)
+                                    .font(th::MONO_FONT)
+                                    .color(th::TEXT_MUTED),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                            text(&rec.id)
+                                .size(11)
+                                .font(th::MONO_FONT)
+                                .color(th::TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                        container("").width(Length::Fill),
+                        actions,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    badges,
+                ]
+                .spacing(6);
+
+                if !rec.description.is_empty() {
+                    card_col = card_col.push(
+                        text(&rec.description)
+                            .size(11)
+                            .color(th::TEXT_SECONDARY),
+                    );
+                }
+                if !rec.permissions.is_empty() {
+                    let mut p_row = row![text("权限：").size(11).color(th::TEXT_MUTED)].spacing(5);
+                    for p in &rec.permissions {
+                        p_row = p_row.push(pill_mono(p, th::BG_INPUT, th::TEXT_SECONDARY));
+                    }
+                    card_col = card_col.push(p_row);
+                }
+                card_col = card_col.push(
+                    text(format!("目录：{}", rec.package_dir.display()))
+                        .size(10)
+                        .font(th::MONO_FONT)
+                        .color(th::TEXT_MUTED),
+                );
+
+                let border = if rec.signature_status.is_dev_warning() {
+                    th::STATUS_DANGER
+                } else {
+                    th::BORDER_SUBTLE
+                };
+                installed_section = installed_section.push(
+                    container(card_col)
+                        .padding(12)
+                        .width(Length::Fill)
+                        .style(th::box_style(th::BG_RECESSED, border, 8.0)),
+                );
+            }
+        }
+
+        list_col = list_col.push(
+            container(installed_section)
+                .padding(16)
+                .width(Length::Fill)
+                .style(th::card_style(th::BORDER_SUBTLE)),
+        );
+
+        // Section 2: Available Registry Plugins
+        let mut reg_section = column![
+            row![
+                text(
+                    self.plugin_registry_index
+                        .as_ref()
+                        .map(|i| format!("插件库可用插件 · {}", i.registry_name))
+                        .unwrap_or_else(|| "插件库可用插件".to_string())
+                )
+                .size(13)
+                .color(th::TEXT_PRIMARY),
+                container("").width(Length::Fill),
+                text(
+                    self.plugin_registry_index
+                        .as_ref()
+                        .map(|i| format!("更新于 {}", i.updated_at))
+                        .unwrap_or_default()
+                )
+                .size(11)
+                .font(th::MONO_FONT)
+                .color(th::TEXT_MUTED),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        if let Some(err) = &self.plugin_registry_error {
+            reg_section = reg_section.push(
+                container(text(format!("拉取插件库失败：{err}")).size(11).color(th::STATUS_DANGER))
+                    .padding(8)
+                    .width(Length::Fill)
+                    .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+            );
+        } else if let Some(reason) = &self.plugin_registry_stale_reason {
+            if self.plugin_registry_stale {
+                reg_section = reg_section.push(
+                    container(
+                        text(format!("无法连接远端插件库（{reason}），当前展示本地隔离缓存。"))
+                            .size(11)
+                            .color(th::STATUS_RELAY),
+                    )
+                    .padding(8)
+                    .width(Length::Fill)
+                    .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 6.0)),
+                );
+            }
+        }
+
+        if let Some(idx) = &self.plugin_registry_index {
+            let total_entries = idx.plugins.len();
+            if candidates.is_empty() {
+                let msg = if total_entries == 0 {
+                    "当前插件库暂无已发布插件。".to_string()
+                } else {
+                    format!(
+                        "当前插件库共 {total_entries} 条发布记录，但均与当前客户端版本 (v{host_version}) 或平台 ({target_key}) 不兼容或已撤回。"
+                    )
+                };
+                reg_section = reg_section.push(text(msg).size(12).color(th::TEXT_MUTED));
+            } else {
+                let effective_ks = self.plugin_trust_store.effective_keyset_for_server(
+                    if self.server_info.is_some() {
+                        Some(current_srv_url.as_str())
+                    } else {
+                        None
+                    },
+                    server_keys,
+                    &index_revoked,
+                );
+                let pending_ids: HashSet<String> = if self.server_info.is_some() {
+                    self.plugin_trust_store
+                        .pending_server_keys(&current_srv_url, server_keys, &index_revoked)
+                        .into_iter()
+                        .map(|k| k.key_id)
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+
+                for entry in &candidates {
+                    let busy = self.plugin_busy_ids.contains(&entry.id);
+                    let installed = self.installed_v2_plugins.iter().find(|r| r.id == entry.id);
+                    let kind_label = match entry.kind {
+                        PluginKind::Wasm => "WASM",
+                        PluginKind::WebExtension => "WebExtension",
+                        PluginKind::Sidecar => "Sidecar",
+                    };
+
+                    let (key_label, key_bg, key_fg, is_revoked) =
+                        if effective_ks.revoked_keys.contains(&entry.key_id) {
+                            ("密钥已吊销", th::STATUS_DANGER_SOFT, th::STATUS_DANGER, true)
+                        } else if effective_ks.trusted_keys.contains_key(&entry.key_id) {
+                            ("签名密钥已受信", th::STATUS_P2P_SOFT, th::STATUS_P2P, false)
+                        } else if pending_ids.contains(&entry.key_id) {
+                            (
+                                "需确认服务器公钥",
+                                th::STATUS_RELAY_SOFT,
+                                th::STATUS_RELAY,
+                                false,
+                            )
+                        } else if self.plugin_developer_mode {
+                            (
+                                "未受信公钥（开发者模式可装）",
+                                th::STATUS_RELAY_SOFT,
+                                th::STATUS_RELAY,
+                                false,
+                            )
+                        } else {
+                            ("公钥未受信", th::STATUS_DANGER_SOFT, th::STATUS_DANGER, false)
+                        };
+
+                    let action_btn = if is_revoked {
+                        button(text("已吊销").size(11))
+                            .padding([5, 10])
+                            .style(th::btn_secondary(false))
+                    } else if busy {
+                        button(text("安装中...").size(11))
+                            .padding([5, 10])
+                            .style(th::btn_secondary(false))
+                    } else if let Some(inst) = installed {
+                        let newer = matches!(
+                            (SemVer::parse(&entry.version), SemVer::parse(&inst.version)),
+                            (Some(ev), Some(iv)) if ev > iv
+                        );
+                        if newer {
+                            button(text(format!("更新至 v{}", entry.version)).size(11))
+                                .padding([5, 10])
+                                .style(th::btn_primary)
+                                .on_press(Message::InstallRegistryPlugin((*entry).clone()))
+                        } else {
+                            button(text(format!("已安装 v{}", inst.version)).size(11))
+                                .padding([5, 10])
+                                .style(th::btn_secondary(false))
+                        }
+                    } else {
+                        button(text("安装").size(11))
+                            .padding([5, 10])
+                            .style(th::btn_primary)
+                            .on_press(Message::InstallRegistryPlugin((*entry).clone()))
+                    };
+
+                    let mut card_col = column![
+                        row![
+                            column![
+                                row![
+                                    text(&entry.name).size(13).color(th::TEXT_PRIMARY),
+                                    text(format!("v{}", entry.version))
+                                        .size(11)
+                                        .font(th::MONO_FONT)
+                                        .color(th::TEXT_MUTED),
+                                    text(api_client::format_file_size(entry.size))
+                                        .size(11)
+                                        .font(th::MONO_FONT)
+                                        .color(th::TEXT_MUTED),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                                text(&entry.id)
+                                    .size(11)
+                                    .font(th::MONO_FONT)
+                                    .color(th::TEXT_MUTED),
+                            ]
+                            .spacing(2),
+                            container("").width(Length::Fill),
+                            action_btn,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        row![
+                            pill(kind_label, th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                            pill(key_label, key_bg, key_fg),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(6);
+
+                    if let Some(desc) = entry.summary.as_deref().or(entry.description.as_deref()) {
+                        card_col = card_col.push(text(desc).size(11).color(th::TEXT_SECONDARY));
+                    }
+                    if let Some(perms) = &entry.permissions {
+                        if !perms.is_empty() {
+                            let mut p_row =
+                                row![text("权限：").size(11).color(th::TEXT_MUTED)].spacing(5);
+                            for p in perms {
+                                p_row = p_row.push(pill_mono(p, th::BG_INPUT, th::TEXT_SECONDARY));
+                            }
+                            card_col = card_col.push(p_row);
+                        }
+                    }
+
+                    reg_section = reg_section.push(
+                        container(card_col)
+                            .padding(12)
+                            .width(Length::Fill)
+                            .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 8.0)),
+                    );
+                }
+
+                let skipped = total_entries.saturating_sub(candidates.len());
+                if skipped > 0 {
+                    reg_section = reg_section.push(
+                        text(format!(
+                            "另有 {skipped} 条发布记录因旧版本、已撤回或平台/最低版本不匹配而隐藏。"
+                        ))
+                        .size(11)
+                        .color(th::TEXT_MUTED),
+                    );
+                }
+            }
+        } else if !self.plugin_registry_loading && self.plugin_registry_error.is_none() {
+            reg_section = reg_section.push(
+                text("点击「刷新插件库」拉取可用插件列表。")
+                    .size(12)
+                    .color(th::TEXT_MUTED),
+            );
+        }
+
+        list_col = list_col.push(
+            container(reg_section)
+                .padding(16)
+                .width(Length::Fill)
+                .style(th::card_style(th::BORDER_SUBTLE)),
+        );
+
+        // Section 3: Legacy V1 Out-of-Process Host plugins (`rushhush.easytier` etc.)
+        list_col = list_col.push(
+            row![
+                text("内置与 V1 外部进程插件（Out-of-Process Host）")
+                    .size(13)
+                    .color(th::TEXT_PRIMARY),
+                container("").width(Length::Fill),
+                button(text("刷新进程状态").size(11))
+                    .padding([4, 10])
+                    .style(th::btn_secondary(false))
+                    .on_press(Message::RefreshSidecar),
+            ]
+            .align_y(Alignment::Center),
+        );
+
         if self.plugin_snapshots.is_empty() {
             list_col = list_col.push(
-                container(text("未发现任何插件。").size(12).color(th::TEXT_MUTED))
+                container(text("未发现任何 V1 外部进程插件。").size(12).color(th::TEXT_MUTED))
                     .padding(16)
                     .width(Length::Fill)
                     .style(th::card_style(th::BORDER_SUBTLE)),

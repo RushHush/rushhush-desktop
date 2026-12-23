@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 2,
+  "registryName": "RushHush Official Plugins",
+  "updatedAt": "2026-12-23T12:00:00Z",
+  "homepage": "https://rushhush.github.io/rushhush-plugins/",
+  "signingKeys": [],
+  "plugins": [
+    {
+      "id": "community.room-bot",
+      "name": "房间指令机器人",
+      "version": "0.1.0",
+      "apiVersion": 2,
+      "kind": "wasm",
+      "platforms": [
+        "server",
+        "desktop"
+      ],
+      "summary": "在频道内响应聊天指令",
+      "license": "MIT",
+      "permissions": [
+        "message.read",
+        "message.send",
+        "storage.kv",
+        "ui.slots"
+      ],
+      "downloadUrl": "https://rushhush.github.io/rushhush-plugins/plugins/community.room-bot/0.1.0/community.room-bot-0.1.0.rhplugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1,
+      "keyId": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "publishedAt": "2026-12-23T12:00:00Z",
+      "minDesktopVersion": "0.2.0",
+      "minServerVersion": "0.2.0"
+    },
+    {
+      "id": "community.soundboard",
+      "name": "Soundboard 音效台",
+      "version": "0.1.0",
+      "apiVersion": 2,
+      "kind": "web-extension",
+      "platforms": [
+        "desktop"
+      ],
+      "summary": "自定义快捷音效板面板",
+      "permissions": [
+        "voice.state",
+        "channel.read",
+        "storage.kv",
+        "ui.slots"
+      ],
+      "downloadUrl": "plugins/community.soundboard/0.1.0/community.soundboard-0.1.0.rhplugin",
+      "sha256": "c2d73077b733ec0f6faaa0ea736724a0f1e888c98147a71faa63c6ea530c80e2",
+      "size": 48213,
+      "keyId": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "minDesktopVersion": "0.2.0"
+    },
+    {
+      "id": "rushhush.easytier",
+      "name": "EasyTier P2P 与局域网联机",
+      "version": "0.2.0",
+      "apiVersion": 2,
+      "kind": "sidecar",
+      "platforms": [
+        "desktop"
+      ],
+      "targets": [
+        "windows-x86_64",
+        "windows-aarch64",
+        "linux-x86_64",
+        "macos-aarch64",
+        "macos-x86_64"
+      ],
+      "summary": "EasyTier P2P 与局域网联机",
+      "downloadUrl": "https://rushhush.github.io/rushhush-plugins/plugins/rushhush.easytier/0.2.0/rushhush.easytier-0.2.0.rhplugin",
+      "sha256": "0d1e6d9ce8762998fb17af73735dcdaea9f12044479c0d64922d3bd3045245ce",
+      "size": 31457280,
+      "keyId": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "minDesktopVersion": "0.2.0"
+    }
+  ]
+}

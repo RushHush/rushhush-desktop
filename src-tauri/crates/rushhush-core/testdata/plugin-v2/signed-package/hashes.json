@@ -1,0 +1,14 @@
+{
+  "algorithm": "sha256",
+  "files": {
+    "manifest.json": {
+      "sha256": "7ace77a41402608bc3f90bfadcac225be71fb47455db5644603f7eb99b407e06",
+      "size": 719
+    },
+    "plugin.wasm": {
+      "sha256": "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
+      "size": 8
+    }
+  },
+  "schemaVersion": 1
+}
