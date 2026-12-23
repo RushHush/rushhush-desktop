@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E212B" />
+      <stop offset="100%" stop-color="#0D0F15" />
+    </linearGradient>
+
+    
+    <linearGradient id="base-spectrum" x1="15%" y1="15%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#FACC15" />
+      <stop offset="45%" stop-color="#F43F5E" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+    <radialGradient id="glow-gold" cx="24%" cy="28%" r="48%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#FB923C" stop-opacity="0.7" />
+      <stop offset="100%" stop-color="#FB923C" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glow-coral" cx="80%" cy="22%" r="46%">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="55%" stop-color="#C084FC" stop-opacity="0.7" />
+      <stop offset="100%" stop-color="#C084FC" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glow-green" cx="32%" cy="80%" r="46%">
+      <stop offset="0%" stop-color="#22C55E" />
+      <stop offset="55%" stop-color="#14B8A6" stop-opacity="0.75" />
+      <stop offset="100%" stop-color="#14B8A6" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glow-blue" cx="72%" cy="74%" r="45%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.8" />
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0" />
+    </radialGradient>
+
+    
+    <mask id="icon-mask">
+      <g transform="translate(256 248) skewX(-12) translate(-256 -248)">
+        
+        <path d="M 152 172
+             L 360 148
+             Q 380 146 380 166
+             L 380 278
+             Q 380 296 362 298
+             L 228 308
+             L 158 384
+             L 180 334
+             L 150 334
+             L 172 308
+             L 152 308
+             Q 134 308 134 290
+             L 134 190
+             Q 134 174 152 172 Z" stroke="#FFFFFF" stroke-width="20" stroke-linejoin="round" stroke-linecap="round" fill="none" />
+        
+        <rect x="166" y="216" width="14" height="44" rx="4" fill="#FFFFFF" />
+        <rect x="194" y="190" width="14" height="92" rx="4" fill="#FFFFFF" />
+        <rect x="222" y="204" width="14" height="62" rx="4" fill="#FFFFFF" />
+        <rect x="250" y="180" width="14" height="106" rx="4" fill="#FFFFFF" />
+        <rect x="278" y="168" width="14" height="126" rx="4" fill="#FFFFFF" />
+        <rect x="306" y="182" width="14" height="94" rx="4" fill="#FFFFFF" />
+        <rect x="334" y="202" width="14" height="48" rx="4" fill="#FFFFFF" />
+      </g>
+    </mask>
+  </defs>
+
+  
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg-grad)" stroke="#2A2F3F" stroke-width="3" />
+
+  
+  <g mask="url(#icon-mask)">
+    <rect x="0" y="0" width="512" height="512" fill="url(#base-spectrum)" />
+    <rect x="0" y="0" width="512" height="512" fill="url(#glow-gold)" />
+    <rect x="0" y="0" width="512" height="512" fill="url(#glow-coral)" />
+    <rect x="0" y="0" width="512" height="512" fill="url(#glow-green)" />
+    <rect x="0" y="0" width="512" height="512" fill="url(#glow-blue)" />
+  </g>
+</svg>
