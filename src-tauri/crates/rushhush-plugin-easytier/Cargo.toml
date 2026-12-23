@@ -1,0 +1,18 @@
+[package]
+name = "rushhush-plugin-easytier"
+version.workspace = true
+edition.workspace = true
+description = "RushHush V1 OS-IPC sidecar plugin wrapping EasyTier (dual voice / game LAN sessions)."
+
+[[bin]]
+name = "rushhush-plugin-easytier"
+path = "src/main.rs"
+
+[dependencies]
+# The EasyTier sidecar never touches the audio DSP path, so DeepFilterNet3 stays off here.
+rushhush-core = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[build-dependencies]
+embed-resource = { workspace = true }

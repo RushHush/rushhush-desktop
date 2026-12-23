@@ -21,37 +21,37 @@ use iced::window;
 use iced::{Alignment, Element, Font, Length, Padding, Point, Size, Subscription, Task, Theme};
 use tokio::sync::mpsc;
 
-use rushhush_desktop_core::api_client::{
+use rushhush_core::api_client::{
     self, AdminUpdateUserRequest, Attachment, AuthResponse, Channel, ChatMessage,
     CreateChannelRequest, IceServerConfig, JoinChannelResponse, ServerInfo, TokenPair,
     UpdateChannelRequest, User, VoiceMemberState, WsEvent, WsHandle,
 };
-use rushhush_desktop_core::audio_dsp::{NoiseMode, FRAME_SAMPLES};
-use rushhush_desktop_core::audio_quality::{AudioTier, UserBitratePref};
-use rushhush_desktop_core::commands::{
+use rushhush_core::audio_dsp::{NoiseMode, FRAME_SAMPLES};
+use rushhush_core::audio_quality::{AudioTier, UserBitratePref};
+use rushhush_core::commands::{
     resolve_sidecar_binary, AppRuntime, GameLanSettingsInput, MeshTicketInput,
 };
-use rushhush_desktop_core::config_store::{self, AppConfig, SavedServer};
-use rushhush_desktop_core::easytier_config::{
+use rushhush_core::config_store::{self, AppConfig, SavedServer};
+use rushhush_core::easytier_config::{
     load_easytier_config, EasyTierUserConfig, IpAssignMode, SUPPORTED_COMPRESSIONS,
     SUPPORTED_ENCRYPTION_ALGORITHMS, SUPPORTED_LOG_LEVELS, SUPPORTED_PROTOCOLS,
 };
-use rushhush_desktop_core::native_audio::{
+use rushhush_core::native_audio::{
     AudioCue, NativeAudioConfig, NativeAudioDeviceInfo, NativeAudioMetrics,
 };
-use rushhush_desktop_core::overlay::{self, OverlayAnchor};
-use rushhush_desktop_core::p2p_bridge::{P2PBridgeConfig, P2PBridgeHandle, P2PBridgeStatus};
-use rushhush_desktop_core::plugin_host::{
+use rushhush_core::overlay::{self, OverlayAnchor};
+use rushhush_core::p2p_bridge::{P2PBridgeConfig, P2PBridgeHandle, P2PBridgeStatus};
+use rushhush_core::plugin_host::{
     EasyTierPluginStatus, HostEvent, PluginHost, PluginRuntimeState, PluginStatusSnapshot,
     CAP_MESH_EASYTIER, EASYTIER_PLUGIN_ID,
 };
-use rushhush_desktop_core::plugin_manifest::PluginSource;
-use rushhush_desktop_core::plugin_ui::{
+use rushhush_core::plugin_manifest::PluginSource;
+use rushhush_core::plugin_ui::{
     PluginSlot, PluginUiDrafts, UiButtonStyle, UiNode, UiTone,
 };
-use rushhush_desktop_core::ptt;
-use rushhush_desktop_core::sfu_client::SfuClientHandle;
-use rushhush_desktop_core::sidecar::PortForward;
+use rushhush_core::ptt;
+use rushhush_core::sfu_client::SfuClientHandle;
+use rushhush_core::sidecar::PortForward;
 use ui_theme as th;
 
 const APP_ICON_RGBA: &[u8] = include_bytes!("../icons/icon_64.rgba");
@@ -4270,7 +4270,7 @@ impl RushHushApp {
                 let base_cfg = if let Some(t) = &self.game_ticket {
                     AppRuntime::build_launch_config(t, true)
                 } else {
-                    rushhush_desktop_core::sidecar::MeshLaunchConfig {
+                    rushhush_core::sidecar::MeshLaunchConfig {
                         network_name: "<当前频道隔离网>".to_string(),
                         network_secret: "hidden-secret".to_string(),
                         virtual_ipv4: "10.144.20.x/24".to_string(),

@@ -1,0 +1,31 @@
+[package]
+name = "rushhush-core"
+version.workspace = true
+edition.workspace = true
+description = "RushHush desktop core: cpal audio I/O, DeepFilterNet3/RNNoise DSP, Opus, WebRTC SFU client, P2P bridge, REST/WS signaling, sidecar + plugin host (manifest / IPC / UiSpec). UI-framework agnostic, zero WebView."
+
+[lib]
+name = "rushhush_core"
+path = "src/lib.rs"
+
+[features]
+default = ["deepfilternet"]
+deepfilternet = ["dep:deep-filter-rt", "dep:ndarray"]
+
+[dependencies]
+bytes = { workspace = true }
+cpal = { workspace = true }
+deep-filter-rt = { workspace = true, optional = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+mousiki = { workspace = true }
+ndarray = { workspace = true, optional = true }
+nnnoiseless = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+webrtc = { workspace = true }

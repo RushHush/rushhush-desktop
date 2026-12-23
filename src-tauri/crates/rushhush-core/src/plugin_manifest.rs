@@ -283,7 +283,7 @@ pub fn builtin_easytier_descriptor() -> PluginDescriptor {
 
 /// Discovers plugins in priority order:
 /// 1. User dir (`%APPDATA%\RushHush\plugins` or `$XDG_CONFIG_HOME/rushhush/plugins`)
-/// 2. Bundled dir (`<exe_dir>/plugins`), dev `<CARGO_MANIFEST_DIR>/plugins`, and sibling `rushhush-plugin-easytier(.exe)`
+/// 2. Bundled dir (`<exe_dir>/plugins`), dev `<workspace_root>/plugins` (`src-tauri/plugins`), and sibling `rushhush-plugin-easytier(.exe)`
 /// 3. Builtin fallback for `rushhush.easytier` when no external binary is found.
 pub fn discover_plugins() -> Vec<PluginDescriptor> {
     let mut found = Vec::new();
@@ -298,7 +298,7 @@ pub fn discover_plugins() -> Vec<PluginDescriptor> {
     }
 
     // 2b. Dev manifest directory.
-    let dev_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins");
+    let dev_plugins = crate::dev_asset_root().join("plugins");
     scan_plugins_root(&dev_plugins, PluginSource::BundledDir, &mut found, &mut seen);
 
     // 2c. Sibling binary probe for rushhush-plugin-easytier(.exe).
