@@ -1862,11 +1862,22 @@ fn check_manifest_semantics(
             .entrypoint
             .clone()
             .ok_or_else(|| PluginError::new(PluginErrorCode::PluginManifestInvalid, "missing wasm entrypoint"))?,
-        PluginKind::WebExtension => nm
-            .ui
-            .entry
-            .clone()
-            .ok_or_else(|| PluginError::new(PluginErrorCode::PluginManifestInvalid, "missing web-extension ui.entry"))?,
+        PluginKind::WebExtension => {
+            for perm in &nm.permissions {
+                if matches!(perm.as_str(), "ipc.control" | "net.local_loopback") {
+                    return Err(PluginError::new(
+                        PluginErrorCode::PluginManifestInvalid,
+                        format!("permission {perm:?} is forbidden for kind=web-extension"),
+                    ));
+                }
+            }
+            nm.ui.entry.clone().ok_or_else(|| {
+                PluginError::new(
+                    PluginErrorCode::PluginManifestInvalid,
+                    "missing web-extension ui.entry",
+                )
+            })?
+        }
         PluginKind::Sidecar => {
             let target = opts.target.as_deref().ok_or_else(|| {
                 PluginError::new(

@@ -1,0 +1,6 @@
+{
+  "rhb": 1,
+  "type": "notify",
+  "id": "x",
+  "method": "host.getContext"
+}

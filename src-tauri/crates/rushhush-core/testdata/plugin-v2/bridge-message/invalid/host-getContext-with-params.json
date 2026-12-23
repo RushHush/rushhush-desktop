@@ -1,0 +1,9 @@
+{
+  "rhb": 1,
+  "type": "request",
+  "id": "req-1",
+  "method": "host.getContext",
+  "params": {
+    "verbose": true
+  }
+}

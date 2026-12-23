@@ -1,0 +1,10 @@
+{
+  "rhb": 1,
+  "type": "request",
+  "id": "req-1",
+  "method": "message.send",
+  "params": {
+    "content": "hi",
+    "channelId": "ch_other"
+  }
+}

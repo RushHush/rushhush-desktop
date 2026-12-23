@@ -1,0 +1,9 @@
+{
+  "rhb": 1,
+  "type": "event",
+  "event": "bridge.closing",
+  "seq": 99,
+  "data": {
+    "reason": "room_plugin_removed"
+  }
+}

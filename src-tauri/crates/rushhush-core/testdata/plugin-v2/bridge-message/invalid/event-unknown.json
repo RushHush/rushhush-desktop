@@ -1,0 +1,9 @@
+{
+  "rhb": 1,
+  "type": "event",
+  "event": "voice.audioFrame",
+  "seq": 1,
+  "data": {
+    "pcm": "AAAA"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "rhb": 1,
+  "type": "request",
+  "id": "req-1",
+  "method": "message.send",
+  "params": {
+    "content": "Now playing: track 3"
+  },
+  "timeoutMs": 5000
+}

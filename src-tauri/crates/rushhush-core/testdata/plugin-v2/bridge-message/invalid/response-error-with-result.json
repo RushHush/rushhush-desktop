@@ -1,0 +1,11 @@
+{
+  "rhb": 1,
+  "type": "response",
+  "id": "r",
+  "ok": false,
+  "result": {},
+  "error": {
+    "code": "PLUGIN_BRIDGE_HOST_ERROR",
+    "message": "x"
+  }
+}

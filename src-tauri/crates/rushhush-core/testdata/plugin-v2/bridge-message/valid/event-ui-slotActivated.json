@@ -1,0 +1,13 @@
+{
+  "rhb": 1,
+  "type": "event",
+  "event": "ui.slotActivated",
+  "seq": 5,
+  "data": {
+    "slot": "MemberContextMenu",
+    "context": {
+      "channelId": "ch_01J0000000000000000000000C",
+      "userId": "u_01J0000000000000000000000A"
+    }
+  }
+}

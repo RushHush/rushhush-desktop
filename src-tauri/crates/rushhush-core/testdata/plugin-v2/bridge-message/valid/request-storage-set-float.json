@@ -1,0 +1,13 @@
+{
+  "rhb": 1,
+  "type": "request",
+  "id": "req-float-1",
+  "method": "storage.set",
+  "params": {
+    "key": "audio:gain",
+    "value": {
+      "gain": 0.75,
+      "muted": false
+    }
+  }
+}

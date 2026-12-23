@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod ui_theme;
+mod web_ext_window;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -41,6 +42,10 @@ use rushhush_core::native_audio::{
 };
 use rushhush_core::overlay::{self, OverlayAnchor};
 use rushhush_core::p2p_bridge::{P2PBridgeConfig, P2PBridgeHandle, P2PBridgeStatus};
+use rushhush_core::plugin_bridge::{
+    BridgeEventKind, ChannelSummary, ClosingReason, LaunchSource, MessageSummary, PluginKvStore,
+    VoiceState,
+};
 use rushhush_core::plugin_host::{
     EasyTierPluginStatus, HostEvent, PluginHost, PluginRuntimeState, PluginStatusSnapshot,
     CAP_MESH_EASYTIER, EASYTIER_PLUGIN_ID,
@@ -48,7 +53,8 @@ use rushhush_core::plugin_host::{
 use rushhush_core::plugin_manifest::{current_platform_key, PluginSource};
 use rushhush_core::plugin_package::{
     InstalledPackageRecord, PluginError, PluginErrorCode, PluginKind, PluginPackageManager,
-    PluginPlatform, SemVer, SignatureStatus, VerifyOptions, MAX_PACKAGE_BYTES,
+    PluginPlatform, SemVer, SignatureStatus, VerifiedInstalledPackage, VerifyOptions,
+    MAX_PACKAGE_BYTES,
 };
 use rushhush_core::plugin_registry::{
     self, FetchIndexOutcome, RegistryCache, RegistryIndex, RegistryPluginEntry,
@@ -63,6 +69,9 @@ use rushhush_core::ptt;
 use rushhush_core::sfu_client::SfuClientHandle;
 use rushhush_core::sidecar::PortForward;
 use ui_theme as th;
+use web_ext_window::{
+    HostBridgeSnapshot, OpenWebExtRequest, WebExtHostNotice, WebExtWindowManager,
+};
 
 const APP_ICON_RGBA: &[u8] = include_bytes!("../icons/icon_64.rgba");
 const APP_ICON_DIM: u32 = 64;
@@ -301,6 +310,10 @@ struct RushHushApp {
     plugin_local_installing: bool,
     plugin_v2_notice: Option<(bool, String)>,
     trust_key_prompt: Option<TrustKeyPromptState>,
+    web_ext_mgr: WebExtWindowManager,
+    open_web_ext_ids: HashSet<String>,
+    web_ext_last_voice_push: Instant,
+    web_ext_last_voice_state: Option<VoiceState>,
     easytier_status: EasyTierPluginStatus,
     last_has_mesh_easytier: bool,
     show_voice_logs: bool,
@@ -721,6 +734,15 @@ enum Message {
     EtConfigSaved(Result<(EasyTierUserConfig, Vec<String>), String>),
     EtResetConfig,
     EtConfigResetDone(Result<EasyTierUserConfig, String>),
+
+    // WebExtension sandboxed child windows (desktop#7)
+    OpenWebExtPlugin(String),
+    WebExtPackageVerified(
+        String,
+        Result<VerifiedInstalledPackage, PluginError>,
+        Option<tokio::runtime::Handle>,
+    ),
+    CloseWebExtPlugin(String),
 }
 
 impl RushHushApp {
@@ -873,6 +895,10 @@ impl RushHushApp {
             plugin_local_installing: false,
             plugin_v2_notice: None,
             trust_key_prompt: None,
+            web_ext_mgr: WebExtWindowManager::new(PluginKvStore::default_user()),
+            open_web_ext_ids: HashSet::new(),
+            web_ext_last_voice_push: Instant::now() - Duration::from_secs(1),
+            web_ext_last_voice_state: None,
             easytier_status,
             last_has_mesh_easytier,
             show_voice_logs: false,
@@ -1110,6 +1136,85 @@ impl RushHushApp {
             self.config.last_display_name = u.display_name.clone();
         }
         let _ = config_store::save_config(&self.config);
+    }
+
+    fn current_bridge_voice_state(&self) -> VoiceState {
+        let members = self
+            .joined_voice_id
+            .as_deref()
+            .and_then(|cid| self.voice_states.get(cid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        VoiceState::from_desktop_state(
+            self.joined_voice_id.as_deref(),
+            &self.active_transport,
+            self.user.as_ref().map(|u| u.id.as_str()),
+            members,
+            &self.speaking_user_ids,
+        )
+    }
+
+    fn sync_web_ext_host_snapshot(&mut self) {
+        let voice_state = self.current_bridge_voice_state();
+        let channels: Vec<ChannelSummary> = self.channels.iter().map(ChannelSummary::from).collect();
+        self.web_ext_mgr.update_host_snapshot(HostBridgeSnapshot {
+            server_url: self.server_url.clone(),
+            access_token: self.access_token.clone(),
+            ws_connected: self.ws_connected,
+            self_user_id: self.user.as_ref().map(|u| u.id.clone()),
+            active_channel_id: self.active_channel_id.clone(),
+            joined_voice_channel_id: self.joined_voice_id.clone(),
+            active_transport: self.active_transport.clone(),
+            channels,
+            voice_state,
+        });
+    }
+
+    fn poll_web_ext_windows(&mut self) {
+        if self.open_web_ext_ids.is_empty() {
+            return;
+        }
+        self.sync_web_ext_host_snapshot();
+        if self.web_ext_last_voice_push.elapsed() >= Duration::from_millis(250) {
+            let now_voice = self.current_bridge_voice_state();
+            if self.web_ext_last_voice_state.as_ref() != Some(&now_voice) {
+                self.web_ext_mgr.broadcast_event(
+                    BridgeEventKind::VoiceStateChanged,
+                    now_voice.to_wire_value(),
+                    None,
+                );
+                self.web_ext_last_voice_state = Some(now_voice);
+                self.web_ext_last_voice_push = Instant::now();
+            }
+        }
+        for notice in self.web_ext_mgr.drain_notices() {
+            match notice {
+                WebExtHostNotice::Toast {
+                    plugin_name,
+                    message,
+                    ..
+                } => {
+                    // Spec §4.7: always prefix plugin name; plain text only.
+                    self.notice = Some(format!("[插件 {plugin_name}] {message}"));
+                }
+                WebExtHostNotice::SlotUpdated { .. } => {}
+                WebExtHostNotice::WindowClosed {
+                    plugin_id,
+                    security_violation,
+                    ..
+                } => {
+                    self.open_web_ext_ids.remove(&plugin_id);
+                    if let Some(detail) = security_violation {
+                        self.plugin_v2_notice = Some((
+                            true,
+                            format!("插件 {plugin_id} 触发安全策略已强制关闭：{detail}"),
+                        ));
+                    }
+                }
+            }
+        }
+        let alive: HashSet<String> = self.web_ext_mgr.open_plugin_ids().into_iter().collect();
+        self.open_web_ext_ids.retain(|id| alive.contains(id));
     }
 
     fn refresh_easytier_task(&self) -> Task<Message> {
@@ -2897,6 +3002,8 @@ impl RushHushApp {
                     self.persist_config();
                     let _ = self.teardown_voice_media();
                     let _ = self.runtime.native_audio_stop();
+                    self.web_ext_mgr.close_all(ClosingReason::HostShutdown);
+                    self.open_web_ext_ids.clear();
                     self.plugin_host.stop_all();
                     iced::exit()
                 }
@@ -2922,6 +3029,8 @@ impl RushHushApp {
                 self.persist_config();
                 let _ = self.teardown_voice_media();
                 let _ = self.runtime.native_audio_stop();
+                self.web_ext_mgr.close_all(ClosingReason::HostShutdown);
+                self.open_web_ext_ids.clear();
                 self.plugin_host.stop_all();
                 iced::exit()
             }
@@ -3196,6 +3305,14 @@ impl RushHushApp {
                                         "createdAt": message.created_at,
                                     }),
                                 );
+                                if !self.open_web_ext_ids.is_empty() {
+                                    let summary = MessageSummary::from(&message);
+                                    self.web_ext_mgr.broadcast_event(
+                                        BridgeEventKind::MessageCreated,
+                                        serde_json::json!({ "message": summary }),
+                                        Some(message.channel_id.as_str()),
+                                    );
+                                }
                                 let thumb_tasks = self.enqueue_thumb_fetches(std::slice::from_ref(&message));
                                 tick_tasks.extend(thumb_tasks);
                                 let list = self
@@ -3211,6 +3328,18 @@ impl RushHushApp {
                                 speaker_ids,
                             } => {
                                 if self.joined_voice_id.as_deref() == Some(channel_id.as_str()) {
+                                    if !self.open_web_ext_ids.is_empty()
+                                        && self.speaking_user_ids != speaker_ids
+                                    {
+                                        self.web_ext_mgr.broadcast_event(
+                                            BridgeEventKind::VoiceSpeakingChanged,
+                                            serde_json::json!({
+                                                "channelId": channel_id,
+                                                "speakerIds": speaker_ids,
+                                            }),
+                                            None,
+                                        );
+                                    }
                                     self.speaking_user_ids = speaker_ids;
                                 }
                             }
@@ -3364,11 +3493,13 @@ impl RushHushApp {
                         }
                     }
                     overlay_hotkey_tasks.push(self.sync_overlay_window());
+                    self.poll_web_ext_windows();
                     tick_tasks.extend(overlay_hotkey_tasks);
                     if !tick_tasks.is_empty() {
                         return Task::batch(tick_tasks);
                     }
                 } else {
+                    self.poll_web_ext_windows();
                     let mut combined = host_tasks;
                     combined.append(&mut overlay_hotkey_tasks);
                     if self.overlay_window_id.is_some() || self.overlay_should_show() {
@@ -3449,6 +3580,8 @@ impl RushHushApp {
                     None
                 };
                 let _ = self.teardown_voice_media();
+                self.web_ext_mgr.close_all(ClosingReason::ServerDisconnected);
+                self.open_web_ext_ids.clear();
                 let stop_all_task = self.stop_all_easytier_task();
                 self.ws = None;
                 self.ws_connected = false;
@@ -3722,6 +3855,8 @@ impl RushHushApp {
                     None
                 };
                 let _ = self.teardown_voice_media();
+                self.web_ext_mgr.close_all(ClosingReason::ServerDisconnected);
+                self.open_web_ext_ids.clear();
                 let stop_all_task = self.stop_all_easytier_task();
                 self.ws = None;
                 self.ws_connected = false;
@@ -4883,6 +5018,11 @@ impl RushHushApp {
                 self.installed_v2_plugins = self.plugin_pkg_mgr.list_installed();
                 match result {
                     Ok(rec) => {
+                        if rec.kind == PluginKind::WebExtension && self.open_web_ext_ids.remove(&rec.id)
+                        {
+                            self.web_ext_mgr
+                                .close_plugin(&rec.id, ClosingReason::PluginUpdated);
+                        }
                         let status_cn = match rec.signature_status {
                             SignatureStatus::Verified => "已验签",
                             SignatureStatus::Untrusted => "未受信签名 · 开发者模式",
@@ -4955,6 +5095,13 @@ impl RushHushApp {
                 Task::none()
             }
             Message::UninstallV2Plugin(plugin_id) => {
+                if self.open_web_ext_ids.remove(&plugin_id) {
+                    self.web_ext_mgr
+                        .close_plugin(&plugin_id, ClosingReason::PluginDisabled);
+                }
+                self.web_ext_mgr
+                    .kv_store()
+                    .delete_plugin_all_namespaces(&plugin_id);
                 self.plugin_busy_ids.insert(plugin_id.clone());
                 self.plugin_ui_drafts.clear_plugin(&plugin_id);
                 let host = self.plugin_host.clone();
@@ -5062,6 +5209,93 @@ impl RushHushApp {
                             Some((true, format!("{plugin_id} 复验失败: {err}")));
                     }
                 }
+                Task::none()
+            }
+            Message::OpenWebExtPlugin(plugin_id) => {
+                if self.open_web_ext_ids.contains(&plugin_id) {
+                    return Task::none();
+                }
+                let rec = self
+                    .installed_v2_plugins
+                    .iter()
+                    .find(|r| r.id == plugin_id)
+                    .cloned();
+                let index_revoked = self
+                    .plugin_registry_index
+                    .as_ref()
+                    .map(|i| i.revoked_key_ids())
+                    .unwrap_or_default();
+                let origin_srv = rec.as_ref().and_then(|r| r.server_url.as_deref());
+                let ks = self
+                    .plugin_trust_store
+                    .effective_keyset_for_installed(origin_srv, &index_revoked);
+                let opts = VerifyOptions::desktop_default(
+                    ks.trusted_keys,
+                    ks.revoked_keys,
+                    self.plugin_developer_mode,
+                );
+                let pkg_mgr = self.plugin_pkg_mgr.clone();
+                let id_for_task = plugin_id.clone();
+                self.plugin_busy_ids.insert(plugin_id.clone());
+                Task::perform(
+                    async move {
+                        let handle = tokio::runtime::Handle::try_current().ok();
+                        let res = tokio::task::spawn_blocking(move || {
+                            pkg_mgr.load_verified_package(&id_for_task, &opts)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(PluginError::new(
+                                PluginErrorCode::PluginPackageInvalid,
+                                format!("load_verified_package worker panicked: {e}"),
+                            ))
+                        });
+                        (plugin_id, res, handle)
+                    },
+                    |(id, res, handle)| Message::WebExtPackageVerified(id, res, handle),
+                )
+            }
+            Message::WebExtPackageVerified(plugin_id, res, handle) => {
+                self.plugin_busy_ids.remove(&plugin_id);
+                if let Some(h) = handle {
+                    self.web_ext_mgr.set_tokio_handle(h);
+                }
+                match res {
+                    Ok(verified) => {
+                        self.sync_web_ext_host_snapshot();
+                        let granted_permissions = verified.manifest.permissions.clone();
+                        match self.web_ext_mgr.open_plugin(OpenWebExtRequest {
+                            package: verified,
+                            granted_permissions,
+                            launch_source: LaunchSource::User,
+                            launch_slot: None,
+                            fixed_channel_id: None,
+                            dev_mode: self.plugin_developer_mode,
+                            locale: "zh-CN".to_string(),
+                        }) {
+                            Ok(()) => {
+                                self.open_web_ext_ids.insert(plugin_id.clone());
+                                self.plugin_v2_notice =
+                                    Some((false, format!("已打开插件窗口：{plugin_id}")));
+                            }
+                            Err(err) => {
+                                self.plugin_v2_notice =
+                                    Some((true, format!("无法打开插件窗口 {plugin_id}: {err}")));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.plugin_v2_notice =
+                            Some((true, format!("{plugin_id} 加载期复验失败，已拒绝打开: {err}")));
+                    }
+                }
+                Task::none()
+            }
+            Message::CloseWebExtPlugin(plugin_id) => {
+                self.open_web_ext_ids.remove(&plugin_id);
+                self.web_ext_mgr
+                    .close_plugin(&plugin_id, ClosingReason::UserClosed);
+                self.plugin_v2_notice = Some((false, format!("已关闭插件窗口：{plugin_id}")));
                 Task::none()
             }
             Message::PickLocalRhplugin => Task::perform(
@@ -12148,6 +12382,36 @@ impl RushHushApp {
                             }),
                     );
                 }
+                if rec.kind == PluginKind::WebExtension {
+                    let is_win_open = self.open_web_ext_ids.contains(&rec.id);
+                    actions = actions.push(
+                        button(
+                            text(if busy {
+                                "校验中..."
+                            } else if is_win_open {
+                                "关闭窗口"
+                            } else {
+                                "打开窗口"
+                            })
+                            .size(11),
+                        )
+                        .padding([5, 10])
+                        .style(move |t, s| {
+                            if is_win_open {
+                                th::btn_secondary(true)(t, s)
+                            } else {
+                                th::btn_primary(t, s)
+                            }
+                        })
+                        .on_press_maybe(if busy {
+                            None
+                        } else if is_win_open {
+                            Some(Message::CloseWebExtPlugin(rec.id.clone()))
+                        } else {
+                            Some(Message::OpenWebExtPlugin(rec.id.clone()))
+                        }),
+                    );
+                }
                 if let Some(upd) = update_candidate {
                     actions = actions.push(
                         button(
@@ -13395,6 +13659,11 @@ fn load_device_choices(runtime: &AppRuntime) -> (Vec<DeviceChoice>, Vec<DeviceCh
 }
 
 pub fn main() -> iced::Result {
+    // Self-reexec isolated WebView child window mode (exits cleanly without
+    // initializing iced or any audio subsystem).
+    if let Some(code) = web_ext_window::maybe_run_child_process() {
+        std::process::exit(code);
+    }
     iced::daemon(RushHushApp::boot, RushHushApp::update, RushHushApp::view)
         .title(RushHushApp::title)
         .theme(RushHushApp::theme)

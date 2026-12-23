@@ -1,0 +1,13 @@
+{
+  "rhb": 1,
+  "type": "event",
+  "event": "voice.stateChanged",
+  "seq": 13,
+  "data": {
+    "inVoice": false,
+    "channelId": null,
+    "activeTransport": null,
+    "self": null,
+    "members": []
+  }
+}

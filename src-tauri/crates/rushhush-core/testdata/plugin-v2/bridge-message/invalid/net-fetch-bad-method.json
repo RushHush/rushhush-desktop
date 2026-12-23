@@ -1,0 +1,10 @@
+{
+  "rhb": 1,
+  "type": "request",
+  "id": "req-1",
+  "method": "net.fetch",
+  "params": {
+    "url": "https://api.example.com/",
+    "method": "CONNECT"
+  }
+}
