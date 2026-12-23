@@ -12075,7 +12075,15 @@ impl RushHushApp {
                     PluginKind::WebExtension => "WebExtension",
                     PluginKind::Sidecar => "Sidecar",
                 };
-                let (sig_label, sig_bg, sig_fg) = match rec.signature_status {
+                let live_snap = if rec.kind == PluginKind::Wasm {
+                    self.plugin_snapshots.iter().find(|s| s.id == rec.id)
+                } else {
+                    None
+                };
+                let effective_sig_status = live_snap
+                    .and_then(|s| s.signature_status)
+                    .unwrap_or(rec.signature_status);
+                let (sig_label, sig_bg, sig_fg) = match effective_sig_status {
                     SignatureStatus::Verified => ("已验签", th::STATUS_P2P_SOFT, th::STATUS_P2P),
                     SignatureStatus::Untrusted if self.plugin_developer_mode => (
                         "⚠ 未受信签名 · 开发者模式",
@@ -12107,11 +12115,6 @@ impl RushHushApp {
                         )
                 });
 
-                let live_snap = if rec.kind == PluginKind::Wasm {
-                    self.plugin_snapshots.iter().find(|s| s.id == rec.id)
-                } else {
-                    None
-                };
                 let is_enabled = live_snap
                     .map(|s| s.enabled)
                     .unwrap_or_else(|| !self.disabled_plugins.contains(&rec.id));
@@ -12301,7 +12304,7 @@ impl RushHushApp {
                     }
                 }
 
-                let border = if rec.signature_status.is_dev_warning() {
+                let border = if effective_sig_status.is_dev_warning() {
                     th::STATUS_DANGER
                 } else {
                     th::BORDER_SUBTLE

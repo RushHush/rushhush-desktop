@@ -1115,7 +1115,7 @@ impl PluginHost {
 
         let mut st = self.core().state.lock().unwrap();
         let mut to_invalidate: Vec<(String, String)> = Vec::new();
-        for (id, entry) in &st.plugins {
+        for (id, entry) in st.plugins.iter_mut() {
             if !matches!(
                 entry.state,
                 PluginRuntimeState::Running | PluginRuntimeState::Starting
@@ -1127,13 +1127,13 @@ impl PluginHost {
                 active_signature_status,
                 active_key_id,
                 ..
-            } = &entry.backend
+            } = &mut entry.backend
             else {
                 continue;
             };
             let ks = trust_store
                 .effective_keyset_for_installed(record.server_url.as_deref(), &index_revoked);
-            if let Some(kid) = active_key_id {
+            if let Some(kid) = active_key_id.as_deref() {
                 if ks.revoked_keys.contains(kid) {
                     to_invalidate.push((
                         id.clone(),
@@ -1141,26 +1141,28 @@ impl PluginHost {
                     ));
                     continue;
                 }
-            }
-            if !dev_mode {
-                if *active_signature_status != SignatureStatus::Verified {
-                    to_invalidate.push((
-                        id.clone(),
-                        "developer mode disabled: unsigned or untrusted Wasm plugin stopped"
-                            .to_string(),
-                    ));
-                    continue;
-                }
-                if let Some(kid) = active_key_id {
-                    if !ks.trusted_keys.contains_key(kid) {
+                let still_trusted = ks.trusted_keys.contains_key(kid);
+                if !still_trusted {
+                    if *active_signature_status == SignatureStatus::Verified {
+                        *active_signature_status = SignatureStatus::Untrusted;
+                    }
+                    if !dev_mode {
                         to_invalidate.push((
                             id.clone(),
                             format!(
                                 "PLUGIN_SIGNATURE_UNTRUSTED_KEY: signing key {kid} is no longer trusted"
                             ),
                         ));
+                        continue;
                     }
                 }
+            }
+            if !dev_mode && *active_signature_status != SignatureStatus::Verified {
+                to_invalidate.push((
+                    id.clone(),
+                    "developer mode disabled: unsigned or untrusted Wasm plugin stopped"
+                        .to_string(),
+                ));
             }
         }
 
@@ -1216,13 +1218,13 @@ impl PluginHost {
             .map(|r| (r.id.clone(), r))
             .collect();
 
-        let mut removed_joins: Vec<JoinHandle<()>> = Vec::new();
         let mut to_restart: Vec<String> = Vec::new();
         {
             let mut st = self.core().state.lock().unwrap();
             let mut changed = false;
 
             // Remove V2 Wasm entries that were uninstalled from disk.
+            // Signal epoch-interrupt + channel close without blocking the caller (may be UI thread).
             let stale_ids: Vec<String> = st
                 .plugins
                 .iter()
@@ -1241,11 +1243,9 @@ impl PluginHost {
                     } = &mut entry.backend
                     {
                         if let Some(h) = running.take() {
-                            if let Some(j) = h.signal_stop() {
-                                removed_joins.push(j);
-                            }
+                            let _ = h.signal_stop();
                         }
-                        removed_joins.extend(prev_joins.drain(..));
+                        prev_joins.clear();
                     }
                     st.emit_cleared_slots(&id, cleared);
                 }
@@ -1310,9 +1310,6 @@ impl PluginHost {
             }
         }
 
-        for j in removed_joins {
-            let _ = j.join();
-        }
         for id in to_restart {
             self.core().start_plugin_by_id(&id);
         }

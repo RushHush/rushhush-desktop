@@ -1185,6 +1185,13 @@ fn ui_action_falls_back_to_rh_on_event_and_key_revocation_overrides_dev_mode() {
     assert!(ev_json.contains("\"type\":\"ui.action\""));
     assert!(ev_json.contains("\"controlId\":\"b1\""));
 
+    // Unconfirming server key under dev_mode=true downgrades live status from Verified -> Untrusted
+    assert!(trust.unconfirm_server_key(srv, &signer.key_id));
+    host.set_v2_security_context(trust.clone(), BTreeSet::new(), true);
+    let downgraded = host.plugin_snapshot("community.ev-ui").unwrap();
+    assert_eq!(downgraded.state, PluginRuntimeState::Running);
+    assert_eq!(downgraded.signature_status, Some(SignatureStatus::Untrusted));
+
     // Revoke signer's key -> even with dev_mode=true, running plugin is immediately stopped & rejected!
     trust.revoke_key(&signer.key_id).unwrap();
     host.set_v2_security_context(trust, BTreeSet::new(), true);

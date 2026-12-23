@@ -108,6 +108,10 @@ pub const KV_MAX_KEY_BYTES: usize = 256;
 pub const KV_MAX_VALUE_BYTES: usize = 64 * 1024;
 pub const KV_MAX_KEYS: usize = 1024;
 pub const KV_MAX_TOTAL_BYTES: usize = 1024 * 1024;
+/// Upper bound on persisted `kv.json` file size (1 MiB binary ~ 1.33 MiB base64 + JSON overhead).
+pub const KV_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Upper bound on raw `.wasm` module bytes before Cranelift compilation.
+pub const MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
 
 const WASM_PAGE_BYTES: u64 = 65_536;
 const MAX_TABLE_ELEMENTS: usize = 10_000;
@@ -307,8 +311,8 @@ impl PluginKvStore {
             total_bytes: 0,
             dirty: false,
         };
-        let raw = match fs::read(&store.path) {
-            Ok(b) => b,
+        let file = match File::open(&store.path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
             Err(e) => {
                 return Err(WasmError::KvError(format!(
@@ -317,17 +321,52 @@ impl PluginKvStore {
                 )))
             }
         };
+        let mut raw = Vec::new();
+        file.take(KV_MAX_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| {
+                WasmError::KvError(format!("failed to read '{}': {e}", store.path.display()))
+            })?;
+        if raw.len() as u64 > KV_MAX_FILE_BYTES {
+            return Err(WasmError::KvError(format!(
+                "kv file '{}' exceeds {KV_MAX_FILE_BYTES} bytes",
+                store.path.display()
+            )));
+        }
         let encoded: BTreeMap<String, String> = serde_json::from_slice(&raw).map_err(|e| {
             WasmError::KvError(format!("failed to parse '{}': {e}", store.path.display()))
         })?;
+        if encoded.len() > KV_MAX_KEYS {
+            return Err(WasmError::KvError(format!(
+                "kv file '{}' exceeds {KV_MAX_KEYS} keys",
+                store.path.display()
+            )));
+        }
         for (k, v_b64) in encoded {
+            if k.is_empty() || k.len() > KV_MAX_KEY_BYTES {
+                return Err(WasmError::KvError(format!(
+                    "invalid key length in '{}'",
+                    store.path.display()
+                )));
+            }
             let v = BASE64_STD.decode(&v_b64).map_err(|e| {
                 WasmError::KvError(format!(
                     "invalid base64 value for key {k:?} in '{}': {e}",
                     store.path.display()
                 ))
             })?;
+            if v.len() > KV_MAX_VALUE_BYTES {
+                return Err(WasmError::KvError(format!(
+                    "value for key {k:?} exceeds {KV_MAX_VALUE_BYTES} bytes"
+                )));
+            }
             store.total_bytes = store.total_bytes.saturating_add(k.len() + v.len());
+            if store.total_bytes > KV_MAX_TOTAL_BYTES {
+                return Err(WasmError::KvError(format!(
+                    "kv file '{}' exceeds {KV_MAX_TOTAL_BYTES} total bytes",
+                    store.path.display()
+                )));
+            }
             store.data.insert(k, v);
         }
         Ok(store)
@@ -1209,6 +1248,14 @@ impl WasmPluginInstance {
             }
         }
 
+        if wasm_bytes.len() > MAX_WASM_MODULE_BYTES {
+            return Err(WasmError::ModuleInvalid(format!(
+                "wasm module size {} bytes exceeds cap {} bytes",
+                wasm_bytes.len(),
+                MAX_WASM_MODULE_BYTES
+            )));
+        }
+
         let memory_limit_mib = limits.effective_memory_mib(&manifest);
         let max_memory_bytes = (memory_limit_mib as usize) * 1024 * 1024;
         let max_memory_pages = (memory_limit_mib as u64) * (1024 * 1024 / WASM_PAGE_BYTES);
@@ -1556,17 +1603,25 @@ impl WasmPluginInstance {
 
     /// Best-effort graceful shutdown hook (`rh_shutdown`) with tight fuel cap, then flushes KV.
     pub fn shutdown_best_effort(&mut self) {
+        let mut shutdown_ok = true;
         if let Some(shutdown_fn) = self.rh_shutdown.clone() {
             let small_fuel = (MIN_FUEL_PER_CALL * 100).min(self.fuel_limit);
+            self.store.data_mut().reset_call_state();
             if self.store.set_fuel(small_fuel).is_ok() {
                 self.store.set_epoch_deadline(1);
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    let _ = shutdown_fn.call(&mut self.store, ());
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    shutdown_fn.call(&mut self.store, ())
                 }));
+                shutdown_ok = matches!(res, Ok(Ok(())));
+            } else {
+                shutdown_ok = false;
             }
+            self.store.data_mut().discard_pending_effects();
         }
-        if let Some(kv) = self.store.data_mut().kv.as_mut() {
-            let _ = kv.flush();
+        if shutdown_ok {
+            if let Some(kv) = self.store.data_mut().kv.as_mut() {
+                let _ = kv.flush();
+            }
         }
     }
 }
