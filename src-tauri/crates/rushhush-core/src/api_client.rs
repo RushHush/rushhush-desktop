@@ -68,6 +68,34 @@ pub struct AuthResponse {
     pub tokens: TokenPair,
 }
 
+/// Only `kind: "web-extension"` plugins are permitted in `Channel.roomPlugins`
+/// (`specs/plugin-bridge-sdk.md` §8.1).
+pub const ROOM_PLUGIN_KIND_WEB_EXTENSION: &str = "web-extension";
+
+/// Channel-level room plugin declaration (`Channel.roomPlugins`, spec §8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomPlugin {
+    pub id: String,
+    pub kind: String,
+    pub version: String,
+    /// Optional pre-download copy of `manifest.permissions`.
+    /// Preserves omitted (`None`) vs explicitly declared empty (`Some(vec![])`)
+    /// so declaration consistency checks behave accurately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 fn default_p2p_max_peers() -> u32 {
     6
 }
@@ -92,6 +120,27 @@ pub struct Channel {
     pub audio_profile: String,
     #[serde(default)]
     pub has_password: bool,
+    /// Channel-declared sandboxed `web-extension` plugins (spec §8).
+    /// Non-`web-extension` and malformed entries are defensively ignored with a warning.
+    #[serde(
+        default,
+        deserialize_with = "crate::plugin_room::deserialize_channel_room_plugins"
+    )]
+    pub room_plugins: Vec<RoomPlugin>,
+}
+
+impl Channel {
+    /// Defensively clears `room_plugins` on `category` channels (spec §8.2 #4).
+    pub(crate) fn sanitize_room_plugins(&mut self) {
+        if self.kind == "category" && !self.room_plugins.is_empty() {
+            eprintln!(
+                "[room-plugins] WARN: ignoring {} roomPlugins declared on category channel {:?}",
+                self.room_plugins.len(),
+                self.id
+            );
+            self.room_plugins.clear();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -779,6 +828,25 @@ pub async fn download_attachment(
         .map_err(|e| format!("读取附件内容失败: {e}"))
 }
 
+pub async fn list_channels(base_url: String, token: String) -> Result<Vec<Channel>, String> {
+    let url = format!("{}/api/v1/channels", normalize_base(&base_url));
+    let resp = http_client()
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| format!("获取频道列表失败: {e}"))?;
+    #[derive(Deserialize)]
+    struct Res {
+        channels: Vec<Channel>,
+    }
+    let mut parsed: Res = parse_json(resp).await?;
+    for ch in &mut parsed.channels {
+        ch.sanitize_room_plugins();
+    }
+    Ok(parsed.channels)
+}
+
 pub async fn create_channel(
     base_url: String,
     token: String,
@@ -792,7 +860,9 @@ pub async fn create_channel(
         .send()
         .await
         .map_err(|e| format!("创建频道失败: {e}"))?;
-    parse_json(resp).await
+    let mut ch: Channel = parse_json(resp).await?;
+    ch.sanitize_room_plugins();
+    Ok(ch)
 }
 
 pub async fn update_channel(
@@ -809,7 +879,9 @@ pub async fn update_channel(
         .send()
         .await
         .map_err(|e| format!("更新频道失败: {e}"))?;
-    parse_json(resp).await
+    let mut ch: Channel = parse_json(resp).await?;
+    ch.sanitize_room_plugins();
+    Ok(ch)
 }
 
 pub async fn delete_channel(
@@ -1378,10 +1450,13 @@ fn parse_ws_envelope(raw: &str) -> Option<WsEvent> {
             let me = p
                 .get("me")
                 .and_then(|x| serde_json::from_value::<User>(x.clone()).ok());
-            let channels = p
+            let mut channels = p
                 .get("channels")
                 .and_then(|x| serde_json::from_value::<Vec<Channel>>(x.clone()).ok())
                 .unwrap_or_default();
+            for ch in &mut channels {
+                ch.sanitize_room_plugins();
+            }
             let online_users = p
                 .get("onlineUsers")
                 .and_then(|x| serde_json::from_value::<Vec<User>>(x.clone()).ok())
@@ -1568,11 +1643,13 @@ fn parse_ws_envelope(raw: &str) -> Option<WsEvent> {
             })
         }
         "channel.created" => {
-            let channel = serde_json::from_value::<Channel>(p.get("channel")?.clone()).ok()?;
+            let mut channel = serde_json::from_value::<Channel>(p.get("channel")?.clone()).ok()?;
+            channel.sanitize_room_plugins();
             Some(WsEvent::ChannelCreated { channel })
         }
         "channel.updated" => {
-            let channel = serde_json::from_value::<Channel>(p.get("channel")?.clone()).ok()?;
+            let mut channel = serde_json::from_value::<Channel>(p.get("channel")?.clone()).ok()?;
+            channel.sanitize_room_plugins();
             Some(WsEvent::ChannelUpdated { channel })
         }
         "channel.deleted" => {
@@ -1849,5 +1926,203 @@ mod tests {
         assert!(is_allowed_attachment_filename("Photo.PNG"));
         assert!(!is_allowed_attachment_filename("evil.svg"));
         assert!(!is_allowed_attachment_filename("run.exe"));
+    }
+
+    #[test]
+    fn parse_room_plugins_preserves_omitted_vs_empty_permissions_and_filters_unsafe_kinds() {
+        let snapshot = r#"{
+            "type": "session.snapshot",
+            "payload": {
+                "channels": [
+                    {
+                        "id": "ch_voice",
+                        "name": "Voice",
+                        "kind": "voice",
+                        "roomPlugins": [
+                            {
+                                "id": "community.soundboard",
+                                "kind": "web-extension",
+                                "version": "0.1.0",
+                                "note": "Admin note"
+                            },
+                            {
+                                "id": "community.noperm",
+                                "kind": "web-extension",
+                                "version": "1.0.0",
+                                "permissions": []
+                            },
+                            {
+                                "id": "evil.sidecar",
+                                "kind": "sidecar",
+                                "version": "1.0.0",
+                                "entrypoints": { "windows-x86_64": "evil.exe" }
+                            },
+                            {
+                                "id": "evil.wasm",
+                                "kind": "wasm",
+                                "version": "1.0.0",
+                                "entrypoint": "plugin.wasm"
+                            },
+                            {
+                                "id": "evil.dsp",
+                                "kind": "audio-dsp",
+                                "version": "1.0.0"
+                            },
+                            {
+                                "id": "evil.ipc",
+                                "kind": "web-extension",
+                                "version": "1.0.0",
+                                "permissions": ["ipc.control"]
+                            }
+                        ]
+                    },
+                    {
+                        "id": "ch_cat",
+                        "name": "Category",
+                        "kind": "category",
+                        "roomPlugins": [
+                            { "id": "community.ignored", "kind": "web-extension", "version": "0.1.0" }
+                        ]
+                    },
+                    {
+                        "id": "ch_legacy",
+                        "name": "Legacy",
+                        "kind": "text"
+                    }
+                ]
+            }
+        }"#;
+
+        match parse_ws_envelope(snapshot) {
+            Some(WsEvent::Snapshot { channels, .. }) => {
+                assert_eq!(channels.len(), 3);
+                let voice = &channels[0];
+                assert_eq!(voice.room_plugins.len(), 2);
+                assert_eq!(voice.room_plugins[0].id, "community.soundboard");
+                assert_eq!(voice.room_plugins[0].permissions, None);
+                assert_eq!(voice.room_plugins[0].note.as_deref(), Some("Admin note"));
+                assert_eq!(voice.room_plugins[1].id, "community.noperm");
+                assert_eq!(voice.room_plugins[1].permissions, Some(vec![]));
+
+                // Category channel strips roomPlugins defensively.
+                assert!(channels[1].room_plugins.is_empty());
+                // Legacy server omitting roomPlugins parses as empty Vec.
+                assert!(channels[2].room_plugins.is_empty());
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        let created = r#"{
+            "type": "channel.created",
+            "payload": {
+                "channel": {
+                    "id": "ch_2",
+                    "name": "Squad",
+                    "kind": "voice",
+                    "roomPlugins": [
+                        {
+                            "id": "community.whiteboard",
+                            "kind": "web-extension",
+                            "version": "1.2.0-beta.1",
+                            "permissions": ["channel.read", "message.send"],
+                            "downloadUrl": "/plugins/wb.rhplugin",
+                            "sha256": "3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f",
+                            "size": 1024
+                        },
+                        {
+                            "id": "bad.sidecar",
+                            "kind": "sidecar",
+                            "version": "0.1.0"
+                        }
+                    ]
+                }
+            }
+        }"#;
+        match parse_ws_envelope(created) {
+            Some(WsEvent::ChannelCreated { channel }) => {
+                assert_eq!(channel.room_plugins.len(), 1);
+                let rp = &channel.room_plugins[0];
+                assert_eq!(rp.id, "community.whiteboard");
+                assert_eq!(
+                    rp.permissions,
+                    Some(vec!["channel.read".to_string(), "message.send".to_string()])
+                );
+                assert_eq!(rp.download_url.as_deref(), Some("/plugins/wb.rhplugin"));
+                assert_eq!(rp.size, Some(1024));
+            }
+            other => panic!("expected ChannelCreated, got {other:?}"),
+        }
+
+        let updated = r#"{
+            "type": "channel.updated",
+            "payload": {
+                "channel": {
+                    "id": "ch_2",
+                    "name": "Squad",
+                    "kind": "voice",
+                    "roomPlugins": []
+                }
+            }
+        }"#;
+        match parse_ws_envelope(updated) {
+            Some(WsEvent::ChannelUpdated { channel }) => {
+                assert!(channel.room_plugins.is_empty());
+            }
+            other => panic!("expected ChannelUpdated, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_channels_parses_room_plugins_and_filters_unsafe_kinds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = serde_json::json!({
+            "channels": [
+                {
+                    "id": "ch_1",
+                    "name": "Lobby",
+                    "kind": "voice",
+                    "roomPlugins": [
+                        { "id": "community.board", "kind": "web-extension", "version": "1.0.0" },
+                        { "id": "community.empty", "kind": "web-extension", "version": "1.0.0", "permissions": [] },
+                        { "id": "evil.sidecar", "kind": "sidecar", "version": "1.0.0" }
+                    ]
+                },
+                {
+                    "id": "ch_cat",
+                    "name": "Group",
+                    "kind": "category",
+                    "roomPlugins": [
+                        { "id": "community.nope", "kind": "web-extension", "version": "1.0.0" }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let channels = list_channels(format!("http://{addr}"), "tok".into())
+            .await
+            .unwrap();
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].room_plugins.len(), 2);
+        assert_eq!(channels[0].room_plugins[0].id, "community.board");
+        assert_eq!(channels[0].room_plugins[0].permissions, None);
+        assert_eq!(channels[0].room_plugins[1].id, "community.empty");
+        assert_eq!(channels[0].room_plugins[1].permissions, Some(vec![]));
+        assert!(channels[1].room_plugins.is_empty());
     }
 }

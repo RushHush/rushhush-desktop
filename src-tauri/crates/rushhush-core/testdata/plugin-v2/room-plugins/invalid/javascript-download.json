@@ -1,0 +1,10 @@
+[
+  {
+    "id": "community.soundboard",
+    "kind": "web-extension",
+    "version": "0.1.0",
+    "downloadUrl": "javascript:alert(1)",
+    "sha256": "3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f",
+    "size": 10
+  }
+]

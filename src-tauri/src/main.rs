@@ -25,8 +25,8 @@ use tokio::sync::mpsc;
 
 use rushhush_core::api_client::{
     self, AdminUpdateUserRequest, Attachment, AuthResponse, Channel, ChatMessage,
-    CreateChannelRequest, IceServerConfig, JoinChannelResponse, MediaStreamState, ServerInfo,
-    TokenPair, UpdateChannelRequest, User, VoiceMemberState, WsEvent, WsHandle,
+    CreateChannelRequest, IceServerConfig, JoinChannelResponse, MediaStreamState, RoomPlugin,
+    ServerInfo, TokenPair, UpdateChannelRequest, User, VoiceMemberState, WsEvent, WsHandle,
 };
 use rushhush_core::audio_dsp::{NoiseMode, FRAME_SAMPLES};
 use rushhush_core::audio_quality::{AudioTier, UserBitratePref};
@@ -54,13 +54,19 @@ use rushhush_core::plugin_host::{
 use rushhush_core::plugin_ipc::VideoCodecId;
 use rushhush_core::plugin_manifest::{current_platform_key, PluginSource};
 use rushhush_core::plugin_package::{
-    InstalledPackageRecord, PluginError, PluginErrorCode, PluginKind, PluginPackageManager,
-    PluginPlatform, SemVer, SignatureStatus, VerifiedInstalledPackage, VerifyOptions,
-    MAX_PACKAGE_BYTES,
+    InstalledPackageRecord, NormalizedManifest, PluginError, PluginErrorCode, PluginKind,
+    PluginPackageManager, PluginPlatform, SemVer, SignatureStatus, VerifiedInstalledPackage,
+    VerifyOptions, MAX_PACKAGE_BYTES,
 };
 use rushhush_core::plugin_registry::{
     self, FetchIndexOutcome, RegistryCache, RegistryIndex, RegistryPluginEntry,
     RegistrySourceKind, ResolvedRegistry,
+};
+use rushhush_core::plugin_room::{
+    self, display_server_host, effective_room_plugins, format_signer_display,
+    normalize_server_origin, permission_info, room_plugin_decl_changed, PackageSource,
+    PermissionRisk, PreparedRoomPlugin, RepromptReason, RoomPluginCache, RoomPluginTrustRecord,
+    RoomPluginTrustStore, TrustCheckInput, TrustEvaluation, LOCAL_SERVER_ORIGIN,
 };
 use rushhush_core::plugin_trust::{PendingServerKey, TrustStore};
 use rushhush_core::plugin_ui::{
@@ -165,6 +171,46 @@ struct TrustKeyPromptState {
     key_id: String,
     public_key: String,
     pending_install: Option<RegistryPluginEntry>,
+    pending_room_plugin: Option<(String, RoomPlugin)>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveWebExtInfo {
+    launch_source: LaunchSource,
+    server_origin: String,
+    channel_id: Option<String>,
+    opened_decl: Option<RoomPlugin>,
+    key_id: Option<String>,
+    signature_status: SignatureStatus,
+}
+
+#[derive(Debug, Clone)]
+enum PendingPluginTrustPayload {
+    RoomPlugin {
+        channel_id: String,
+        prepared: Box<PreparedRoomPlugin>,
+    },
+    UserInstalled {
+        package: Box<VerifiedInstalledPackage>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PluginTrustModalState {
+    server_origin: String,
+    server_name: String,
+    channel_id: Option<String>,
+    channel_name: Option<String>,
+    package_source: PackageSource,
+    manifest: NormalizedManifest,
+    signature_status: SignatureStatus,
+    key_id: Option<String>,
+    admin_note: Option<String>,
+    reasons: Vec<RepromptReason>,
+    previous_record: Option<RoomPluginTrustRecord>,
+    payload: PendingPluginTrustPayload,
+    tokio_handle: Option<tokio::runtime::Handle>,
+    finalizing: bool,
 }
 
 fn sort_channels(channels: &mut [Channel]) {
@@ -314,8 +360,13 @@ struct RushHushApp {
     plugin_local_installing: bool,
     plugin_v2_notice: Option<(bool, String)>,
     trust_key_prompt: Option<TrustKeyPromptState>,
+    room_plugin_cache: RoomPluginCache,
+    room_plugin_trust_store: RoomPluginTrustStore,
+    room_plugin_busy_ids: HashSet<String>,
+    plugin_trust_modal: Option<PluginTrustModalState>,
     web_ext_mgr: WebExtWindowManager,
     open_web_ext_ids: HashSet<String>,
+    open_web_ext_meta: HashMap<String, ActiveWebExtInfo>,
     web_ext_last_voice_push: Instant,
     web_ext_last_voice_state: Option<VoiceState>,
     easytier_status: EasyTierPluginStatus,
@@ -605,6 +656,7 @@ enum Message {
 
     // Admin channel configuration & password join
     EscapePressed,
+    EnterPressed,
     ChannelHoverEnter(String),
     ChannelHoverExit(String),
     MemberHoverEnter(String, String),
@@ -739,7 +791,7 @@ enum Message {
     EtResetConfig,
     EtConfigResetDone(Result<EasyTierUserConfig, String>),
 
-    // WebExtension sandboxed child windows (desktop#7)
+    // WebExtension sandboxed child windows (desktop#7) & Room Plugins (desktop#8)
     OpenWebExtPlugin(String),
     WebExtPackageVerified(
         String,
@@ -747,6 +799,33 @@ enum Message {
         Option<tokio::runtime::Handle>,
     ),
     CloseWebExtPlugin(String),
+    ClickRoomPlugin {
+        channel_id: String,
+        plugin: RoomPlugin,
+    },
+    RoomPluginPrepared {
+        channel_id: String,
+        plugin: RoomPlugin,
+        result: Result<Box<PreparedRoomPlugin>, PluginError>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+    },
+    ApprovePluginTrust,
+    DenyPluginTrust,
+    RoomPluginMaterialized {
+        server_origin: String,
+        channel_id: Option<String>,
+        opened_decl: Option<RoomPlugin>,
+        launch_source: LaunchSource,
+        package_source: PackageSource,
+        result: Result<VerifiedInstalledPackage, PluginError>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+        save_approved_trust: bool,
+    },
+    RevokeRoomPluginTrust {
+        server_origin: String,
+        plugin_id: String,
+    },
+    RevokeAllRoomPluginsForServer(String),
 }
 
 impl RushHushApp {
@@ -901,8 +980,13 @@ impl RushHushApp {
             plugin_local_installing: false,
             plugin_v2_notice: None,
             trust_key_prompt: None,
+            room_plugin_cache: RoomPluginCache::default_user(),
+            room_plugin_trust_store: RoomPluginTrustStore::load(),
+            room_plugin_busy_ids: HashSet::new(),
+            plugin_trust_modal: None,
             web_ext_mgr: WebExtWindowManager::new(PluginKvStore::default_user()),
             open_web_ext_ids: HashSet::new(),
+            open_web_ext_meta: HashMap::new(),
             web_ext_last_voice_push: Instant::now() - Duration::from_secs(1),
             web_ext_last_voice_state: None,
             easytier_status,
@@ -1083,11 +1167,15 @@ impl RushHushApp {
             iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick),
             window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),
-            iced::event::listen_with(|event, _status, id| match event {
+            iced::event::listen_with(|event, status, id| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
                     ..
                 }) => Some(Message::EscapePressed),
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                    ..
+                }) if status == iced::event::Status::Ignored => Some(Message::EnterPressed),
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::CursorMoved(id, position))
                 }
@@ -1210,6 +1298,7 @@ impl RushHushApp {
                     ..
                 } => {
                     self.open_web_ext_ids.remove(&plugin_id);
+                    self.open_web_ext_meta.remove(&plugin_id);
                     if let Some(detail) = security_violation {
                         self.plugin_v2_notice = Some((
                             true,
@@ -1221,6 +1310,237 @@ impl RushHushApp {
         }
         let alive: HashSet<String> = self.web_ext_mgr.open_plugin_ids().into_iter().collect();
         self.open_web_ext_ids.retain(|id| alive.contains(id));
+        self.open_web_ext_meta.retain(|id, _| alive.contains(id));
+    }
+
+    fn current_server_origin_opt(&self) -> Option<String> {
+        if self.server_info.is_none() {
+            return None;
+        }
+        normalize_server_origin(&self.server_url).ok()
+    }
+
+    fn build_room_plugin_verify_options(&self, server_origin: &str) -> VerifyOptions {
+        let mut index_revoked = self
+            .plugin_registry_index
+            .as_ref()
+            .map(|i| i.revoked_key_ids())
+            .unwrap_or_default();
+        if let Ok(resolved) = &self.plugin_registry_resolved {
+            if let Some(cached) = self.plugin_registry_cache.load(&resolved.url) {
+                index_revoked.extend(cached.index.revoked_key_ids());
+            }
+        }
+        let server_keys = self
+            .server_info
+            .as_ref()
+            .map(|s| s.plugin_trusted_keys.as_slice())
+            .unwrap_or(&[]);
+        let ks = self.plugin_trust_store.effective_keyset_for_server(
+            Some(server_origin),
+            server_keys,
+            &index_revoked,
+        );
+        VerifyOptions::desktop_default(ks.trusted_keys, ks.revoked_keys, self.plugin_developer_mode)
+    }
+
+    fn start_prepare_room_plugin_task(
+        &mut self,
+        channel_id: String,
+        plugin: RoomPlugin,
+    ) -> Task<Message> {
+        if self.room_plugin_busy_ids.contains(&plugin.id) {
+            return Task::none();
+        }
+        if let Some(active) = self.open_web_ext_meta.get(&plugin.id) {
+            if active.launch_source == LaunchSource::RoomPlugin
+                && active.channel_id.as_deref() == Some(channel_id.as_str())
+                && active
+                    .opened_decl
+                    .as_ref()
+                    .is_some_and(|d| !room_plugin_decl_changed(d, &plugin))
+            {
+                self.notice = Some(format!("房间插件 {} 窗口已打开", plugin.id));
+                return Task::none();
+            }
+        }
+        self.room_plugin_busy_ids.insert(plugin.id.clone());
+        self.notice = Some(format!(
+            "正在按需获取并验证房间插件 {} v{}...",
+            plugin.id, plugin.version
+        ));
+
+        let server_url = self.server_url.clone();
+        let server_info = self.server_info.clone();
+        let cached_reg = self
+            .plugin_registry_resolved
+            .as_ref()
+            .ok()
+            .zip(self.plugin_registry_index.as_ref())
+            .map(|(r, idx)| (r.url.clone(), idx.clone()));
+        let reg_cache = self.plugin_registry_cache.clone();
+        let room_cache = self.room_plugin_cache.clone();
+        let trust_store = self.plugin_trust_store.clone();
+        let dev_mode = self.plugin_developer_mode;
+        let decl_for_task = plugin.clone();
+
+        Task::perform(
+            async move {
+                let handle = tokio::runtime::Handle::try_current().ok();
+                let res = plugin_room::prepare_room_plugin(
+                    &decl_for_task,
+                    &server_url,
+                    server_info.as_ref(),
+                    cached_reg.as_ref().map(|(u, i)| (u.as_str(), i)),
+                    &reg_cache,
+                    &room_cache,
+                    &trust_store,
+                    dev_mode,
+                )
+                .await
+                .map(Box::new);
+                (channel_id, plugin, res, handle)
+            },
+            |(channel_id, plugin, result, tokio_handle)| Message::RoomPluginPrepared {
+                channel_id,
+                plugin,
+                result,
+                tokio_handle,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_verified_web_ext(
+        &mut self,
+        package: VerifiedInstalledPackage,
+        launch_source: LaunchSource,
+        server_origin: String,
+        fixed_channel_id: Option<String>,
+        opened_decl: Option<RoomPlugin>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+    ) {
+        if let Some(h) = tokio_handle {
+            self.web_ext_mgr.set_tokio_handle(h);
+        }
+        let plugin_id = package.manifest.id.clone();
+        let plugin_name = package.manifest.name.clone();
+        let granted_permissions = package.manifest.permissions.clone();
+        let pkg_key_id = package.key_id.clone();
+        let pkg_sig_status = package.signature_status;
+        if self.open_web_ext_ids.remove(&plugin_id) {
+            self.open_web_ext_meta.remove(&plugin_id);
+            self.web_ext_mgr
+                .close_plugin(&plugin_id, ClosingReason::PluginUpdated);
+        }
+        self.sync_web_ext_host_snapshot();
+        match self.web_ext_mgr.open_plugin(OpenWebExtRequest {
+            package,
+            granted_permissions,
+            launch_source,
+            launch_slot: None,
+            fixed_channel_id: fixed_channel_id.clone(),
+            dev_mode: self.plugin_developer_mode,
+            locale: "zh-CN".to_string(),
+        }) {
+            Ok(()) => {
+                self.open_web_ext_ids.insert(plugin_id.clone());
+                self.open_web_ext_meta.insert(
+                    plugin_id.clone(),
+                    ActiveWebExtInfo {
+                        launch_source,
+                        server_origin,
+                        channel_id: fixed_channel_id,
+                        opened_decl,
+                        key_id: pkg_key_id,
+                        signature_status: pkg_sig_status,
+                    },
+                );
+                let msg = format!("已打开插件窗口：{plugin_name} ({plugin_id})");
+                self.plugin_v2_notice = Some((false, msg.clone()));
+                self.notice = Some(msg);
+            }
+            Err(err) => {
+                let msg = format!("无法打开插件窗口 {plugin_id}: {err}");
+                self.plugin_v2_notice = Some((true, msg.clone()));
+                self.notice = Some(msg);
+            }
+        }
+    }
+
+    fn close_removed_room_plugins_for_channel(
+        &mut self,
+        channel_id: &str,
+        current_plugins: &[RoomPlugin],
+    ) {
+        let to_close: Vec<String> = self
+            .open_web_ext_meta
+            .iter()
+            .filter(|(pid, info)| {
+                info.launch_source == LaunchSource::RoomPlugin
+                    && info.channel_id.as_deref() == Some(channel_id)
+                    && !current_plugins.iter().any(|rp| rp.id == **pid)
+            })
+            .map(|(pid, _)| pid.clone())
+            .collect();
+
+        for pid in to_close {
+            self.open_web_ext_ids.remove(&pid);
+            self.open_web_ext_meta.remove(&pid);
+            self.web_ext_mgr
+                .close_plugin(&pid, ClosingReason::RoomPluginRemoved);
+            self.notice = Some(format!("频道已移除房间插件 {pid}，对应窗口已关闭"));
+        }
+
+        if let Some(modal) = &self.plugin_trust_modal {
+            if modal.channel_id.as_deref() == Some(channel_id)
+                && !current_plugins.iter().any(|rp| rp.id == modal.manifest.id)
+            {
+                let pid = modal.manifest.id.clone();
+                self.plugin_trust_modal = None;
+                self.notice = Some(format!("频道已移除房间插件 {pid}，授权确认已取消"));
+            }
+        }
+    }
+
+    fn sync_room_plugins_against_snapshot(&mut self) {
+        let to_close: Vec<String> = self
+            .open_web_ext_meta
+            .iter()
+            .filter(|(pid, info)| {
+                if info.launch_source != LaunchSource::RoomPlugin {
+                    return false;
+                }
+                let Some(cid) = info.channel_id.as_deref() else {
+                    return true;
+                };
+                match self.channels.iter().find(|c| c.id == cid) {
+                    Some(ch) => !effective_room_plugins(ch).iter().any(|rp| rp.id == **pid),
+                    None => true,
+                }
+            })
+            .map(|(pid, _)| pid.clone())
+            .collect();
+
+        for pid in to_close {
+            self.open_web_ext_ids.remove(&pid);
+            self.open_web_ext_meta.remove(&pid);
+            self.web_ext_mgr
+                .close_plugin(&pid, ClosingReason::RoomPluginRemoved);
+        }
+    }
+
+    fn deny_plugin_trust_modal(&mut self) {
+        if let Some(modal) = self.plugin_trust_modal.take() {
+            let msg = format!(
+                "{}: 已拒绝打开插件 {} ({})，未安装且未执行任何代码",
+                PluginErrorCode::PluginTrustDenied,
+                modal.manifest.name,
+                modal.manifest.id
+            );
+            self.plugin_v2_notice = Some((true, msg.clone()));
+            self.notice = Some(msg);
+        }
     }
 
     fn refresh_easytier_task(&self) -> Task<Message> {
@@ -1354,6 +1674,7 @@ impl RushHushApp {
                     key_id: pk.key_id,
                     public_key: pk.public_key,
                     pending_install: Some(entry),
+                    pending_room_plugin: None,
                 });
                 return Task::none();
             }
@@ -3322,6 +3643,7 @@ impl RushHushApp {
                                         .map(|c| c.id.clone())
                                 });
                                 self.channels = channels;
+                                self.sync_room_plugins_against_snapshot();
                                 self.online_users = online_users;
                                 self.voice_states = voice_states;
                                 self.active_channel_id = first_id.clone();
@@ -3576,6 +3898,7 @@ impl RushHushApp {
                             }
                             WsEvent::ChannelUpdated { channel } => {
                                 let ch_id = channel.id.clone();
+                                let current_rps = effective_room_plugins(&channel).to_vec();
                                 if let Some(slot) =
                                     self.channels.iter_mut().find(|c| c.id == ch_id)
                                 {
@@ -3584,11 +3907,13 @@ impl RushHushApp {
                                     self.channels.push(channel);
                                 }
                                 sort_channels(&mut self.channels);
+                                self.close_removed_room_plugins_for_channel(&ch_id, &current_rps);
                                 if self.joined_voice_id.as_deref() == Some(ch_id.as_str()) {
                                     self.apply_effective_audio_tier();
                                 }
                             }
                             WsEvent::ChannelDeleted { channel_id } => {
+                                self.close_removed_room_plugins_for_channel(&channel_id, &[]);
                                 self.channels.retain(|c| c.id != channel_id);
                                 self.voice_states.remove(&channel_id);
                                 if self.edit_ch_id.as_deref() == Some(channel_id.as_str()) {
@@ -3711,6 +4036,9 @@ impl RushHushApp {
                 let _ = self.teardown_voice_media();
                 self.web_ext_mgr.close_all(ClosingReason::ServerDisconnected);
                 self.open_web_ext_ids.clear();
+                self.open_web_ext_meta.clear();
+                self.plugin_trust_modal = None;
+                self.room_plugin_busy_ids.clear();
                 let stop_all_task = self.stop_all_easytier_task();
                 self.ws = None;
                 self.ws_connected = false;
@@ -3986,6 +4314,9 @@ impl RushHushApp {
                 let _ = self.teardown_voice_media();
                 self.web_ext_mgr.close_all(ClosingReason::ServerDisconnected);
                 self.open_web_ext_ids.clear();
+                self.open_web_ext_meta.clear();
+                self.plugin_trust_modal = None;
+                self.room_plugin_busy_ids.clear();
                 let stop_all_task = self.stop_all_easytier_task();
                 self.ws = None;
                 self.ws_connected = false;
@@ -5140,6 +5471,20 @@ impl RushHushApp {
             Message::TogglePluginDeveloperMode(enabled) => {
                 self.plugin_developer_mode = enabled;
                 self.persist_config();
+                if !enabled {
+                    let unverified_open: Vec<String> = self
+                        .open_web_ext_meta
+                        .iter()
+                        .filter(|(_, info)| info.signature_status != SignatureStatus::Verified)
+                        .map(|(pid, _)| pid.clone())
+                        .collect();
+                    for pid in unverified_open {
+                        self.open_web_ext_ids.remove(&pid);
+                        self.open_web_ext_meta.remove(&pid);
+                        self.web_ext_mgr
+                            .close_plugin(&pid, ClosingReason::PluginDisabled);
+                    }
+                }
                 self.plugin_v2_notice = Some((
                     false,
                     if enabled {
@@ -5169,6 +5514,7 @@ impl RushHushApp {
                     Ok(rec) => {
                         if rec.kind == PluginKind::WebExtension && self.open_web_ext_ids.remove(&rec.id)
                         {
+                            self.open_web_ext_meta.remove(&rec.id);
                             self.web_ext_mgr
                                 .close_plugin(&rec.id, ClosingReason::PluginUpdated);
                         }
@@ -5233,6 +5579,7 @@ impl RushHushApp {
                                         key_id: kid.clone(),
                                         public_key: pk.clone(),
                                         pending_install: pending_entry,
+                                        pending_room_plugin: None,
                                     });
                                     return Task::none();
                                 }
@@ -5245,8 +5592,15 @@ impl RushHushApp {
             }
             Message::UninstallV2Plugin(plugin_id) => {
                 if self.open_web_ext_ids.remove(&plugin_id) {
+                    self.open_web_ext_meta.remove(&plugin_id);
                     self.web_ext_mgr
                         .close_plugin(&plugin_id, ClosingReason::PluginDisabled);
+                }
+                if self
+                    .room_plugin_trust_store
+                    .revoke(LOCAL_SERVER_ORIGIN, &plugin_id)
+                {
+                    let _ = self.room_plugin_trust_store.save();
                 }
                 self.web_ext_mgr
                     .kv_store()
@@ -5406,30 +5760,64 @@ impl RushHushApp {
             }
             Message::WebExtPackageVerified(plugin_id, res, handle) => {
                 self.plugin_busy_ids.remove(&plugin_id);
-                if let Some(h) = handle {
-                    self.web_ext_mgr.set_tokio_handle(h);
-                }
                 match res {
                     Ok(verified) => {
-                        self.sync_web_ext_host_snapshot();
-                        let granted_permissions = verified.manifest.permissions.clone();
-                        match self.web_ext_mgr.open_plugin(OpenWebExtRequest {
-                            package: verified,
-                            granted_permissions,
-                            launch_source: LaunchSource::User,
-                            launch_slot: None,
-                            fixed_channel_id: None,
-                            dev_mode: self.plugin_developer_mode,
-                            locale: "zh-CN".to_string(),
-                        }) {
-                            Ok(()) => {
-                                self.open_web_ext_ids.insert(plugin_id.clone());
-                                self.plugin_v2_notice =
-                                    Some((false, format!("已打开插件窗口：{plugin_id}")));
+                        let pkg_source = PackageSource::from_installed_registry_url(
+                            verified.record.registry_url.as_deref(),
+                        );
+                        let source_key = pkg_source.canonical_key();
+                        let source_label = pkg_source.display_label();
+                        let check = TrustCheckInput {
+                            server_origin: LOCAL_SERVER_ORIGIN,
+                            plugin_id: &verified.manifest.id,
+                            plugin_name: &verified.manifest.name,
+                            version: &verified.manifest.version,
+                            key_id: verified.key_id.as_deref(),
+                            signature_status: verified.signature_status,
+                            package_source_key: &source_key,
+                            package_source_label: &source_label,
+                            manifest_permissions: &verified.manifest.permissions,
+                            channel_id: None,
+                        };
+                        match self.room_plugin_trust_store.evaluate(&check) {
+                            TrustEvaluation::Trusted { updated_record } => {
+                                self.room_plugin_trust_store
+                                    .apply_trusted_update(updated_record);
+                                let _ = self.room_plugin_trust_store.save();
+                                self.launch_verified_web_ext(
+                                    verified,
+                                    LaunchSource::User,
+                                    LOCAL_SERVER_ORIGIN.to_string(),
+                                    None,
+                                    None,
+                                    handle,
+                                );
                             }
-                            Err(err) => {
-                                self.plugin_v2_notice =
-                                    Some((true, format!("无法打开插件窗口 {plugin_id}: {err}")));
+                            TrustEvaluation::NeedsConfirmation {
+                                reasons,
+                                previous_record,
+                            } => {
+                                let manifest = verified.manifest.clone();
+                                let signature_status = verified.signature_status;
+                                let key_id = verified.key_id.clone();
+                                self.plugin_trust_modal = Some(PluginTrustModalState {
+                                    server_origin: LOCAL_SERVER_ORIGIN.to_string(),
+                                    server_name: "本地已安装插件".to_string(),
+                                    channel_id: None,
+                                    channel_name: None,
+                                    package_source: pkg_source,
+                                    manifest,
+                                    signature_status,
+                                    key_id,
+                                    admin_note: None,
+                                    reasons,
+                                    previous_record,
+                                    payload: PendingPluginTrustPayload::UserInstalled {
+                                        package: Box::new(verified),
+                                    },
+                                    tokio_handle: handle,
+                                    finalizing: false,
+                                });
                             }
                         }
                     }
@@ -5442,9 +5830,441 @@ impl RushHushApp {
             }
             Message::CloseWebExtPlugin(plugin_id) => {
                 self.open_web_ext_ids.remove(&plugin_id);
+                self.open_web_ext_meta.remove(&plugin_id);
                 self.web_ext_mgr
                     .close_plugin(&plugin_id, ClosingReason::UserClosed);
                 self.plugin_v2_notice = Some((false, format!("已关闭插件窗口：{plugin_id}")));
+                Task::none()
+            }
+            Message::ClickRoomPlugin { channel_id, plugin } => {
+                self.start_prepare_room_plugin_task(channel_id, plugin)
+            }
+            Message::RoomPluginPrepared {
+                channel_id,
+                plugin,
+                result,
+                tokio_handle,
+            } => {
+                self.room_plugin_busy_ids.remove(&plugin.id);
+                match result {
+                    Ok(prepared) => {
+                        // Guard against channel.updated removing the entry while downloading.
+                        let ch_still_declares = self
+                            .channels
+                            .iter()
+                            .find(|c| c.id == channel_id)
+                            .is_some_and(|ch| {
+                                effective_room_plugins(ch)
+                                    .iter()
+                                    .any(|rp| rp.id == plugin.id)
+                            });
+                        if !ch_still_declares {
+                            self.notice = Some(format!(
+                                "频道已移除房间插件 {}，打开已取消",
+                                plugin.id
+                            ));
+                            return Task::none();
+                        }
+
+                        let source_key = prepared.package_source.canonical_key();
+                        let source_label = prepared.package_source.display_label();
+                        let check = TrustCheckInput {
+                            server_origin: &prepared.server_origin,
+                            plugin_id: &prepared.manifest.id,
+                            plugin_name: &prepared.manifest.name,
+                            version: &prepared.manifest.version,
+                            key_id: prepared.key_id.as_deref(),
+                            signature_status: prepared.signature_status,
+                            package_source_key: &source_key,
+                            package_source_label: &source_label,
+                            manifest_permissions: &prepared.manifest.permissions,
+                            channel_id: Some(&channel_id),
+                        };
+
+                        match self.room_plugin_trust_store.evaluate(&check) {
+                            TrustEvaluation::Trusted { updated_record } => {
+                                self.room_plugin_trust_store
+                                    .apply_trusted_update(updated_record);
+                                let _ = self.room_plugin_trust_store.save();
+
+                                let server_origin = prepared.server_origin.clone();
+                                let package_source = prepared.package_source.clone();
+                                let opened_decl = Some(prepared.declaration.clone());
+                                let opts = self.build_room_plugin_verify_options(&server_origin);
+                                let room_cache = self.room_plugin_cache.clone();
+                                self.room_plugin_busy_ids.insert(plugin.id.clone());
+
+                                return Task::perform(
+                                    async move {
+                                        let mat = tokio::task::spawn_blocking(move || {
+                                            prepared.materialize_verified(&room_cache, &opts)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| {
+                                            Err(PluginError::new(
+                                                PluginErrorCode::PluginPackageInvalid,
+                                                format!("materialize worker panicked: {e}"),
+                                            ))
+                                        });
+                                        (
+                                            server_origin,
+                                            Some(channel_id),
+                                            opened_decl,
+                                            package_source,
+                                            mat,
+                                            tokio_handle,
+                                        )
+                                    },
+                                    |(
+                                        server_origin,
+                                        channel_id,
+                                        opened_decl,
+                                        package_source,
+                                        result,
+                                        tokio_handle,
+                                    )| {
+                                        Message::RoomPluginMaterialized {
+                                            server_origin,
+                                            channel_id,
+                                            opened_decl,
+                                            launch_source: LaunchSource::RoomPlugin,
+                                            package_source,
+                                            result,
+                                            tokio_handle,
+                                            save_approved_trust: false,
+                                        }
+                                    },
+                                );
+                            }
+                            TrustEvaluation::NeedsConfirmation {
+                                reasons,
+                                previous_record,
+                            } => {
+                                let server_name = self
+                                    .server_info
+                                    .as_ref()
+                                    .map(|s| s.name.clone())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        display_server_host(&prepared.server_origin)
+                                    });
+                                let channel_name = self
+                                    .channels
+                                    .iter()
+                                    .find(|c| c.id == channel_id)
+                                    .map(|c| c.name.clone())
+                                    .unwrap_or_else(|| channel_id.clone());
+                                let server_origin = prepared.server_origin.clone();
+                                let package_source = prepared.package_source.clone();
+                                let manifest = prepared.manifest.clone();
+                                let signature_status = prepared.signature_status;
+                                let key_id = prepared.key_id.clone();
+                                let admin_note = prepared
+                                    .declaration
+                                    .note
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty());
+
+                                self.notice = None;
+                                self.plugin_trust_modal = Some(PluginTrustModalState {
+                                    server_origin,
+                                    server_name,
+                                    channel_id: Some(channel_id.clone()),
+                                    channel_name: Some(channel_name),
+                                    package_source,
+                                    manifest,
+                                    signature_status,
+                                    key_id,
+                                    admin_note,
+                                    reasons,
+                                    previous_record,
+                                    payload: PendingPluginTrustPayload::RoomPlugin {
+                                        channel_id,
+                                        prepared,
+                                    },
+                                    tokio_handle,
+                                    finalizing: false,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        // Spec §8.4 #3: unconfirmed custom server key triggers docs#1 §4.2
+                        // key confirmation first; denying cancels with PLUGIN_TRUST_DENIED.
+                        if err.code == PluginErrorCode::PluginSignatureUntrustedKey {
+                            if let (Some((kid, pk)), Some(srv_info)) =
+                                (&err.untrusted_key, &self.server_info)
+                            {
+                                let srv_url = SavedServer::normalized_url(&self.server_url);
+                                let index_revoked = self
+                                    .plugin_registry_index
+                                    .as_ref()
+                                    .map(|i| i.revoked_key_ids())
+                                    .unwrap_or_default();
+                                let pending = self.plugin_trust_store.pending_server_keys(
+                                    &srv_url,
+                                    &srv_info.plugin_trusted_keys,
+                                    &index_revoked,
+                                );
+                                if pending.iter().any(|p| p.key_id == *kid && p.public_key == *pk)
+                                {
+                                    let reg_url = self
+                                        .plugin_registry_resolved
+                                        .as_ref()
+                                        .map(|r| r.url.clone())
+                                        .unwrap_or_default();
+                                    self.trust_key_prompt = Some(TrustKeyPromptState {
+                                        server_url: srv_url.clone(),
+                                        server_name: if srv_info.name.trim().is_empty() {
+                                            srv_url
+                                        } else {
+                                            srv_info.name.clone()
+                                        },
+                                        registry_url: reg_url,
+                                        key_id: kid.clone(),
+                                        public_key: pk.clone(),
+                                        pending_install: None,
+                                        pending_room_plugin: Some((channel_id, plugin)),
+                                    });
+                                    return Task::none();
+                                }
+                            }
+                        }
+                        let msg = format!("无法打开房间插件 {}：{err}", plugin.id);
+                        self.plugin_v2_notice = Some((true, msg.clone()));
+                        self.notice = Some(msg);
+                    }
+                }
+                Task::none()
+            }
+            Message::DenyPluginTrust => {
+                self.deny_plugin_trust_modal();
+                Task::none()
+            }
+            Message::ApprovePluginTrust => {
+                let Some(mut modal) = self.plugin_trust_modal.take() else {
+                    return Task::none();
+                };
+                if modal.finalizing {
+                    self.plugin_trust_modal = Some(modal);
+                    return Task::none();
+                }
+                match modal.payload {
+                    PendingPluginTrustPayload::UserInstalled { package } => {
+                        let source_key = modal.package_source.canonical_key();
+                        let source_label = modal.package_source.display_label();
+                        let check = TrustCheckInput {
+                            server_origin: LOCAL_SERVER_ORIGIN,
+                            plugin_id: &package.manifest.id,
+                            plugin_name: &package.manifest.name,
+                            version: &package.manifest.version,
+                            key_id: package.key_id.as_deref(),
+                            signature_status: package.signature_status,
+                            package_source_key: &source_key,
+                            package_source_label: &source_label,
+                            manifest_permissions: &package.manifest.permissions,
+                            channel_id: None,
+                        };
+                        if let Err(e) = self.room_plugin_trust_store.approve(&check) {
+                            self.plugin_v2_notice = Some((true, format!("保存信任记录失败: {e}")));
+                            return Task::none();
+                        }
+                        let _ = self.room_plugin_trust_store.save();
+                        self.launch_verified_web_ext(
+                            *package,
+                            LaunchSource::User,
+                            LOCAL_SERVER_ORIGIN.to_string(),
+                            None,
+                            None,
+                            modal.tokio_handle,
+                        );
+                        Task::none()
+                    }
+                    PendingPluginTrustPayload::RoomPlugin {
+                        channel_id,
+                        prepared,
+                    } => {
+                        modal.finalizing = true;
+                        let server_origin = prepared.server_origin.clone();
+                        let package_source = prepared.package_source.clone();
+                        let opened_decl = Some(prepared.declaration.clone());
+                        let plugin_id = prepared.manifest.id.clone();
+                        let opts = self.build_room_plugin_verify_options(&server_origin);
+                        let room_cache = self.room_plugin_cache.clone();
+                        let handle = modal.tokio_handle.clone();
+                        self.room_plugin_busy_ids.insert(plugin_id.clone());
+                        self.notice = Some(format!("正在解包并启动房间插件 {plugin_id}..."));
+
+                        Task::perform(
+                            async move {
+                                let mat = tokio::task::spawn_blocking(move || {
+                                    prepared.materialize_verified(&room_cache, &opts)
+                                })
+                                .await
+                                .unwrap_or_else(|e| {
+                                    Err(PluginError::new(
+                                        PluginErrorCode::PluginPackageInvalid,
+                                        format!("materialize worker panicked: {e}"),
+                                    ))
+                                });
+                                (
+                                    server_origin,
+                                    Some(channel_id),
+                                    opened_decl,
+                                    package_source,
+                                    mat,
+                                    handle,
+                                )
+                            },
+                            |(
+                                server_origin,
+                                channel_id,
+                                opened_decl,
+                                package_source,
+                                result,
+                                tokio_handle,
+                            )| {
+                                Message::RoomPluginMaterialized {
+                                    server_origin,
+                                    channel_id,
+                                    opened_decl,
+                                    launch_source: LaunchSource::RoomPlugin,
+                                    package_source,
+                                    result,
+                                    tokio_handle,
+                                    save_approved_trust: true,
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+            Message::RoomPluginMaterialized {
+                server_origin,
+                channel_id,
+                opened_decl,
+                launch_source,
+                package_source,
+                result,
+                tokio_handle,
+                save_approved_trust,
+            } => {
+                if let Some(decl) = &opened_decl {
+                    self.room_plugin_busy_ids.remove(&decl.id);
+                }
+                match result {
+                    Ok(installed) => {
+                        self.room_plugin_busy_ids.remove(&installed.manifest.id);
+                        if let Some(cid) = &channel_id {
+                            let still_present = self
+                                .channels
+                                .iter()
+                                .find(|c| c.id == *cid)
+                                .is_some_and(|ch| {
+                                    effective_room_plugins(ch)
+                                        .iter()
+                                        .any(|rp| rp.id == installed.manifest.id)
+                                });
+                            if !still_present {
+                                self.notice = Some(format!(
+                                    "频道已移除房间插件 {}，未启动窗口",
+                                    installed.manifest.id
+                                ));
+                                return Task::none();
+                            }
+                        }
+                        if save_approved_trust {
+                            let source_key = package_source.canonical_key();
+                            let source_label = package_source.display_label();
+                            let check = TrustCheckInput {
+                                server_origin: &server_origin,
+                                plugin_id: &installed.manifest.id,
+                                plugin_name: &installed.manifest.name,
+                                version: &installed.manifest.version,
+                                key_id: installed.key_id.as_deref(),
+                                signature_status: installed.signature_status,
+                                package_source_key: &source_key,
+                                package_source_label: &source_label,
+                                manifest_permissions: &installed.manifest.permissions,
+                                channel_id: channel_id.as_deref(),
+                            };
+                            if let Err(e) = self.room_plugin_trust_store.approve(&check) {
+                                self.plugin_v2_notice =
+                                    Some((true, format!("保存房间插件信任记录失败: {e}")));
+                                return Task::none();
+                            }
+                            let _ = self.room_plugin_trust_store.save();
+                        }
+                        self.launch_verified_web_ext(
+                            installed,
+                            launch_source,
+                            server_origin,
+                            channel_id,
+                            opened_decl,
+                            tokio_handle,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format!("解包或复验房间插件失败：{err}");
+                        self.plugin_v2_notice = Some((true, msg.clone()));
+                        self.notice = Some(msg);
+                    }
+                }
+                Task::none()
+            }
+            Message::RevokeRoomPluginTrust {
+                server_origin,
+                plugin_id,
+            } => {
+                if self
+                    .room_plugin_trust_store
+                    .revoke(&server_origin, &plugin_id)
+                {
+                    let _ = self.room_plugin_trust_store.save();
+                }
+                let should_close = self
+                    .open_web_ext_meta
+                    .get(&plugin_id)
+                    .is_some_and(|info| info.server_origin == server_origin);
+                if should_close {
+                    self.open_web_ext_ids.remove(&plugin_id);
+                    self.open_web_ext_meta.remove(&plugin_id);
+                    self.web_ext_mgr
+                        .close_plugin(&plugin_id, ClosingReason::PermissionRevoked);
+                }
+                let msg = format!(
+                    "已撤销 {} 在 {} 上的授权（若窗口已打开已立即关闭）",
+                    plugin_id,
+                    display_server_host(&server_origin)
+                );
+                self.plugin_v2_notice = Some((false, msg.clone()));
+                self.notice = Some(msg);
+                Task::none()
+            }
+            Message::RevokeAllRoomPluginsForServer(server_origin) => {
+                let revoked = self
+                    .room_plugin_trust_store
+                    .revoke_all_for_server(&server_origin);
+                let _ = self.room_plugin_trust_store.save();
+                for pid in &revoked {
+                    if self
+                        .open_web_ext_meta
+                        .get(pid)
+                        .is_some_and(|info| info.server_origin == server_origin)
+                    {
+                        self.open_web_ext_ids.remove(pid);
+                        self.open_web_ext_meta.remove(pid);
+                        self.web_ext_mgr
+                            .close_plugin(pid, ClosingReason::PermissionRevoked);
+                    }
+                }
+                let msg = format!(
+                    "已撤销 {} 上的全部 {} 项插件授权",
+                    display_server_host(&server_origin),
+                    revoked.len()
+                );
+                self.plugin_v2_notice = Some((false, msg.clone()));
+                self.notice = Some(msg);
                 Task::none()
             }
             Message::PickLocalRhplugin => Task::perform(
@@ -5479,6 +6299,7 @@ impl RushHushApp {
                     key_id: pending_key.key_id,
                     public_key: pending_key.public_key,
                     pending_install: None,
+                    pending_room_plugin: None,
                 });
                 Task::none()
             }
@@ -5500,6 +6321,9 @@ impl RushHushApp {
                         let mut tasks = self.sync_plugin_host_security();
                         if let Some(entry) = prompt.pending_install {
                             tasks.push(self.start_registry_install_task(entry));
+                        }
+                        if let Some((ch_id, rp)) = prompt.pending_room_plugin {
+                            tasks.push(self.start_prepare_room_plugin_task(ch_id, rp));
                         }
                         if !tasks.is_empty() {
                             return Task::batch(tasks);
@@ -5541,6 +6365,21 @@ impl RushHushApp {
                 match self.plugin_trust_store.revoke_key(&key_id) {
                     Ok(()) => {
                         let _ = self.plugin_trust_store.save();
+                        let revoked_lower = key_id.trim().to_ascii_lowercase();
+                        let affected_open: Vec<String> = self
+                            .open_web_ext_meta
+                            .iter()
+                            .filter(|(_, info)| {
+                                info.key_id.as_deref() == Some(revoked_lower.as_str())
+                            })
+                            .map(|(pid, _)| pid.clone())
+                            .collect();
+                        for pid in affected_open {
+                            self.open_web_ext_ids.remove(&pid);
+                            self.open_web_ext_meta.remove(&pid);
+                            self.web_ext_mgr
+                                .close_plugin(&pid, ClosingReason::PermissionRevoked);
+                        }
                         self.plugin_v2_notice = Some((
                             false,
                             format!("已永久吊销公钥 {key_id}（开发者模式也将拒绝）"),
@@ -5873,7 +6712,9 @@ impl RushHushApp {
 
             // Admin channel config & password join
             Message::EscapePressed => {
-                if self.trust_key_prompt.is_some() {
+                if self.plugin_trust_modal.is_some() {
+                    self.deny_plugin_trust_modal();
+                } else if self.trust_key_prompt.is_some() {
                     self.trust_key_prompt = None;
                     self.plugin_v2_notice = Some((
                         true,
@@ -5903,6 +6744,23 @@ impl RushHushApp {
                     self.edit_ch_id = None;
                 } else if self.create_ch_open {
                     self.create_ch_open = false;
+                }
+                Task::none()
+            }
+            Message::EnterPressed => {
+                // Spec §9.2: Default focus is on "Deny", so pressing Enter while a
+                // trust confirmation dialog is active safely denies (never auto-approves).
+                if self.plugin_trust_modal.is_some() {
+                    self.deny_plugin_trust_modal();
+                } else if self.trust_key_prompt.is_some() {
+                    self.trust_key_prompt = None;
+                    self.plugin_v2_notice = Some((
+                        true,
+                        format!(
+                            "{}: 已拒绝信任服务器自定义公钥，操作已取消",
+                            PluginErrorCode::PluginTrustDenied
+                        ),
+                    ));
                 }
                 Task::none()
             }
@@ -7424,9 +8282,21 @@ impl RushHushApp {
             };
             let lock_prefix = if ch.has_password { "🔒 " } else { "" };
 
-            let row_inner = row![
+            let rp_count = effective_room_plugins(ch).len();
+            let mut row_inner = row![
                 text(format!("🔊 {lock_prefix}{}", ch.name)).size(13),
                 container("").width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if rp_count > 0 {
+                row_inner = row_inner.push(pill_mono(
+                    format!("🧩{rp_count}"),
+                    th::ACCENT_SFU_SOFT,
+                    th::ACCENT_SFU,
+                ));
+            }
+            row_inner = row_inner.push(
                 text(badge)
                     .size(11)
                     .font(th::MONO_FONT)
@@ -7435,9 +8305,7 @@ impl RushHushApp {
                     } else {
                         th::TEXT_MUTED
                     }),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
+            );
 
             let main_btn = button(row_inner)
                 .padding([8, 10])
@@ -7556,6 +8424,10 @@ impl RushHushApp {
                     );
                 }
             }
+
+            for rp in effective_room_plugins(ch) {
+                ch_col = ch_col.push(self.view_sidebar_room_plugin_row(&ch.id, rp));
+            }
         }
 
         ch_col = ch_col.push(container("").height(8));
@@ -7576,7 +8448,21 @@ impl RushHushApp {
         for ch in self.channels.iter().filter(|c| c.kind == "text") {
             let active = self.active_channel_id.as_deref() == Some(ch.id.as_str());
             let hovered = self.hovered_channel_id.as_deref() == Some(ch.id.as_str());
-            let main_btn = button(text(format!("# {}", ch.name)).size(13))
+            let rp_count = effective_room_plugins(ch).len();
+            let mut text_row_inner = row![
+                text(format!("# {}", ch.name)).size(13),
+                container("").width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if rp_count > 0 {
+                text_row_inner = text_row_inner.push(pill_mono(
+                    format!("🧩{rp_count}"),
+                    th::ACCENT_SFU_SOFT,
+                    th::ACCENT_SFU,
+                ));
+            }
+            let main_btn = button(text_row_inner)
                 .padding([8, 10])
                 .width(Length::Fill)
                 .style(th::btn_channel(active))
@@ -7597,6 +8483,9 @@ impl RushHushApp {
                     .on_exit(Message::ChannelHoverExit(ch.id.clone()))
                     .on_right_press(Message::OpenChannelCtxMenu(ch.id.clone())),
             );
+            for rp in effective_room_plugins(ch) {
+                ch_col = ch_col.push(self.view_sidebar_room_plugin_row(&ch.id, rp));
+            }
         }
 
         let joined_name = self
@@ -7775,6 +8664,7 @@ impl RushHushApp {
                     }
                     dock_row
                 },
+                self.view_dock_room_plugins_strip(),
                 container("")
                     .width(Length::Fill)
                     .height(1)
@@ -8323,6 +9213,10 @@ impl RushHushApp {
 
         if self.trust_key_prompt.is_some() {
             root = stack![root, self.view_trust_key_modal()].into();
+        }
+
+        if self.plugin_trust_modal.is_some() {
+            root = stack![root, self.view_plugin_trust_modal()].into();
         }
 
         root
@@ -10097,6 +10991,15 @@ impl RushHushApp {
                 )
                 .padding([10, 18]),
             );
+        }
+
+        if matches!(self.center_tab, CenterTab::Voice | CenterTab::Topo) {
+            if let Some(ch) = active_ch {
+                let rps = effective_room_plugins(ch);
+                if !rps.is_empty() {
+                    body = body.push(self.view_channel_room_plugins_bar(ch, rps));
+                }
+            }
         }
 
         match self.center_tab {
@@ -12132,6 +13035,16 @@ impl RushHushApp {
                 .color(th::ACCENT_SFU),
             );
         }
+        if let Some((_, rp)) = &prompt.pending_room_plugin {
+            col = col.push(
+                text(format!(
+                    "确认后将继续验证房间插件：{} v{}",
+                    rp.id, rp.version
+                ))
+                .size(12)
+                .color(th::ACCENT_SFU),
+            );
+        }
 
         col = col.push(
             row![
@@ -12165,6 +13078,774 @@ impl RushHushApp {
                 .style(th::panel(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.72))),
         )
         .on_press(Message::DenyTrustServerKey)
+        .into()
+    }
+
+    fn view_sidebar_room_plugin_row<'a>(
+        &'a self,
+        channel_id: &'a str,
+        rp: &'a RoomPlugin,
+    ) -> Element<'a, Message> {
+        let busy = self.room_plugin_busy_ids.contains(&rp.id);
+        let active_meta = self.open_web_ext_meta.get(&rp.id).filter(|m| {
+            m.launch_source == LaunchSource::RoomPlugin
+                && m.channel_id.as_deref() == Some(channel_id)
+        });
+        let is_open_here = active_meta.is_some();
+        let has_update = active_meta
+            .and_then(|m| m.opened_decl.as_ref())
+            .is_some_and(|opened| room_plugin_decl_changed(opened, rp));
+        let is_trusted = self
+            .current_server_origin_opt()
+            .and_then(|orig| self.room_plugin_trust_store.get(&orig, &rp.id))
+            .is_some();
+
+        let status_badge: Element<'a, Message> = if busy {
+            pill("验证中...", th::ACCENT_SFU_SOFT, th::ACCENT_SFU)
+        } else if has_update {
+            pill("有新版本", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)
+        } else if is_open_here {
+            pill("运行中", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+        } else if is_trusted {
+            pill_mono(format!("v{}", rp.version), th::STATUS_P2P_SOFT, th::STATUS_P2P)
+        } else {
+            pill_mono(
+                format!("v{}", rp.version),
+                th::BG_INPUT,
+                th::TEXT_MUTED,
+            )
+        };
+
+        let open_btn = button(
+            row![
+                text("🧩").size(11).color(th::ACCENT_SFU),
+                text(truncate_label(&rp.id, 16))
+                    .size(11)
+                    .font(th::MONO_FONT)
+                    .color(if is_open_here {
+                        th::TEXT_PRIMARY
+                    } else {
+                        th::TEXT_SECONDARY
+                    }),
+                container("").width(Length::Fill),
+                status_badge,
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 8])
+        .width(Length::Fill)
+        .style(th::btn_channel(is_open_here))
+        .on_press_maybe(if busy {
+            None
+        } else {
+            Some(Message::ClickRoomPlugin {
+                channel_id: channel_id.to_string(),
+                plugin: rp.clone(),
+            })
+        });
+
+        let mut line = row![open_btn].spacing(3).align_y(Alignment::Center);
+        if is_open_here && !busy {
+            line = line.push(
+                button(text("×").size(11))
+                    .padding([3, 6])
+                    .style(th::btn_secondary(false))
+                    .on_press(Message::CloseWebExtPlugin(rp.id.clone())),
+            );
+        }
+
+        container(line)
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 1.0,
+                right: 6.0,
+                bottom: 1.0,
+                left: 16.0,
+            })
+            .into()
+    }
+
+    fn view_dock_room_plugins_strip(&self) -> Element<'_, Message> {
+        let target_ch_id = self
+            .joined_voice_id
+            .as_deref()
+            .or(self.active_channel_id.as_deref());
+        let Some(ch) = target_ch_id.and_then(|id| self.channels.iter().find(|c| c.id == id))
+        else {
+            return container("").height(0).into();
+        };
+        let rps = effective_room_plugins(ch);
+        if rps.is_empty() {
+            return container("").height(0).into();
+        }
+
+        let mut col = column![
+            row![
+                text("房间插件").size(10).color(th::TEXT_MUTED),
+                container("").width(Length::Fill),
+                text(format!("{} 项", rps.len()))
+                    .size(10)
+                    .font(th::MONO_FONT)
+                    .color(th::ACCENT_SFU),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(4);
+
+        for rp in rps {
+            let busy = self.room_plugin_busy_ids.contains(&rp.id);
+            let active_meta = self.open_web_ext_meta.get(&rp.id).filter(|m| {
+                m.launch_source == LaunchSource::RoomPlugin
+                    && m.channel_id.as_deref() == Some(ch.id.as_str())
+            });
+            let is_open_here = active_meta.is_some();
+            let has_update = active_meta
+                .and_then(|m| m.opened_decl.as_ref())
+                .is_some_and(|opened| room_plugin_decl_changed(opened, rp));
+            let label = if busy {
+                format!("{} (验证中...)", truncate_label(&rp.id, 14))
+            } else if has_update {
+                format!("{} · 有新版本", truncate_label(&rp.id, 13))
+            } else if is_open_here {
+                format!("● {} v{}", truncate_label(&rp.id, 12), rp.version)
+            } else {
+                format!("🧩 {} v{}", truncate_label(&rp.id, 12), rp.version)
+            };
+
+            let mut item_row = row![
+                button(
+                    text(label)
+                        .size(11)
+                        .font(th::MONO_FONT)
+                        .color(if is_open_here {
+                            th::STATUS_P2P
+                        } else {
+                            th::TEXT_SECONDARY
+                        }),
+                )
+                .padding([4, 7])
+                .width(Length::Fill)
+                .style(th::btn_secondary(is_open_here))
+                .on_press_maybe(if busy {
+                    None
+                } else {
+                    Some(Message::ClickRoomPlugin {
+                        channel_id: ch.id.clone(),
+                        plugin: rp.clone(),
+                    })
+                }),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+
+            if is_open_here && !busy {
+                item_row = item_row.push(
+                    button(text("关闭").size(10))
+                        .padding([4, 6])
+                        .style(th::btn_danger)
+                        .on_press(Message::CloseWebExtPlugin(rp.id.clone())),
+                );
+            }
+            col = col.push(item_row);
+        }
+
+        container(col)
+            .padding(6)
+            .width(Length::Fill)
+            .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 6.0))
+            .into()
+    }
+
+    fn view_channel_room_plugins_bar<'a>(
+        &'a self,
+        ch: &'a Channel,
+        rps: &'a [RoomPlugin],
+    ) -> Element<'a, Message> {
+        let mut bar_col = column![
+            row![
+                text("频道推荐房间插件（点击后按需下载并校验，绝不自动运行）")
+                    .size(11)
+                    .color(th::TEXT_MUTED),
+                container("").width(Length::Fill),
+                pill_mono(
+                    format!("web-extension · {} 项", rps.len()),
+                    th::ACCENT_SFU_SOFT,
+                    th::ACCENT_SFU,
+                ),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+
+        let mut chips = row![].spacing(8).align_y(Alignment::Center);
+        for rp in rps {
+            let busy = self.room_plugin_busy_ids.contains(&rp.id);
+            let active_meta = self.open_web_ext_meta.get(&rp.id).filter(|m| {
+                m.launch_source == LaunchSource::RoomPlugin
+                    && m.channel_id.as_deref() == Some(ch.id.as_str())
+            });
+            let is_open_here = active_meta.is_some();
+            let has_update = active_meta
+                .and_then(|m| m.opened_decl.as_ref())
+                .is_some_and(|opened| room_plugin_decl_changed(opened, rp));
+
+            let mut chip_col = column![
+                row![
+                    text(format!("🧩 {}", rp.id))
+                        .size(12)
+                        .font(th::MONO_FONT)
+                        .color(th::TEXT_PRIMARY),
+                    pill_mono(
+                        format!("v{}", rp.version),
+                        th::BG_INPUT,
+                        th::TEXT_SECONDARY,
+                    ),
+                    if has_update {
+                        pill("有新版本", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)
+                    } else if is_open_here {
+                        pill("已打开", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+                    } else if let Some(perms) = &rp.permissions {
+                        pill(
+                            format!("{} 项权限", perms.len()),
+                            th::BG_INPUT,
+                            th::TEXT_MUTED,
+                        )
+                    } else {
+                        pill("沙箱插件", th::ACCENT_SFU_SOFT, th::ACCENT_SFU)
+                    },
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(3);
+
+            if let Some(note) = &rp.note {
+                if !note.trim().is_empty() {
+                    chip_col = chip_col.push(
+                        text(format!("管理员备注（未验证）：{}", truncate_label(note, 48)))
+                            .size(10)
+                            .color(th::TEXT_MUTED),
+                    );
+                }
+            }
+
+            let mut chip_row = row![
+                chip_col,
+                button(
+                    text(if busy {
+                        "验证中..."
+                    } else if has_update {
+                        "打开新版"
+                    } else if is_open_here {
+                        "运行中"
+                    } else {
+                        "打开"
+                    })
+                    .size(11),
+                )
+                .padding([5, 10])
+                .style(move |t, s| {
+                    if is_open_here && !has_update {
+                        th::btn_secondary(true)(t, s)
+                    } else {
+                        th::btn_primary(t, s)
+                    }
+                })
+                .on_press_maybe(if busy {
+                    None
+                } else {
+                    Some(Message::ClickRoomPlugin {
+                        channel_id: ch.id.clone(),
+                        plugin: rp.clone(),
+                    })
+                }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if is_open_here && !busy {
+                chip_row = chip_row.push(
+                    button(text("关闭").size(11))
+                        .padding([5, 8])
+                        .style(th::btn_danger)
+                        .on_press(Message::CloseWebExtPlugin(rp.id.clone())),
+                );
+            }
+
+            chips = chips.push(
+                container(chip_row)
+                    .padding([6, 10])
+                    .style(th::box_style(th::BG_SIDEBAR, th::BORDER_SUBTLE, 8.0)),
+            );
+        }
+
+        bar_col = bar_col.push(
+            scrollable(chips).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            )),
+        );
+
+        container(
+            container(bar_col)
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 8.0)),
+        )
+        .padding(Padding {
+            top: 8.0,
+            right: 18.0,
+            bottom: 0.0,
+            left: 18.0,
+        })
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn view_plugin_trust_modal(&self) -> Element<'_, Message> {
+        let Some(modal) = &self.plugin_trust_modal else {
+            return container("").into();
+        };
+
+        let is_reprompt = modal.previous_record.is_some();
+        let added_perms: HashSet<&str> = modal
+            .reasons
+            .iter()
+            .filter_map(|r| match r {
+                RepromptReason::PermissionUpgrade { added_permissions } => Some(added_permissions),
+                _ => None,
+            })
+            .flat_map(|v| v.iter().map(String::as_str))
+            .collect();
+
+        let title_str = if is_reprompt {
+            "插件权限或签名已变更 — 请重新确认授权"
+        } else if modal.channel_id.is_some() {
+            "首次打开房间插件 — 信任与权限确认"
+        } else {
+            "首次打开自定义界面插件 — 信任与权限确认"
+        };
+
+        let mut content = column![
+            row![
+                text(title_str).size(16).color(if is_reprompt {
+                    th::STATUS_RELAY
+                } else {
+                    th::TEXT_PRIMARY
+                }),
+                container("").width(Length::Fill),
+                button(text("×").size(15))
+                    .padding([2, 8])
+                    .style(th::btn_secondary(false))
+                    .on_press(Message::DenyPluginTrust),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        // Re-prompt diff banner (spec §9.1 & §9.4)
+        if is_reprompt {
+            let mut diff_col = column![
+                text("⚠ 检测到与上次批准记录存在安全差异，必须重新确认：")
+                    .size(12)
+                    .color(th::STATUS_RELAY),
+            ]
+            .spacing(4);
+            for reason in &modal.reasons {
+                match reason {
+                    RepromptReason::FirstOpen => {}
+                    RepromptReason::PermissionUpgrade { added_permissions } => {
+                        diff_col = diff_col.push(
+                            text(format!(
+                                "• 权限升级（新增）：{}",
+                                added_permissions.join(", ")
+                            ))
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::STATUS_DANGER),
+                        );
+                    }
+                    RepromptReason::SignerKeyChanged {
+                        previous_key_id,
+                        current_key_id,
+                    } => {
+                        diff_col = diff_col.push(
+                            text(format!(
+                                "• 签名公钥变更：{} → {}",
+                                previous_key_id.as_deref().unwrap_or("无"),
+                                current_key_id.as_deref().unwrap_or("无")
+                            ))
+                            .size(11)
+                            .font(th::MONO_FONT)
+                            .color(th::STATUS_DANGER),
+                        );
+                    }
+                    RepromptReason::SignatureDowngraded { previous, current } => {
+                        diff_col = diff_col.push(
+                            text(format!(
+                                "• 签名校验等级降级：{} → {}",
+                                previous.as_str(),
+                                current.as_str()
+                            ))
+                            .size(11)
+                            .color(th::STATUS_DANGER),
+                        );
+                    }
+                    RepromptReason::PackageSourceChanged { previous, current } => {
+                        diff_col = diff_col.push(
+                            text(format!("• 插件分发来源变化：\n  旧：{previous}\n  新：{current}"))
+                                .size(11)
+                                .font(th::MONO_FONT)
+                                .color(th::STATUS_RELAY),
+                        );
+                    }
+                }
+            }
+            content = content.push(
+                container(diff_col)
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 8.0)),
+            );
+        }
+
+        // Source block (spec §9.1: server name + full monospace host, channel name/id, package source)
+        let host_mono = display_server_host(&modal.server_origin);
+        let mut src_col = column![
+            row![
+                text("来源服务器：").size(11).color(th::TEXT_MUTED),
+                text(&modal.server_name).size(12).color(th::TEXT_PRIMARY),
+                pill_mono(&host_mono, th::BG_SURFACE, th::ACCENT_SFU),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(5);
+
+        if modal.server_origin != LOCAL_SERVER_ORIGIN {
+            src_col = src_col.push(
+                text(format!("服务端源：{}", modal.server_origin))
+                    .size(10)
+                    .font(th::MONO_FONT)
+                    .color(th::TEXT_MUTED),
+            );
+        }
+        if let (Some(ch_name), Some(ch_id)) = (&modal.channel_name, &modal.channel_id) {
+            src_col = src_col.push(
+                row![
+                    text("声明频道：").size(11).color(th::TEXT_MUTED),
+                    text(ch_name).size(12).color(th::TEXT_PRIMARY),
+                    text(format!("({ch_id})"))
+                        .size(10)
+                        .font(th::MONO_FONT)
+                        .color(th::TEXT_MUTED),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        src_col = src_col.push(
+            row![
+                text("包来源：").size(11).color(th::TEXT_MUTED),
+                pill(
+                    modal.package_source.display_label(),
+                    th::ACCENT_SFU_SOFT,
+                    th::ACCENT_SFU,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+        src_col = src_col.push(
+            text(modal.package_source.display_detail())
+                .size(10)
+                .font(th::MONO_FONT)
+                .color(th::TEXT_MUTED),
+        );
+
+        content = content.push(
+            container(src_col)
+                .padding(10)
+                .width(Length::Fill)
+                .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+        );
+
+        // Signed manifest metadata block (spec §9.1: always from signed manifest.json!)
+        let mut meta_col = column![
+            row![
+                text(&modal.manifest.name)
+                    .size(14)
+                    .color(th::TEXT_PRIMARY),
+                pill_mono(
+                    format!("v{}", modal.manifest.version),
+                    th::BG_SURFACE,
+                    th::TEXT_SECONDARY,
+                ),
+                pill(
+                    "自定义界面插件（沙箱 WebView）",
+                    th::ACCENT_SFU_SOFT,
+                    th::ACCENT_SFU,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text(format!("插件 ID（已签名清单）：{}", modal.manifest.id))
+                .size(11)
+                .font(th::MONO_FONT)
+                .color(th::TEXT_SECONDARY),
+        ]
+        .spacing(4);
+
+        if let Some(author) = &modal.manifest.author {
+            let author_line = match &author.url {
+                Some(u) => format!("作者：{} ({u})", author.name),
+                None => format!("作者：{}", author.name),
+            };
+            meta_col = meta_col.push(text(author_line).size(11).color(th::TEXT_MUTED));
+        }
+        if let Some(hp) = &modal.manifest.homepage {
+            meta_col = meta_col.push(
+                text(format!("主页：{hp}"))
+                    .size(10)
+                    .font(th::MONO_FONT)
+                    .color(th::TEXT_MUTED),
+            );
+        }
+        if !modal.manifest.description.trim().is_empty() {
+            meta_col = meta_col.push(
+                text(&modal.manifest.description)
+                    .size(11)
+                    .color(th::TEXT_SECONDARY),
+            );
+        }
+
+        content = content.push(
+            container(meta_col)
+                .padding(10)
+                .width(Length::Fill)
+                .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 8.0)),
+        );
+
+        // Signature status & signer block (spec §9.1)
+        let (sig_badge, sig_warn, sig_border) = match modal.signature_status {
+            SignatureStatus::Verified => (
+                pill("✓ 已验证签名", th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                None,
+                th::BORDER_SUBTLE,
+            ),
+            SignatureStatus::Untrusted => (
+                pill("⚠ 未验证签名", th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                Some("未验证 / 未签名，可能被篡改（仅开发者模式可达）"),
+                th::STATUS_DANGER,
+            ),
+            SignatureStatus::Unsigned => (
+                pill("⚠ 未签名插件", th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                Some("未验证 / 未签名，可能被篡改（仅开发者模式可达）"),
+                th::STATUS_DANGER,
+            ),
+        };
+        let (signer_short, signer_label) =
+            format_signer_display(modal.key_id.as_deref(), modal.signature_status);
+        let mut sig_col = column![
+            row![
+                text("签名校验状态：").size(11).color(th::TEXT_MUTED),
+                sig_badge,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                text("签名者：").size(11).color(th::TEXT_MUTED),
+                text(signer_short)
+                    .size(11)
+                    .font(th::MONO_FONT)
+                    .color(th::TEXT_PRIMARY),
+                pill(signer_label, th::BG_SURFACE, th::TEXT_SECONDARY),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(5);
+
+        if let Some(full_kid) = &modal.key_id {
+            sig_col = sig_col.push(
+                text(format!("完整指纹：{full_kid}"))
+                    .size(10)
+                    .font(th::MONO_FONT)
+                    .color(th::TEXT_MUTED),
+            );
+        }
+        if let Some(warn) = sig_warn {
+            sig_col = sig_col.push(text(warn).size(11).color(th::STATUS_DANGER));
+        }
+
+        content = content.push(
+            container(sig_col)
+                .padding(10)
+                .width(Length::Fill)
+                .style(th::box_style(th::BG_INPUT, sig_border, 8.0)),
+        );
+
+        // Requested permissions block (spec §9.1 risk-labelled table)
+        let mut perm_col = column![
+            text(format!(
+                "请求的权限列表（共 {} 项，授权后按全有或全无生效）：",
+                modal.manifest.permissions.len()
+            ))
+            .size(12)
+            .color(th::TEXT_PRIMARY),
+        ]
+        .spacing(6);
+
+        if modal.manifest.permissions.is_empty() {
+            perm_col = perm_col.push(text("不请求任何权限").size(12).color(th::STATUS_P2P));
+        } else {
+            for perm in &modal.manifest.permissions {
+                let info = permission_info(perm);
+                let (r_bg, r_fg) = match info.risk {
+                    PermissionRisk::High => (th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                    PermissionRisk::Medium => (th::STATUS_RELAY_SOFT, th::STATUS_RELAY),
+                    PermissionRisk::Low => (th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                };
+                let is_added = added_perms.contains(perm.as_str());
+                let mut p_header = row![
+                    pill_mono(perm, th::BG_SURFACE, th::TEXT_PRIMARY),
+                    pill(info.risk.label_zh(), r_bg, r_fg),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if is_added {
+                    p_header = p_header.push(pill(
+                        "新增权限",
+                        th::STATUS_DANGER_SOFT,
+                        th::STATUS_DANGER,
+                    ));
+                }
+                perm_col = perm_col.push(
+                    container(
+                        column![
+                            p_header,
+                            text(info.description_zh)
+                                .size(11)
+                                .color(th::TEXT_SECONDARY),
+                        ]
+                        .spacing(3),
+                    )
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .style(th::box_style(
+                        th::BG_RECESSED,
+                        if is_added {
+                            th::STATUS_DANGER
+                        } else {
+                            th::BORDER_SUBTLE
+                        },
+                        6.0,
+                    )),
+                );
+            }
+        }
+
+        content = content.push(
+            container(perm_col)
+                .padding(10)
+                .width(Length::Fill)
+                .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+        );
+
+        // Untrusted admin note block (spec §9.1)
+        if let Some(note) = &modal.admin_note {
+            content = content.push(
+                container(
+                    column![
+                        text("管理员备注（来自服务器管理员，未经验证）")
+                            .size(11)
+                            .color(th::STATUS_RELAY),
+                        text(note).size(12).color(th::TEXT_SECONDARY),
+                    ]
+                    .spacing(4),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(th::box_style(th::STATUS_RELAY_SOFT, th::BORDER_SUBTLE, 8.0)),
+            );
+        }
+
+        // Scrollable body + fixed action footer with default focus clearly on Deny (spec §9.2)
+        let deny_btn = container(
+            button(text("拒绝（默认 / Esc）").size(12))
+                .padding([8, 16])
+                .style(th::btn_danger)
+                .on_press(Message::DenyPluginTrust),
+        )
+        .padding(2)
+        .style(th::box_style(
+            iced::Color::TRANSPARENT,
+            th::STATUS_DANGER,
+            7.0,
+        ));
+
+        let allow_btn = button(
+            text(if modal.finalizing {
+                "正在安全解包..."
+            } else {
+                "允许并打开"
+            })
+            .size(12),
+        )
+        .padding([9, 18])
+        .style(th::btn_primary)
+        .on_press_maybe(if modal.finalizing {
+            None
+        } else {
+            Some(Message::ApprovePluginTrust)
+        });
+
+        let footer = column![
+            text("提示：按 Esc 或 Enter 将直接拒绝，拒绝后不会安装或执行任何插件代码。")
+                .size(10)
+                .color(th::TEXT_MUTED),
+            row![container("").width(Length::Fill), deny_btn, allow_btn]
+                .spacing(10)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
+        let outer = column![
+            scrollable(content).height(Length::Shrink),
+            container("")
+                .width(Length::Fill)
+                .height(1)
+                .style(th::panel(th::LINE_DIVIDER)),
+            footer,
+        ]
+        .spacing(12);
+
+        let card_border = if modal.signature_status.is_dev_warning() {
+            th::STATUS_DANGER
+        } else if is_reprompt {
+            th::STATUS_RELAY
+        } else {
+            th::BORDER_STRONG
+        };
+
+        let card = mouse_area(
+            container(outer)
+                .width(580)
+                .max_height(680)
+                .padding(20)
+                .style(th::box_style(th::BG_SIDEBAR, card_border, 12.0)),
+        )
+        .on_press(Message::Noop);
+
+        mouse_area(
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(th::panel(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.74))),
+        )
+        .on_press(Message::DenyPluginTrust)
         .into()
     }
 
@@ -12415,6 +14096,181 @@ impl RushHushApp {
             list_col = list_col.push(
                 container(ck_col)
                     .padding(12)
+                    .width(Length::Fill)
+                    .style(th::card_style(th::BORDER_SUBTLE)),
+            );
+        }
+
+        // Section 0: Authorized roomPlugins & WebExtension trust records (desktop#8, spec §9.3)
+        {
+            let mut auth_header = row![
+                text("已授权房间插件（WebExtension 信任记录）")
+                    .size(13)
+                    .color(th::TEXT_PRIMARY),
+                container("").width(Length::Fill),
+                text(format!("{} 条", self.room_plugin_trust_store.records.len()))
+                    .size(11)
+                    .color(th::TEXT_MUTED),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if let Some(cur_origin) = self.current_server_origin_opt() {
+                let cur_count = self
+                    .room_plugin_trust_store
+                    .records_for_server(&cur_origin)
+                    .len();
+                if cur_count > 0 {
+                    auth_header = auth_header.push(
+                        button(text(format!("撤销当前服务器全部 ({cur_count})")).size(11))
+                            .padding([4, 10])
+                            .style(th::btn_danger)
+                            .on_press(Message::RevokeAllRoomPluginsForServer(cur_origin)),
+                    );
+                }
+            }
+
+            let mut auth_section = column![auth_header].spacing(10);
+            if self.room_plugin_trust_store.records.is_empty() {
+                auth_section = auth_section.push(
+                    text("尚未授权任何房间插件或沙箱 WebExtension。首次点击频道内房间插件时将弹出权限确认框。")
+                        .size(12)
+                        .color(th::TEXT_MUTED),
+                );
+            } else {
+                for rec in &self.room_plugin_trust_store.records {
+                    let is_open = self
+                        .open_web_ext_meta
+                        .get(&rec.plugin_id)
+                        .is_some_and(|m| m.server_origin == rec.server_origin);
+                    let (sig_lbl, sig_bg, sig_fg) = match rec.signature_status {
+                        SignatureStatus::Verified => {
+                            ("已验签", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+                        }
+                        SignatureStatus::Untrusted => (
+                            "⚠ 未受信签名",
+                            th::STATUS_DANGER_SOFT,
+                            th::STATUS_DANGER,
+                        ),
+                        SignatureStatus::Unsigned => (
+                            "⚠ 未签名",
+                            th::STATUS_DANGER_SOFT,
+                            th::STATUS_DANGER,
+                        ),
+                    };
+                    let origin_label = if rec.server_origin == LOCAL_SERVER_ORIGIN {
+                        "本地已安装 (local)".to_string()
+                    } else {
+                        rec.server_origin.clone()
+                    };
+                    let display_name = if rec.plugin_name.is_empty() {
+                        rec.plugin_id.as_str()
+                    } else {
+                        rec.plugin_name.as_str()
+                    };
+
+                    let mut badges = row![
+                        pill(sig_lbl, sig_bg, sig_fg),
+                        pill(
+                            if rec.package_source_label.is_empty() {
+                                rec.package_source.as_str()
+                            } else {
+                                rec.package_source_label.as_str()
+                            },
+                            th::ACCENT_SFU_SOFT,
+                            th::ACCENT_SFU,
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+                    if is_open {
+                        badges = badges.push(pill("运行中", th::STATUS_P2P_SOFT, th::STATUS_P2P));
+                    }
+                    if let Some(kid) = &rec.key_id {
+                        let (short_kid, _) =
+                            format_signer_display(Some(kid.as_str()), rec.signature_status);
+                        badges = badges.push(pill_mono(short_kid, th::BG_INPUT, th::TEXT_MUTED));
+                    }
+
+                    let mut rec_col = column![
+                        row![
+                            column![
+                                row![
+                                    text(display_name).size(13).color(th::TEXT_PRIMARY),
+                                    text(format!("v{}", rec.version))
+                                        .size(11)
+                                        .font(th::MONO_FONT)
+                                        .color(th::TEXT_MUTED),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                                text(format!("{}  ·  {}", rec.plugin_id, origin_label))
+                                    .size(11)
+                                    .font(th::MONO_FONT)
+                                    .color(th::TEXT_MUTED),
+                            ]
+                            .spacing(2),
+                            container("").width(Length::Fill),
+                            button(text("撤销授权").size(11))
+                                .padding([5, 10])
+                                .style(th::btn_danger)
+                                .on_press(Message::RevokeRoomPluginTrust {
+                                    server_origin: rec.server_origin.clone(),
+                                    plugin_id: rec.plugin_id.clone(),
+                                }),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        badges,
+                    ]
+                    .spacing(6);
+
+                    if rec.granted_permissions.is_empty() {
+                        rec_col = rec_col.push(
+                            text("已授权限：无权限")
+                                .size(11)
+                                .color(th::TEXT_MUTED),
+                        );
+                    } else {
+                        let mut p_row =
+                            row![text("已授权限：").size(11).color(th::TEXT_MUTED)].spacing(5);
+                        for p in &rec.granted_permissions {
+                            p_row = p_row.push(pill_mono(p, th::BG_INPUT, th::TEXT_SECONDARY));
+                        }
+                        rec_col = rec_col.push(p_row);
+                    }
+                    let ch_summary = if rec.channel_ids_seen.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ·  已用于 {} 个频道", rec.channel_ids_seen.len())
+                    };
+                    rec_col = rec_col.push(
+                        text(format!("批准时间：{}{}  ·  来源：{}", rec.approved_at, ch_summary, rec.package_source))
+                            .size(10)
+                            .font(th::MONO_FONT)
+                            .color(th::TEXT_MUTED),
+                    );
+
+                    auth_section = auth_section.push(
+                        container(rec_col)
+                            .padding(12)
+                            .width(Length::Fill)
+                            .style(th::box_style(
+                                th::BG_RECESSED,
+                                if rec.signature_status.is_dev_warning() {
+                                    th::STATUS_DANGER
+                                } else {
+                                    th::BORDER_SUBTLE
+                                },
+                                8.0,
+                            )),
+                    );
+                }
+            }
+
+            list_col = list_col.push(
+                container(auth_section)
+                    .padding(16)
                     .width(Length::Fill)
                     .style(th::card_style(th::BORDER_SUBTLE)),
             );
