@@ -7,19 +7,19 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use rushhush_desktop_core::easytier_config::{
+use rushhush_core::easytier_config::{
     load_easytier_config, save_easytier_config, EasyTierUserConfig,
 };
-use rushhush_desktop_core::plugin_host::{
+use rushhush_core::plugin_host::{
     build_easytier_ui_specs, EasyTierPluginStatus, EasyTierSessionStatus, CAP_GAME_LAN,
     CAP_MESH_EASYTIER, EASYTIER_PLUGIN_ID,
 };
-use rushhush_desktop_core::plugin_ipc::{
+use rushhush_core::plugin_ipc::{
     connect_ipc_client, decode_json, encode_json, read_frame, write_frame, ControlReqPayload,
     ControlRespPayload, EventPayload, FrameKind, HelloPayload, PluginIpcStream, UiActionPayload,
     UiSpecPayload, ENV_PLUGIN_ID, ENV_PLUGIN_IPC, ENV_PLUGIN_TOKEN, PLUGIN_API_VERSION,
 };
-use rushhush_desktop_core::sidecar::{
+use rushhush_core::sidecar::{
     resolve_easytier_binary_with_override, MeshLaunchConfig, SidecarManager,
 };
 use tokio::io::WriteHalf;

@@ -5309,28 +5309,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "rushhush-desktop"
+name = "rushhush-core"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "cpal",
  "deep-filter-rt",
- "embed-resource",
  "futures-util",
  "getrandom 0.2.17",
  "hex",
- "iced",
  "mousiki",
  "ndarray",
  "nnnoiseless",
  "reqwest",
- "rfd",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite",
  "webrtc",
+]
+
+[[package]]
+name = "rushhush-desktop"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "iced",
+ "rfd",
+ "rushhush-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "rushhush-plugin-easytier"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "rushhush-core",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

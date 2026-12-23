@@ -30,39 +30,43 @@ The native cross-platform desktop client for **RushHush** (Windows / Linux / mac
 
 ```text
 .github/workflows/
-├── ci.yml                              # Windows & Linux cargo check + cargo test gate
+├── ci.yml                              # Windows & Linux cargo check/test --workspace gate
 └── release.yml                         # Win/Linux/macOS release build + plugin bundling
-src-tauri/
-├── Cargo.toml                          # Two binaries: rushhush-desktop + rushhush-plugin-easytier
+src-tauri/                              # Cargo workspace root (shared Cargo.lock & target/)
+├── Cargo.toml                          # [workspace] + rushhush-desktop app package
+├── build.rs                            # Windows icon resource embedding (icons/app.rc)
 ├── plugins/rushhush.easytier/
 │   └── manifest.json                   # External EasyTier plugin manifest
 ├── binaries/                           # Optional bundled easytier-core-<target-triple>[.exe]
 ├── icons/                              # App icons
-├── tests/
-│   └── plugin_easytier_ipc.rs          # Real subprocess E2E IPC / config RPC / crash test
-└── src/
-    ├── main.rs                         # iced 0.14 multi-window entrypoint & UI views
-    ├── lib.rs                          # rushhush_desktop_core exports
-    ├── ui_theme.rs                     # Graphite palette & iced widget styles
-    ├── api_client.rs                   # REST / WS client (dynamic capabilities & attachments)
-    ├── config_store.rs                 # App config persistence (disabled_plugins / overlay_*)
-    ├── easytier_config.rs              # 5-group EasyTier config, validation & ticket merge
-    ├── sidecar.rs                      # easytier-core lifecycle, CLI/TOML & 120-line drain
-    ├── commands.rs                     # AppRuntime, ticket merging & audio wrappers
-    ├── native_audio.rs                 # cpal 0.18 native capture/mixing/cues
-    ├── audio_dsp.rs                    # DeepFilterNet3 + RNNoise + 80Hz HPF + VAD Gate
-    ├── audio_quality.rs                # 4-tier Opus bitrate & adaptive cap logic
-    ├── audio_frame.rs                  # 16-byte Opus-over-EasyTier frame codec
-    ├── jitter_buffer.rs                # Reordering & key-revision filtering
-    ├── p2p_engine.rs / p2p_bridge.rs   # P2P UDP bridge & RTT probing
-    ├── sfu_client.rs                   # webrtc 0.17 SFU client
-    ├── overlay.rs                      # Overlay layout, hotkey polling & Win32 tool styles
-    ├── ptt.rs                          # Global Push-to-Talk
-    ├── plugin_manifest.rs              # Discovery, ID sanitization & SHA-256 verification
-    ├── plugin_ipc.rs                   # Named Pipe / UDS + 9B framing + token auth
-    ├── plugin_ui.rs                    # Declarative UiNode, validation & PluginUiDrafts
-    ├── plugin_host.rs                  # PluginHost, Builtin Fallback & typed RPCs
-    └── bin/plugin_easytier.rs          # Standalone dual-session EasyTier plugin binary
+├── src/                                # rushhush-desktop: pure Rust iced 0.14 UI shell (zero WebView)
+│   ├── main.rs                         # iced 0.14 multi-window entrypoint & UI views
+│   └── ui_theme.rs                     # Graphite palette & iced widget styles
+└── crates/
+    ├── rushhush-core/                  # Core library rushhush_core (audio / SFU / signaling / plugin host, no UI deps)
+    │   └── src/
+    │       ├── lib.rs                  # Module exports + dev_asset_root() (dev-time plugins/ binaries/ lookup)
+    │       ├── api_client.rs           # REST / WS client (dynamic capabilities & attachments)
+    │       ├── config_store.rs         # App config persistence (disabled_plugins / overlay_*)
+    │       ├── easytier_config.rs      # 5-group EasyTier config, validation & ticket merge
+    │       ├── sidecar.rs              # easytier-core lifecycle, CLI/TOML & 120-line drain
+    │       ├── commands.rs             # AppRuntime, ticket merging & audio wrappers
+    │       ├── native_audio.rs         # cpal 0.18 native capture/mixing/cues
+    │       ├── audio_dsp.rs            # DeepFilterNet3 + RNNoise + 80Hz HPF + VAD Gate
+    │       ├── audio_quality.rs        # 4-tier Opus bitrate & adaptive cap logic
+    │       ├── audio_frame.rs          # 16-byte Opus-over-EasyTier frame codec
+    │       ├── jitter_buffer.rs        # Reordering & key-revision filtering
+    │       ├── p2p_engine.rs / p2p_bridge.rs # P2P UDP bridge & RTT probing
+    │       ├── sfu_client.rs           # webrtc 0.17 SFU client
+    │       ├── overlay.rs              # Overlay layout, hotkey polling & Win32 tool styles
+    │       ├── ptt.rs                  # Global Push-to-Talk
+    │       ├── plugin_manifest.rs      # Discovery, ID sanitization & SHA-256 verification
+    │       ├── plugin_ipc.rs           # Named Pipe / UDS + 9B framing + token auth
+    │       ├── plugin_ui.rs            # Declarative UiNode, validation & PluginUiDrafts
+    │       └── plugin_host.rs          # PluginHost, Builtin Fallback & typed RPCs
+    └── rushhush-plugin-easytier/       # V1 standalone sidecar plugin
+        ├── src/main.rs                 # Standalone dual-session EasyTier plugin binary
+        └── tests/plugin_easytier_ipc.rs # Real subprocess E2E IPC / config RPC / crash test
 ```
 
 ## Plugin & Config Locations
@@ -88,21 +92,21 @@ src-tauri/
 ```bash
 cd src-tauri
 
-# Type-check all targets (app, plugin binary, integration tests)
-cargo check --all-targets
+# Type-check every workspace target (rushhush-core, app, plugin binary, integration tests)
+cargo check --workspace --all-targets
 
-# Run unit tests and real subprocess E2E IPC test
-cargo test
+# Run all unit tests and the real subprocess E2E IPC test
+cargo test --workspace
 
 # Build release binaries (rushhush-desktop & rushhush-plugin-easytier)
-cargo build --release
+cargo build --workspace --release
 ```
 
 > Release binaries are emitted under `src-tauri/target/release/`.
 
 ## GitHub Actions & Releases
 
-- `.github/workflows/ci.yml` — Runs `cargo check --all-targets` and `cargo test` on `ubuntu-latest` and `windows-latest`.
+- `.github/workflows/ci.yml` — Runs `cargo check --workspace --all-targets`, `cargo test --workspace` and a `--no-default-features` check on `ubuntu-latest` and `windows-latest`.
 - `.github/workflows/release.yml` — Builds Windows / Linux / macOS archives including `plugins/rushhush.easytier/` (`rushhush-plugin-easytier` + `manifest.json`) and publishes GitHub Releases with `SHA256SUMS.txt` on `v*` tags.
 
 ## LGPL-3.0 Compliance

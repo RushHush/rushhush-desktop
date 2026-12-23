@@ -117,7 +117,7 @@ pub fn resolve_sidecar_binary() -> PathBuf {
             }
         }
     }
-    let dev_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let dev_candidate = crate::dev_asset_root()
         .join("binaries")
         .join(triple_name);
     if dev_candidate.exists() {

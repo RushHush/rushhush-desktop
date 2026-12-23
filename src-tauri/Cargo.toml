@@ -1,35 +1,33 @@
-[package]
-name = "rushhush-desktop"
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/rushhush-core",
+    "crates/rushhush-plugin-easytier",
+]
+# Plain `cargo build` / `cargo test` from `src-tauri/` covers every crate (same as `--workspace`).
+default-members = [
+    ".",
+    "crates/rushhush-core",
+    "crates/rushhush-plugin-easytier",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
-description = "RushHush native Rust desktop client (iced 0.14 GPU UI + DeepFilterNet3 + RNNoise + cpal + EasyTier sidecar)"
 
-[lib]
-name = "rushhush_desktop_core"
-path = "src/lib.rs"
-
-[[bin]]
-name = "rushhush-desktop"
-path = "src/main.rs"
-
-[[bin]]
-name = "rushhush-plugin-easytier"
-path = "src/bin/plugin_easytier.rs"
-
-[features]
-default = ["deepfilternet"]
-deepfilternet = ["dep:deep-filter-rt", "dep:ndarray"]
-
-[dependencies]
+[workspace.dependencies]
+rushhush-core = { path = "crates/rushhush-core", default-features = false }
 bytes = "1"
 cpal = "0.18"
-deep-filter-rt = { version = "0.2", optional = true }
+deep-filter-rt = "0.2"
+embed-resource = "3"
 futures-util = "0.3"
 getrandom = "0.2"
 hex = "0.4"
 iced = { version = "0.14", features = ["tokio", "advanced-shaping", "image"] }
 mousiki = "0.2"
-ndarray = { version = "0.17", optional = true }
+ndarray = "0.17"
 nnnoiseless = "0.5"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "multipart"] }
 rfd = "0.15"
@@ -40,5 +38,33 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 webrtc = "0.17"
 
+# ---------------------------------------------------------------------------
+# `rushhush-desktop`: pure Rust iced 0.14 GPU UI shell (main window, overlay,
+# plugin slot rendering). All media / network / plugin-host logic lives in
+# `crates/rushhush-core`; the V1 EasyTier sidecar lives in
+# `crates/rushhush-plugin-easytier`.
+# ---------------------------------------------------------------------------
+[package]
+name = "rushhush-desktop"
+version.workspace = true
+edition.workspace = true
+description = "RushHush native Rust desktop client (iced 0.14 GPU UI + DeepFilterNet3 + RNNoise + cpal + EasyTier sidecar)"
+default-run = "rushhush-desktop"
+
+[[bin]]
+name = "rushhush-desktop"
+path = "src/main.rs"
+
+[features]
+default = ["deepfilternet"]
+deepfilternet = ["rushhush-core/deepfilternet"]
+
+[dependencies]
+rushhush-core = { workspace = true }
+iced = { workspace = true }
+rfd = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
 [build-dependencies]
-embed-resource = "3"
+embed-resource = { workspace = true }

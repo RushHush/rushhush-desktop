@@ -4,16 +4,16 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rushhush_desktop_core::easytier_config::{
+use rushhush_core::easytier_config::{
     EasyTierUserConfig, IpAssignMode, ENV_EASYTIER_CONFIG_PATH,
 };
-use rushhush_desktop_core::plugin_host::{
+use rushhush_core::plugin_host::{
     HostEvent, PluginHost, PluginRuntimeState, CAP_GAME_LAN, CAP_MESH_EASYTIER, CAP_VOICE_OPUS,
     EASYTIER_PLUGIN_ID,
 };
-use rushhush_desktop_core::plugin_manifest::{PluginDescriptor, PluginManifest, PluginSource};
-use rushhush_desktop_core::plugin_ui::PluginSlot;
-use rushhush_desktop_core::sidecar::{MeshLaunchConfig, PortForward};
+use rushhush_core::plugin_manifest::{PluginDescriptor, PluginManifest, PluginSource};
+use rushhush_core::plugin_ui::PluginSlot;
+use rushhush_core::sidecar::{MeshLaunchConfig, PortForward};
 
 fn easytier_descriptor() -> PluginDescriptor {
     let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_rushhush-plugin-easytier"));

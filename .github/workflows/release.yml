@@ -54,9 +54,9 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
-      - name: Build release binary
+      - name: Build release binaries
         working-directory: src-tauri
-        run: cargo build --release
+        run: cargo build --workspace --release --locked
 
       - name: Package (Windows)
         if: matrix.archive == 'zip'

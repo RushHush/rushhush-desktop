@@ -470,7 +470,7 @@ pub fn resolve_easytier_binary(extra_dirs: &[PathBuf]) -> PathBuf {
         }
     }
 
-    let manifest_binaries = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+    let manifest_binaries = crate::dev_asset_root().join("binaries");
     for name in [triple_name, exe_name] {
         let candidate = manifest_binaries.join(name);
         if candidate.exists() {

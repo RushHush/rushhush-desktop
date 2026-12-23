@@ -30,39 +30,43 @@
 
 ```text
 .github/workflows/
-├── ci.yml                              # Windows & Linux cargo check + cargo test 门禁
+├── ci.yml                              # Windows & Linux cargo check/test --workspace 门禁
 └── release.yml                         # Win/Linux/macOS 构建并打包主程序与插件发布 Release
-src-tauri/
-├── Cargo.toml                          # 双二进制目标：rushhush-desktop + rushhush-plugin-easytier
+src-tauri/                              # Cargo Workspace 根（共享 Cargo.lock 与 target/）
+├── Cargo.toml                          # [workspace] + rushhush-desktop 主程序包
+├── build.rs                            # Windows 图标资源嵌入（icons/app.rc）
 ├── plugins/rushhush.easytier/
 │   └── manifest.json                   # EasyTier 外置插件清单
 ├── binaries/                           # 可选随包 easytier-core-<target-triple>[.exe]
 ├── icons/                              # 应用图标资源
-├── tests/
-│   └── plugin_easytier_ipc.rs          # 真实子进程 E2E IPC / 配置 RPC / 崩溃隔离测试
-└── src/
-    ├── main.rs                         # iced 0.14 多窗口主程序与全部 UI 视图
-    ├── lib.rs                          # rushhush_desktop_core 库导出
-    ├── ui_theme.rs                     # 中性石墨灰配色与控件样式
-    ├── api_client.rs                   # REST / WS 客户端（动态能力上报 + 附件上传/下载）
-    ├── config_store.rs                 # 客户端配置持久化（含 disabled_plugins / overlay_*）
-    ├── easytier_config.rs              # EasyTier 5 组用户配置、互斥校验与频道票据合并
-    ├── sidecar.rs                      # easytier-core 启停、CLI/TOML 生成与 120 行日志排空
-    ├── commands.rs                     # AppRuntime、票据合并与原生音频控制封装
-    ├── native_audio.rs                 # cpal 0.18 原生采集/混音/提示音
-    ├── audio_dsp.rs                    # DeepFilterNet3 + RNNoise + 80Hz HPF + VAD Gate
-    ├── audio_quality.rs                # 四档 Opus 码率与自适应上限
-    ├── audio_frame.rs                  # 16B Opus-over-EasyTier 帧头编解码
-    ├── jitter_buffer.rs                # 乱序重排与密钥版本校验
-    ├── p2p_engine.rs / p2p_bridge.rs   # P2P UDP 桥接与 RTT 探测
-    ├── sfu_client.rs                   # webrtc 0.17 SFU 客户端
-    ├── overlay.rs                      # 悬浮窗定位、热键轮询与 Win32 工具窗样式
-    ├── ptt.rs                          # 全局按键说话
-    ├── plugin_manifest.rs              # 插件目录扫描、ID 校验与 SHA-256 校验
-    ├── plugin_ipc.rs                   # Named Pipe / UDS + 9B 分帧 + 令牌鉴权
-    ├── plugin_ui.rs                    # 声明式 UiNode、槽位校验与 PluginUiDrafts
-    ├── plugin_host.rs                  # PluginHost、Builtin Fallback 与类型化 RPC
-    └── bin/plugin_easytier.rs          # 独立双会话 rushhush-plugin-easytier 插件进程
+├── src/                                # rushhush-desktop：纯 Rust iced 0.14 UI 外壳（零 WebView）
+│   ├── main.rs                         # iced 0.14 多窗口主程序与全部 UI 视图
+│   └── ui_theme.rs                     # 中性石墨灰配色与控件样式
+└── crates/
+    ├── rushhush-core/                  # 核心库 rushhush_core（音频 / SFU / 信令 / 插件宿主，无 UI 依赖）
+    │   └── src/
+    │       ├── lib.rs                  # 模块导出 + dev_asset_root()（开发态 plugins/ binaries/ 定位）
+    │       ├── api_client.rs           # REST / WS 客户端（动态能力上报 + 附件上传/下载）
+    │       ├── config_store.rs         # 客户端配置持久化（含 disabled_plugins / overlay_*）
+    │       ├── easytier_config.rs      # EasyTier 5 组用户配置、互斥校验与频道票据合并
+    │       ├── sidecar.rs              # easytier-core 启停、CLI/TOML 生成与 120 行日志排空
+    │       ├── commands.rs             # AppRuntime、票据合并与原生音频控制封装
+    │       ├── native_audio.rs         # cpal 0.18 原生采集/混音/提示音
+    │       ├── audio_dsp.rs            # DeepFilterNet3 + RNNoise + 80Hz HPF + VAD Gate
+    │       ├── audio_quality.rs        # 四档 Opus 码率与自适应上限
+    │       ├── audio_frame.rs          # 16B Opus-over-EasyTier 帧头编解码
+    │       ├── jitter_buffer.rs        # 乱序重排与密钥版本校验
+    │       ├── p2p_engine.rs / p2p_bridge.rs # P2P UDP 桥接与 RTT 探测
+    │       ├── sfu_client.rs           # webrtc 0.17 SFU 客户端
+    │       ├── overlay.rs              # 悬浮窗定位、热键轮询与 Win32 工具窗样式
+    │       ├── ptt.rs                  # 全局按键说话
+    │       ├── plugin_manifest.rs      # 插件目录扫描、ID 校验与 SHA-256 校验
+    │       ├── plugin_ipc.rs           # Named Pipe / UDS + 9B 分帧 + 令牌鉴权
+    │       ├── plugin_ui.rs            # 声明式 UiNode、槽位校验与 PluginUiDrafts
+    │       └── plugin_host.rs          # PluginHost、Builtin Fallback 与类型化 RPC
+    └── rushhush-plugin-easytier/       # V1 独立 Sidecar 插件
+        ├── src/main.rs                 # 独立双会话 rushhush-plugin-easytier 插件进程
+        └── tests/plugin_easytier_ipc.rs # 真实子进程 E2E IPC / 配置 RPC / 崩溃隔离测试
 ```
 
 ## 插件与配置目录优先级
@@ -88,21 +92,21 @@ src-tauri/
 ```bash
 cd src-tauri
 
-# 静态检查全部目标（含主程序、插件二进制与集成测试）
-cargo check --all-targets
+# 静态检查整个 workspace 全部目标（rushhush-core、主程序、插件二进制与集成测试）
+cargo check --workspace --all-targets
 
-# 运行单元测试与真实插件进程 E2E IPC 测试
-cargo test
+# 运行全部单元测试与真实插件进程 E2E IPC 测试
+cargo test --workspace
 
 # 构建 Release 双二进制产物（rushhush-desktop 与 rushhush-plugin-easytier）
-cargo build --release
+cargo build --workspace --release
 ```
 
 > Release 构建完成后产物位于 `src-tauri/target/release/`（Windows 为 `rushhush-desktop.exe` 和 `rushhush-plugin-easytier.exe`）。
 
 ## GitHub Actions 与 Release
 
-- `.github/workflows/ci.yml`：在 `ubuntu-latest` 与 `windows-latest` 执行 `cargo check --all-targets` 与 `cargo test`。
+- `.github/workflows/ci.yml`：在 `ubuntu-latest` 与 `windows-latest` 执行 `cargo check --workspace --all-targets`、`cargo test --workspace` 与 `--no-default-features` 检查。
 - `.github/workflows/release.yml`：推送 `v*` 标签时构建 Windows / Linux / macOS 发行包，将 `rushhush-plugin-easytier(.exe)` 与 `manifest.json` 一并打包至 `plugins/rushhush.easytier/` 并发布 GitHub Release（附 `SHA256SUMS.txt`）。
 
 ## LGPL-3.0 合规说明
