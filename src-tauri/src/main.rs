@@ -1287,9 +1287,13 @@ impl RushHushApp {
             return;
         }
         self.sync_web_ext_host_snapshot();
-        if self.web_ext_last_voice_push.elapsed() >= Duration::from_millis(250) {
-            let now_voice = self.current_bridge_voice_state();
-            if self.web_ext_last_voice_state.as_ref() != Some(&now_voice) {
+        let now_voice = self.current_bridge_voice_state();
+        let prev_voice = self.web_ext_last_voice_state.as_ref();
+        if prev_voice != Some(&now_voice) {
+            let gamelan_changed = prev_voice.is_some_and(|prev| prev.has_game_lan_diff(&now_voice));
+            if gamelan_changed
+                || self.web_ext_last_voice_push.elapsed() >= Duration::from_millis(250)
+            {
                 self.web_ext_mgr.broadcast_event(
                     BridgeEventKind::VoiceStateChanged,
                     now_voice.to_wire_value(),
