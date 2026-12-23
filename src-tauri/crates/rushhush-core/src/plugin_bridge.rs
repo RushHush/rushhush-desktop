@@ -3869,6 +3869,20 @@ pub async fn proxy_message_list(
             "not connected to server",
         ));
     }
+    if !is_valid_id_token(channel_id) {
+        return Err(BridgeError::new(
+            BridgeErrorCode::InvalidParams,
+            "invalid channelId",
+        ));
+    }
+    if let Some(b) = before {
+        if !is_valid_id_token(b) {
+            return Err(BridgeError::new(
+                BridgeErrorCode::InvalidParams,
+                "invalid before cursor",
+            ));
+        }
+    }
     let base = server_url.trim().trim_end_matches('/');
     let mut url = format!("{base}/api/v1/channels/{channel_id}/messages?limit={limit}");
     if let Some(b) = before {
@@ -3921,6 +3935,12 @@ pub async fn proxy_message_send(
         return Err(BridgeError::new(
             BridgeErrorCode::Unavailable,
             "not connected to server",
+        ));
+    }
+    if !is_valid_id_token(channel_id) {
+        return Err(BridgeError::new(
+            BridgeErrorCode::InvalidParams,
+            "invalid channelId",
         ));
     }
     let base = server_url.trim().trim_end_matches('/');

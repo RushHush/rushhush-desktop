@@ -19,7 +19,7 @@
 //!   `update_host_snapshot` so `desktop#8` (`roomPlugins`) can reuse it directly.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,6 +186,41 @@ pub fn maybe_run_child_process() -> Option<i32> {
 // Parent-side window manager (zero WebView instances until `open_plugin`)
 // ---------------------------------------------------------------------------
 
+/// Reads a single `\n`-delimited UTF-8 line capped at `max_bytes` so a
+/// misbehaving child cannot exhaust host memory by omitting newlines.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.take(limit).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        // Drain remainder of the oversized line up to '\n' without losing the next line.
+        if !buf.ends_with(b"\n") {
+            loop {
+                let available = reader.fill_buf()?;
+                if available.is_empty() {
+                    break;
+                }
+                if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = available.len();
+                reader.consume(len);
+            }
+        }
+        return Ok(Some(String::new()));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 struct OpenWindowEntry {
     session: Arc<Mutex<BridgeSession>>,
     cmd_tx: mpsc::Sender<ChildCommand>,
@@ -235,36 +270,45 @@ impl WebExtWindowManager {
         cfg!(feature = "web-extension-window")
     }
 
-    /// Updates the host state snapshot and pushes `channel.currentChanged` to any
-    /// `user`-launched open plugin windows whose active context channel changed.
+    /// Updates the host state snapshot and pushes `channel.currentChanged` when
+    /// a `user`-launched window's active channel switches OR when any open window's
+    /// context channel attributes are modified by `channel.updated` (§4.4).
     pub fn update_host_snapshot(&mut self, next: HostBridgeSnapshot) {
         self.reap_exited_entries();
-        let prev_active = {
+        let prev = {
             let mut guard = self.snapshot.lock().unwrap();
-            let old = guard.active_channel_id.clone();
-            *guard = next.clone();
-            old
+            std::mem::replace(&mut *guard, next.clone())
         };
-        if prev_active != next.active_channel_id {
-            let current_ch = next
-                .active_channel_id
-                .as_deref()
-                .and_then(|cid| next.channels.iter().find(|c| c.id == cid))
-                .cloned();
-            let payload = json!({ "channel": current_ch });
-            for entry in self.windows.values() {
-                if let Ok(mut sess) = entry.session.lock() {
-                    if sess.launch_source() == LaunchSource::User {
+        let lookup_ch = |snap: &HostBridgeSnapshot, cid: Option<&str>| -> Option<ChannelSummary> {
+            let id = cid?;
+            snap.channels.iter().find(|c| c.id == id).cloned()
+        };
+        for entry in self.windows.values() {
+            if let Ok(mut sess) = entry.session.lock() {
+                let (old_ch, new_ch) = match sess.launch_source() {
+                    LaunchSource::User => {
+                        let old_c = lookup_ch(&prev, sess.context_channel_id());
                         sess.set_user_context_channel(next.active_channel_id.clone());
-                        if let Some(ev_json) = sess.prepare_event(
-                            BridgeEventKind::ChannelCurrentChanged,
-                            payload.clone(),
-                            None,
-                        ) {
-                            let _ = entry
-                                .cmd_tx
-                                .send(ChildCommand::EvalBridge { json_payload: ev_json });
-                        }
+                        let new_c = lookup_ch(&next, next.active_channel_id.as_deref());
+                        (old_c, new_c)
+                    }
+                    LaunchSource::RoomPlugin => {
+                        let fixed = sess.context_channel_id().map(str::to_string);
+                        let old_c = lookup_ch(&prev, fixed.as_deref());
+                        let new_c = lookup_ch(&next, fixed.as_deref());
+                        (old_c, new_c)
+                    }
+                };
+                if old_ch != new_ch {
+                    let payload = json!({ "channel": new_ch });
+                    if let Some(ev_json) = sess.prepare_event(
+                        BridgeEventKind::ChannelCurrentChanged,
+                        payload,
+                        None,
+                    ) {
+                        let _ = entry
+                            .cmd_tx
+                            .send(ChildCommand::EvalBridge { json_payload: ev_json });
                     }
                 }
             }
@@ -692,19 +736,11 @@ struct ReaderThreadCtx {
 
 fn run_parent_reader_loop(stdout: std::process::ChildStdout, ctx: ReaderThreadCtx) {
     let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
     let mut close_reason = ClosingReason::UserClosed;
     let mut security_violation: Option<String> = None;
 
-    loop {
-        line.clear();
-        let Ok(n) = reader.read_line(&mut line) else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
-        if line.len() > MAX_IPC_LINE_BYTES {
+    while let Ok(Some(line)) = read_line_bounded(&mut reader, MAX_IPC_LINE_BYTES) {
+        if line.is_empty() {
             continue;
         }
         let Ok(ev) = serde_json::from_str::<ChildEvent>(line.trim_end()) else {
@@ -1102,7 +1138,7 @@ fn spawn_cancellable_async<F>(
 mod child_impl {
     use std::borrow::Cow;
     use std::fs;
-    use std::io::{self, BufRead, BufReader, Write};
+    use std::io::{self, BufReader, Write};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -1118,7 +1154,9 @@ mod child_impl {
     use tao::window::WindowBuilder;
     use wry::{NewWindowResponse, PermissionResponse, WebViewBuilder};
 
-    use super::{ChildBootstrapConfig, ChildCommand, ChildEvent, MAX_IPC_LINE_BYTES};
+    use super::{
+        read_line_bounded, ChildBootstrapConfig, ChildCommand, ChildEvent, MAX_IPC_LINE_BYTES,
+    };
 
     fn create_ephemeral_data_dir(plugin_id: &str) -> PathBuf {
         let safe_id: String = plugin_id
@@ -1160,11 +1198,10 @@ mod child_impl {
     pub fn run_child_window() -> i32 {
         let stdin = io::stdin();
         let mut reader = BufReader::new(stdin);
-        let mut boot_line = String::new();
-        if reader.read_line(&mut boot_line).is_err()
-            || boot_line.is_empty()
-            || boot_line.len() > MAX_IPC_LINE_BYTES
-        {
+        let Ok(Some(boot_line)) = read_line_bounded(&mut reader, MAX_IPC_LINE_BYTES) else {
+            return 1;
+        };
+        if boot_line.is_empty() {
             return 1;
         }
         let Ok(cfg) = serde_json::from_str::<ChildBootstrapConfig>(boot_line.trim_end()) else {
@@ -1185,28 +1222,24 @@ mod child_impl {
         // Spawn stdin command reader thread: parent commands -> tao UserEvent.
         thread::Builder::new()
             .name("rh-webext-child-rx".to_string())
-            .spawn(move || {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => {
-                            let _ = proxy.send_event(ChildCommand::BeginClose {
-                                closing_event_json: None,
-                                grace_ms: 0,
-                            });
-                            break;
+            .spawn(move || loop {
+                match read_line_bounded(&mut reader, MAX_IPC_LINE_BYTES) {
+                    Ok(None) | Err(_) => {
+                        let _ = proxy.send_event(ChildCommand::BeginClose {
+                            closing_event_json: None,
+                            grace_ms: 0,
+                        });
+                        break;
+                    }
+                    Ok(Some(line)) => {
+                        if line.is_empty() {
+                            continue;
                         }
-                        Ok(_) => {
-                            if line.len() > MAX_IPC_LINE_BYTES {
-                                continue;
-                            }
-                            if let Ok(cmd) = serde_json::from_str::<ChildCommand>(line.trim_end()) {
-                                let is_close = matches!(cmd, ChildCommand::BeginClose { .. });
-                                let _ = proxy.send_event(cmd);
-                                if is_close {
-                                    break;
-                                }
+                        if let Ok(cmd) = serde_json::from_str::<ChildCommand>(line.trim_end()) {
+                            let is_close = matches!(cmd, ChildCommand::BeginClose { .. });
+                            let _ = proxy.send_event(cmd);
+                            if is_close {
+                                break;
                             }
                         }
                     }
@@ -1570,5 +1603,26 @@ mod tests {
             assert_eq!(ipc_err.code, PluginErrorCode::PluginManifestInvalid);
             assert!(mgr.open_plugin_ids().is_empty());
         }
+    }
+
+    #[test]
+    fn read_line_bounded_caps_oversized_lines_and_recovers() {
+        let input = b"ok-line\n0123456789abcdef0123456789\nafter\n";
+        let mut cursor = std::io::Cursor::new(&input[..]);
+        assert_eq!(
+            read_line_bounded(&mut cursor, 12).unwrap().as_deref(),
+            Some("ok-line\n")
+        );
+        // Oversized middle line is drained and returned as empty string.
+        assert_eq!(
+            read_line_bounded(&mut cursor, 12).unwrap().as_deref(),
+            Some("")
+        );
+        // Subsequent valid line is read cleanly.
+        assert_eq!(
+            read_line_bounded(&mut cursor, 12).unwrap().as_deref(),
+            Some("after\n")
+        );
+        assert_eq!(read_line_bounded(&mut cursor, 12).unwrap(), None);
     }
 }

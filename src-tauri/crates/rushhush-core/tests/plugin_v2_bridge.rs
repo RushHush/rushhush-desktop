@@ -765,9 +765,12 @@ async fn net_fetch_ssrf_and_policy_rejections() {
         "https://localhost/api",
         "https://sub.localhost/api",
         "https://127.0.0.1/api",
+        "https://2130706433/api",
+        "https://0x7f000001/api",
         "https://169.254.169.254/latest/meta-data/",
         "https://10.0.0.5/internal",
         "https://[::1]/secret",
+        "https://[::ffff:127.0.0.1]/secret",
     ] {
         let err = validate_net_fetch_url(bad_url)
             .expect_err(&format!("URL {bad_url} should be blocked"));
