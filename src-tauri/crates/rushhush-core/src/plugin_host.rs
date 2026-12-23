@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -20,8 +21,17 @@ use crate::plugin_ipc::{
     FrameKind, HelloPayload, PluginIpcServer, UiActionPayload, UiSpecPayload, ENV_PLUGIN_ID,
     ENV_PLUGIN_IPC, ENV_PLUGIN_TOKEN, PLUGIN_API_VERSION,
 };
-use crate::plugin_manifest::{discover_plugins, PluginDescriptor, PluginSource};
+use crate::plugin_manifest::{discover_plugins, PluginDescriptor, PluginManifest, PluginSource};
+use crate::plugin_package::{
+    InstalledPackageRecord, PluginKind, PluginPackageManager, PluginPlatform, PluginUiMode,
+    SignatureStatus, VerifyOptions,
+};
+use crate::plugin_trust::TrustStore;
 use crate::plugin_ui::{validate_ui_spec, PluginSlot, UiButtonStyle, UiNode, UiTone};
+use crate::plugin_wasm::{
+    plugin_kv_path, PluginKvStore, UiUpdateEffect, WasmCallEffects, WasmEventKind, WasmHostLimits,
+    WasmPluginInstance, WasmStopHandle, EVENT_CUSTOM, MAX_RECENT_LOGS,
+};
 use crate::sidecar::{resolve_easytier_binary_with_override, MeshLaunchConfig, SidecarManager};
 
 #[cfg(windows)]
@@ -49,6 +59,18 @@ pub enum PluginRuntimeState {
     Crashed(String),
 }
 
+fn default_snapshot_kind() -> PluginKind {
+    PluginKind::Sidecar
+}
+
+fn default_snapshot_api_version() -> u32 {
+    1
+}
+
+fn default_snapshot_ui_mode() -> PluginUiMode {
+    PluginUiMode::None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginStatusSnapshot {
@@ -65,6 +87,20 @@ pub struct PluginStatusSnapshot {
     pub ui_slots: Vec<String>,
     pub error: Option<String>,
     pub ui_specs: BTreeMap<PluginSlot, Vec<UiNode>>,
+    #[serde(default = "default_snapshot_kind")]
+    pub kind: PluginKind,
+    #[serde(default = "default_snapshot_api_version")]
+    pub api_version: u32,
+    #[serde(default = "default_snapshot_ui_mode")]
+    pub ui_mode: PluginUiMode,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_status: Option<SignatureStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default)]
+    pub recent_logs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,13 +329,57 @@ enum OutboundCmd {
     },
 }
 
+enum WasmWorkerCmd {
+    Event { kind: u32, payload: Vec<u8> },
+    UiAction(UiActionPayload),
+    Stop,
+}
+
+struct WasmRunningHandle {
+    cmd_tx: std_mpsc::SyncSender<WasmWorkerCmd>,
+    cancelled: Arc<AtomicBool>,
+    stop_handle: Arc<Mutex<Option<WasmStopHandle>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WasmRunningHandle {
+    /// Signals immediate stop (interrupting any in-flight Wasm via epoch) and
+    /// returns the worker `JoinHandle` without blocking the caller.
+    fn signal_stop(mut self) -> Option<JoinHandle<()>> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.stop_handle.lock() {
+            if let Some(h) = guard.as_ref() {
+                h.interrupt();
+            }
+        }
+        let _ = self.cmd_tx.try_send(WasmWorkerCmd::Stop);
+        drop(self.cmd_tx);
+        self.join.take()
+    }
+}
+
+enum PluginBackend {
+    V1Sidecar,
+    V2Wasm {
+        record: InstalledPackageRecord,
+        active_signature_status: SignatureStatus,
+        active_key_id: Option<String>,
+        permissions: Vec<String>,
+        ui_mode: PluginUiMode,
+        running: Option<WasmRunningHandle>,
+        prev_joins: Vec<JoinHandle<()>>,
+    },
+}
+
 struct PluginEntry {
     descriptor: PluginDescriptor,
+    backend: PluginBackend,
     enabled: bool,
     state: PluginRuntimeState,
     active_capabilities: Vec<String>,
     error: Option<String>,
     ui_specs: BTreeMap<PluginSlot, Vec<UiNode>>,
+    recent_logs: VecDeque<String>,
     generation: u64,
     pid: Option<u32>,
     stop_tx: Option<oneshot::Sender<()>>,
@@ -317,11 +397,13 @@ impl PluginEntry {
         };
         Self {
             descriptor,
+            backend: PluginBackend::V1Sidecar,
             enabled,
             state,
             active_capabilities: caps,
             error: None,
             ui_specs: BTreeMap::new(),
+            recent_logs: VecDeque::new(),
             generation: 0,
             pid: None,
             stop_tx: None,
@@ -330,7 +412,107 @@ impl PluginEntry {
         }
     }
 
+    fn new_v2_wasm(record: InstalledPackageRecord, enabled: bool) -> Self {
+        let descriptor = PluginDescriptor {
+            manifest: PluginManifest {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                version: record.version.clone(),
+                description: record.description.clone(),
+                api_version: record.api_version,
+                capabilities: record.capabilities.clone(),
+                ui_slots: record.ui_slots.clone(),
+                auto_start: true,
+                entrypoints: BTreeMap::new(),
+                sha256: BTreeMap::new(),
+            },
+            source: PluginSource::UserDir,
+            plugin_dir: record.package_dir.clone(),
+            binary_path: None,
+            sha256_verified: true,
+        };
+        let state = if enabled {
+            PluginRuntimeState::Stopped
+        } else {
+            PluginRuntimeState::Disabled
+        };
+        let caps = record.capabilities.clone();
+        let active_signature_status = record.signature_status;
+        let active_key_id = record.key_id.clone();
+        let permissions = record.permissions.clone();
+        let ui_mode = record.ui_mode;
+        Self {
+            descriptor,
+            backend: PluginBackend::V2Wasm {
+                record,
+                active_signature_status,
+                active_key_id,
+                permissions,
+                ui_mode,
+                running: None,
+                prev_joins: Vec::new(),
+            },
+            enabled,
+            state,
+            active_capabilities: caps,
+            error: None,
+            ui_specs: BTreeMap::new(),
+            recent_logs: VecDeque::new(),
+            generation: 0,
+            pid: None,
+            stop_tx: None,
+            outbound_tx: None,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn is_v2_wasm(&self) -> bool {
+        matches!(self.backend, PluginBackend::V2Wasm { .. })
+    }
+
+    fn push_log_lines(&mut self, lines: Vec<String>) {
+        for line in lines {
+            if self.recent_logs.len() >= MAX_RECENT_LOGS {
+                self.recent_logs.pop_front();
+            }
+            self.recent_logs.push_back(line);
+        }
+    }
+
     fn snapshot(&self) -> PluginStatusSnapshot {
+        let (kind, api_version, ui_mode, permissions, signature_status, key_id) = match &self.backend
+        {
+            PluginBackend::V1Sidecar => {
+                let ui_mode = if self.descriptor.manifest.ui_slots.is_empty() {
+                    PluginUiMode::None
+                } else {
+                    PluginUiMode::Declarative
+                };
+                (
+                    PluginKind::Sidecar,
+                    self.descriptor.manifest.api_version,
+                    ui_mode,
+                    Vec::new(),
+                    None,
+                    None,
+                )
+            }
+            PluginBackend::V2Wasm {
+                record,
+                active_signature_status,
+                active_key_id,
+                permissions,
+                ui_mode,
+                ..
+            } => (
+                PluginKind::Wasm,
+                record.api_version,
+                *ui_mode,
+                permissions.clone(),
+                Some(*active_signature_status),
+                active_key_id.clone(),
+            ),
+        };
         PluginStatusSnapshot {
             id: self.descriptor.manifest.id.clone(),
             name: self.descriptor.manifest.name.clone(),
@@ -345,12 +527,20 @@ impl PluginEntry {
             ui_slots: self.descriptor.manifest.ui_slots.clone(),
             error: self.error.clone(),
             ui_specs: self.ui_specs.clone(),
+            kind,
+            api_version,
+            ui_mode,
+            permissions,
+            signature_status,
+            key_id,
+            recent_logs: self.recent_logs.iter().cloned().collect(),
         }
     }
 }
 
 struct HostState {
     plugins: BTreeMap<String, PluginEntry>,
+    disabled_ids: BTreeSet<String>,
     events: VecDeque<HostEvent>,
     easytier_cached: EasyTierPluginStatus,
 }
@@ -361,6 +551,15 @@ impl HostState {
             self.events.pop_front();
         }
         self.events.push_back(ev);
+    }
+
+    fn emit_cleared_slots(&mut self, plugin_id: &str, slots: Vec<PluginSlot>) {
+        for slot in slots {
+            self.push_event(HostEvent::UiUpdated {
+                plugin_id: plugin_id.to_string(),
+                slot,
+            });
+        }
     }
 
     fn active_capabilities(&self) -> Vec<String> {
@@ -503,27 +702,67 @@ impl BuiltinEasyTier {
     }
 }
 
+#[derive(Clone)]
+struct V2SecurityState {
+    package_manager: Option<PluginPackageManager>,
+    trust_store: TrustStore,
+    index_revoked: BTreeSet<String>,
+    dev_mode: bool,
+    wasm_limits: WasmHostLimits,
+}
+
+impl Default for V2SecurityState {
+    fn default() -> Self {
+        Self {
+            package_manager: None,
+            trust_store: TrustStore::default(),
+            index_revoked: BTreeSet::new(),
+            dev_mode: false,
+            wasm_limits: WasmHostLimits::default(),
+        }
+    }
+}
+
 struct RuntimeCore {
     state: Mutex<HostState>,
     builtin_easytier: Mutex<BuiltinEasyTier>,
+    v2_security: Mutex<V2SecurityState>,
     next_req_id: AtomicU32,
 }
 
 impl RuntimeCore {
     fn stop_all_internal(&self) {
         let mut stops = Vec::new();
+        let mut wasm_joins: Vec<JoinHandle<()>> = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
-            for entry in st.plugins.values_mut() {
+            let mut cleared_events: Vec<(String, Vec<PluginSlot>)> = Vec::new();
+            for (id, entry) in st.plugins.iter_mut() {
                 entry.generation = entry.generation.wrapping_add(1);
                 if let Some(tx) = entry.stop_tx.take() {
                     stops.push(tx);
                 }
                 entry.outbound_tx = None;
                 entry.pid = None;
-                entry.ui_specs.clear();
+                if !entry.ui_specs.is_empty() {
+                    cleared_events.push((id.clone(), entry.ui_specs.keys().copied().collect()));
+                    entry.ui_specs.clear();
+                }
                 if let Ok(mut pending) = entry.pending.lock() {
                     pending.clear();
+                }
+                if let PluginBackend::V2Wasm {
+                    running,
+                    prev_joins,
+                    ..
+                } = &mut entry.backend
+                {
+                    if let Some(h) = running.take() {
+                        if let Some(j) = h.signal_stop() {
+                            wasm_joins.push(j);
+                        }
+                    }
+                    wasm_joins.extend(prev_joins.drain(..));
                 }
                 entry.state = if entry.enabled {
                     PluginRuntimeState::Stopped
@@ -531,11 +770,17 @@ impl RuntimeCore {
                     PluginRuntimeState::Disabled
                 };
             }
+            for (pid, slots) in cleared_events {
+                st.emit_cleared_slots(&pid, slots);
+            }
             st.easytier_cached = EasyTierPluginStatus::unavailable();
             st.emit_capabilities_changed();
         }
         for tx in stops {
             let _ = tx.send(());
+        }
+        for j in wasm_joins {
+            let _ = j.join();
         }
         if let Ok(mut bt) = self.builtin_easytier.lock() {
             bt.stop_all();
@@ -566,13 +811,114 @@ impl RuntimeCore {
         }
     }
 
+    fn start_wasm_plugin(self: &Arc<Self>, id: &str) {
+        let queue_size = {
+            let sec = self.v2_security.lock().unwrap();
+            sec.wasm_limits.queue_size.max(1)
+        };
+        let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<WasmWorkerCmd>(queue_size);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop_handle: Arc<Mutex<Option<WasmStopHandle>>> = Arc::new(Mutex::new(None));
+
+        let (generation, record, prev_joins) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(entry) = st.plugins.get_mut(id) else {
+                return;
+            };
+            if !entry.enabled {
+                return;
+            }
+            let PluginBackend::V2Wasm {
+                record,
+                running,
+                prev_joins,
+                ..
+            } = &mut entry.backend
+            else {
+                return;
+            };
+
+            let mut joins_to_wait = std::mem::take(prev_joins);
+            if let Some(old) = running.take() {
+                if let Some(j) = old.signal_stop() {
+                    joins_to_wait.push(j);
+                }
+            }
+
+            entry.generation = entry.generation.wrapping_add(1);
+            let cleared_slots: Vec<PluginSlot> = entry.ui_specs.keys().copied().collect();
+            entry.ui_specs.clear();
+            entry.error = None;
+            entry.pid = None;
+            entry.state = PluginRuntimeState::Starting;
+            let gen = entry.generation;
+            let rec = record.clone();
+
+            *running = Some(WasmRunningHandle {
+                cmd_tx,
+                cancelled: Arc::clone(&cancelled),
+                stop_handle: Arc::clone(&stop_handle),
+                join: None,
+            });
+            st.emit_cleared_slots(id, cleared_slots);
+            (gen, rec, joins_to_wait)
+        };
+
+        let core = Arc::clone(self);
+        let plugin_id = id.to_string();
+        let thread_name = format!("rh-wasm-{plugin_id}");
+        let spawn_res = thread::Builder::new().name(thread_name).spawn(move || {
+            run_wasm_plugin_worker(
+                core,
+                plugin_id,
+                record,
+                generation,
+                cmd_rx,
+                cancelled,
+                stop_handle,
+                prev_joins,
+            );
+        });
+
+        match spawn_res {
+            Ok(join_handle) => {
+                let mut st = self.state.lock().unwrap();
+                if let Some(entry) = st.plugins.get_mut(id) {
+                    if entry.generation == generation {
+                        if let PluginBackend::V2Wasm {
+                            running: Some(h), ..
+                        } = &mut entry.backend
+                        {
+                            h.join = Some(join_handle);
+                            return;
+                        }
+                    }
+                    // Generation was already superseded before we stored JoinHandle:
+                    // stash join handle so unload/stop_all can wait cleanly.
+                    if let PluginBackend::V2Wasm { prev_joins, .. } = &mut entry.backend {
+                        prev_joins.push(join_handle);
+                    }
+                }
+            }
+            Err(e) => {
+                mark_crashed_if_current(
+                    self,
+                    id,
+                    generation,
+                    format!("failed to spawn wasm worker thread: {e}"),
+                );
+            }
+        }
+    }
+
     fn start_plugin_by_id(self: &Arc<Self>, id: &str) {
-        let (binary_path, source, is_easytier, enabled) = {
+        let (is_v2_wasm, binary_path, source, is_easytier, enabled) = {
             let st = self.state.lock().unwrap();
             let Some(entry) = st.plugins.get(id) else {
                 return;
             };
             (
+                entry.is_v2_wasm(),
                 entry.descriptor.binary_path.clone(),
                 entry.descriptor.source,
                 entry.descriptor.manifest.id == EASYTIER_PLUGIN_ID,
@@ -580,6 +926,10 @@ impl RuntimeCore {
             )
         };
         if !enabled {
+            return;
+        }
+        if is_v2_wasm {
+            self.start_wasm_plugin(id);
             return;
         }
         if source == PluginSource::BuiltinFallback && is_easytier {
@@ -671,12 +1021,29 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
-    /// Creates a host using `discover_plugins()`.
+    /// Creates a host using `discover_plugins()` (V1 sidecar / builtin fallback).
     pub fn new(disabled_plugins: Vec<String>) -> Self {
         Self::with_descriptors(discover_plugins(), disabled_plugins)
     }
 
-    /// Creates a host with explicit descriptors (used in tests and custom embeds).
+    /// Creates a host using `discover_plugins()` plus installed V2 `.rhplugin` Wasm packages.
+    pub fn new_with_v2(
+        disabled_plugins: Vec<String>,
+        package_manager: PluginPackageManager,
+        trust_store: TrustStore,
+        dev_mode: bool,
+    ) -> Self {
+        Self::with_descriptors_and_v2(
+            discover_plugins(),
+            disabled_plugins,
+            package_manager,
+            trust_store,
+            dev_mode,
+            WasmHostLimits::default(),
+        )
+    }
+
+    /// Creates a host with explicit V1 descriptors (used in tests and custom embeds).
     pub fn with_descriptors(
         descriptors: Vec<PluginDescriptor>,
         disabled_plugins: Vec<String>,
@@ -691,10 +1058,12 @@ impl PluginHost {
         let core = Arc::new(RuntimeCore {
             state: Mutex::new(HostState {
                 plugins,
+                disabled_ids: disabled,
                 events: VecDeque::with_capacity(MAX_HOST_EVENTS),
                 easytier_cached: EasyTierPluginStatus::unavailable(),
             }),
             builtin_easytier: Mutex::new(BuiltinEasyTier::new()),
+            v2_security: Mutex::new(V2SecurityState::default()),
             next_req_id: AtomicU32::new(1),
         });
         Self {
@@ -702,17 +1071,384 @@ impl PluginHost {
         }
     }
 
+    /// Creates a host combining explicit V1 descriptors and a V2 `.rhplugin` package manager.
+    pub fn with_descriptors_and_v2(
+        descriptors: Vec<PluginDescriptor>,
+        disabled_plugins: Vec<String>,
+        package_manager: PluginPackageManager,
+        trust_store: TrustStore,
+        dev_mode: bool,
+        wasm_limits: WasmHostLimits,
+    ) -> Self {
+        let host = Self::with_descriptors(descriptors, disabled_plugins);
+        {
+            let mut sec = host.core().v2_security.lock().unwrap();
+            sec.package_manager = Some(package_manager);
+            sec.trust_store = trust_store;
+            sec.dev_mode = dev_mode;
+            sec.wasm_limits = wasm_limits;
+        }
+        host.sync_installed_wasm_plugins();
+        host
+    }
+
     fn core(&self) -> &Arc<RuntimeCore> {
         &self.handle.core
     }
 
-    /// Starts all enabled plugins whose manifest has `auto_start == true`.
+    /// Updates V2 trust store, index revocation set, and developer mode at runtime.
+    /// Any currently running Wasm plugin whose signing key was revoked or is no longer
+    /// permitted (e.g. developer mode turned off for an unsigned/untrusted package) is
+    /// immediately stopped and marked `Crashed`.
+    pub fn set_v2_security_context(
+        &self,
+        trust_store: TrustStore,
+        index_revoked: BTreeSet<String>,
+        dev_mode: bool,
+    ) {
+        {
+            let mut sec = self.core().v2_security.lock().unwrap();
+            sec.trust_store = trust_store.clone();
+            sec.index_revoked = index_revoked.clone();
+            sec.dev_mode = dev_mode;
+        }
+
+        let mut st = self.core().state.lock().unwrap();
+        let mut to_invalidate: Vec<(String, String)> = Vec::new();
+        for (id, entry) in &st.plugins {
+            if !matches!(
+                entry.state,
+                PluginRuntimeState::Running | PluginRuntimeState::Starting
+            ) {
+                continue;
+            }
+            let PluginBackend::V2Wasm {
+                record,
+                active_signature_status,
+                active_key_id,
+                ..
+            } = &entry.backend
+            else {
+                continue;
+            };
+            let ks = trust_store
+                .effective_keyset_for_installed(record.server_url.as_deref(), &index_revoked);
+            if let Some(kid) = active_key_id {
+                if ks.revoked_keys.contains(kid) {
+                    to_invalidate.push((
+                        id.clone(),
+                        format!("PLUGIN_SIGNATURE_KEY_REVOKED: signing key {kid} was revoked"),
+                    ));
+                    continue;
+                }
+            }
+            if !dev_mode {
+                if *active_signature_status != SignatureStatus::Verified {
+                    to_invalidate.push((
+                        id.clone(),
+                        "developer mode disabled: unsigned or untrusted Wasm plugin stopped"
+                            .to_string(),
+                    ));
+                    continue;
+                }
+                if let Some(kid) = active_key_id {
+                    if !ks.trusted_keys.contains_key(kid) {
+                        to_invalidate.push((
+                            id.clone(),
+                            format!(
+                                "PLUGIN_SIGNATURE_UNTRUSTED_KEY: signing key {kid} is no longer trusted"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let had_invalidations = !to_invalidate.is_empty();
+        for (id, reason) in to_invalidate {
+            if let Some(entry) = st.plugins.get_mut(&id) {
+                entry.generation = entry.generation.wrapping_add(1);
+                if let PluginBackend::V2Wasm {
+                    running,
+                    prev_joins,
+                    ..
+                } = &mut entry.backend
+                {
+                    if let Some(h) = running.take() {
+                        if let Some(j) = h.signal_stop() {
+                            prev_joins.push(j);
+                        }
+                    }
+                }
+                let cleared: Vec<PluginSlot> = entry.ui_specs.keys().copied().collect();
+                entry.ui_specs.clear();
+                entry.error = Some(reason.clone());
+                entry.state = PluginRuntimeState::Crashed(reason.clone());
+                st.emit_cleared_slots(&id, cleared);
+                st.push_event(HostEvent::PluginCrashed {
+                    plugin_id: id,
+                    error: reason,
+                });
+            }
+        }
+        if had_invalidations {
+            st.emit_capabilities_changed();
+        }
+    }
+
+    /// Scans the configured `PluginPackageManager` for installed desktop `kind: "wasm"`
+    /// packages and synchronizes them into the live host without restarting.
+    pub fn sync_installed_wasm_plugins(&self) {
+        let pkg_mgr = {
+            let sec = self.core().v2_security.lock().unwrap();
+            sec.package_manager.clone()
+        };
+        let Some(pkg_mgr) = pkg_mgr else {
+            return;
+        };
+
+        let installed: BTreeMap<String, InstalledPackageRecord> = pkg_mgr
+            .list_installed()
+            .into_iter()
+            .filter(|r| {
+                r.kind == PluginKind::Wasm && r.platforms.contains(&PluginPlatform::Desktop)
+            })
+            .map(|r| (r.id.clone(), r))
+            .collect();
+
+        let mut removed_joins: Vec<JoinHandle<()>> = Vec::new();
+        let mut to_restart: Vec<String> = Vec::new();
+        {
+            let mut st = self.core().state.lock().unwrap();
+            let mut changed = false;
+
+            // Remove V2 Wasm entries that were uninstalled from disk.
+            let stale_ids: Vec<String> = st
+                .plugins
+                .iter()
+                .filter(|(id, e)| e.is_v2_wasm() && !installed.contains_key(*id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in stale_ids {
+                if let Some(mut entry) = st.plugins.remove(&id) {
+                    changed = true;
+                    let cleared: Vec<PluginSlot> = entry.ui_specs.keys().copied().collect();
+                    entry.ui_specs.clear();
+                    if let PluginBackend::V2Wasm {
+                        running,
+                        prev_joins,
+                        ..
+                    } = &mut entry.backend
+                    {
+                        if let Some(h) = running.take() {
+                            if let Some(j) = h.signal_stop() {
+                                removed_joins.push(j);
+                            }
+                        }
+                        removed_joins.extend(prev_joins.drain(..));
+                    }
+                    st.emit_cleared_slots(&id, cleared);
+                }
+            }
+
+            // Insert newly installed Wasm packages or hot-update upgraded versions.
+            for (id, rec) in installed {
+                if let Some(existing) = st.plugins.get_mut(&id) {
+                    if !existing.is_v2_wasm() {
+                        continue;
+                    }
+                    let version_changed = match &existing.backend {
+                        PluginBackend::V2Wasm { record, .. } => {
+                            record.version != rec.version
+                                || record.package_dir != rec.package_dir
+                                || record.package_sha256 != rec.package_sha256
+                        }
+                        PluginBackend::V1Sidecar => false,
+                    };
+                    if version_changed {
+                        let was_running = matches!(
+                            existing.state,
+                            PluginRuntimeState::Running | PluginRuntimeState::Starting
+                        );
+                        let enabled = existing.enabled;
+                        let mut carries_joins = Vec::new();
+                        if let PluginBackend::V2Wasm {
+                            running,
+                            prev_joins,
+                            ..
+                        } = &mut existing.backend
+                        {
+                            if let Some(h) = running.take() {
+                                if let Some(j) = h.signal_stop() {
+                                    carries_joins.push(j);
+                                }
+                            }
+                            carries_joins.extend(prev_joins.drain(..));
+                        }
+                        let cleared: Vec<PluginSlot> = existing.ui_specs.keys().copied().collect();
+                        let mut updated = PluginEntry::new_v2_wasm(rec, enabled);
+                        updated.generation = existing.generation.wrapping_add(1);
+                        if let PluginBackend::V2Wasm { prev_joins, .. } = &mut updated.backend {
+                            *prev_joins = carries_joins;
+                        }
+                        *existing = updated;
+                        st.emit_cleared_slots(&id, cleared);
+                        changed = true;
+                        if was_running && enabled {
+                            to_restart.push(id);
+                        }
+                    }
+                } else {
+                    let enabled = !st.disabled_ids.contains(&id);
+                    st.plugins.insert(id, PluginEntry::new_v2_wasm(rec, enabled));
+                    changed = true;
+                }
+            }
+
+            if changed {
+                st.emit_capabilities_changed();
+            }
+        }
+
+        for j in removed_joins {
+            let _ = j.join();
+        }
+        for id in to_restart {
+            self.core().start_plugin_by_id(&id);
+        }
+    }
+
+    /// Hot-loads (or upgrades) an installed V2 `.rhplugin` Wasm plugin into the live host
+    /// without restarting the application. When `start_if_enabled` is true and the plugin is
+    /// enabled, immediately starts its sandboxed worker thread (which re-verifies the package
+    /// on disk before execution).
+    pub fn load_wasm_plugin(
+        &self,
+        plugin_id: &str,
+        start_if_enabled: bool,
+    ) -> Result<PluginStatusSnapshot, String> {
+        let pkg_mgr = {
+            let sec = self.core().v2_security.lock().unwrap();
+            sec.package_manager.clone()
+        }
+        .ok_or_else(|| "V2 package manager is not configured on PluginHost".to_string())?;
+
+        let rec = pkg_mgr
+            .get_installed(plugin_id)
+            .ok_or_else(|| format!("installed plugin '{plugin_id}' not found"))?;
+        if rec.kind != PluginKind::Wasm {
+            return Err(format!(
+                "plugin '{plugin_id}' has kind '{}', expected 'wasm'",
+                rec.kind.as_str()
+            ));
+        }
+        if !rec.platforms.contains(&PluginPlatform::Desktop) {
+            return Err(format!(
+                "plugin '{plugin_id}' does not target platform 'desktop'"
+            ));
+        }
+
+        let should_start = {
+            let mut st = self.core().state.lock().unwrap();
+            if let Some(existing) = st.plugins.get(plugin_id) {
+                if !existing.is_v2_wasm() {
+                    return Err(format!(
+                        "plugin '{plugin_id}' is managed by the V1 sidecar host"
+                    ));
+                }
+            }
+            let enabled = !st.disabled_ids.contains(plugin_id);
+            let mut carries_joins = Vec::new();
+            let mut next_gen = 1u64;
+            let mut cleared = Vec::new();
+            if let Some(mut old) = st.plugins.remove(plugin_id) {
+                next_gen = old.generation.wrapping_add(1);
+                cleared = old.ui_specs.keys().copied().collect();
+                if let PluginBackend::V2Wasm {
+                    running,
+                    prev_joins,
+                    ..
+                } = &mut old.backend
+                {
+                    if let Some(h) = running.take() {
+                        if let Some(j) = h.signal_stop() {
+                            carries_joins.push(j);
+                        }
+                    }
+                    carries_joins.extend(prev_joins.drain(..));
+                }
+            }
+            let mut entry = PluginEntry::new_v2_wasm(rec, enabled);
+            entry.generation = next_gen;
+            if let PluginBackend::V2Wasm { prev_joins, .. } = &mut entry.backend {
+                *prev_joins = carries_joins;
+            }
+            st.plugins.insert(plugin_id.to_string(), entry);
+            st.emit_cleared_slots(plugin_id, cleared);
+            st.emit_capabilities_changed();
+            start_if_enabled && enabled
+        };
+
+        if should_start {
+            self.core().start_plugin_by_id(plugin_id);
+        }
+
+        self.plugin_snapshot(plugin_id)
+            .ok_or_else(|| format!("plugin '{plugin_id}' disappeared after load"))
+    }
+
+    /// Hot-unloads a V2 Wasm plugin: interrupts & stops its sandbox worker, clears all
+    /// `UiSpec` slots, removes it from the runtime registry, and waits for the worker thread
+    /// to exit so all memory and file handles are released before uninstalling files on disk.
+    pub fn unload_plugin(&self, plugin_id: &str) -> bool {
+        let mut joins: Vec<JoinHandle<()>> = Vec::new();
+        let removed = {
+            let mut st = self.core().state.lock().unwrap();
+            let is_wasm = st
+                .plugins
+                .get(plugin_id)
+                .map(PluginEntry::is_v2_wasm)
+                .unwrap_or(false);
+            if !is_wasm {
+                return false;
+            }
+            if let Some(mut entry) = st.plugins.remove(plugin_id) {
+                let cleared: Vec<PluginSlot> = entry.ui_specs.keys().copied().collect();
+                entry.ui_specs.clear();
+                if let PluginBackend::V2Wasm {
+                    running,
+                    prev_joins,
+                    ..
+                } = &mut entry.backend
+                {
+                    if let Some(h) = running.take() {
+                        if let Some(j) = h.signal_stop() {
+                            joins.push(j);
+                        }
+                    }
+                    joins.extend(prev_joins.drain(..));
+                }
+                st.emit_cleared_slots(plugin_id, cleared);
+                st.emit_capabilities_changed();
+                true
+            } else {
+                false
+            }
+        };
+        for j in joins {
+            let _ = j.join();
+        }
+        removed
+    }
+
+    /// Starts all enabled plugins (V1 plugins with `auto_start == true`, plus all enabled
+    /// installed V2 Wasm plugins).
     pub fn start_enabled_plugins(&self) {
         let to_start: Vec<String> = {
             let st = self.core().state.lock().unwrap();
             st.plugins
                 .values()
-                .filter(|e| e.enabled && e.descriptor.manifest.auto_start)
+                .filter(|e| e.enabled && (e.is_v2_wasm() || e.descriptor.manifest.auto_start))
                 .map(|e| e.descriptor.manifest.id.clone())
                 .collect()
         };
@@ -722,23 +1458,31 @@ impl PluginHost {
     }
 
     pub fn enable_plugin(&self, id: &str) {
-        {
+        let found = {
             let mut st = self.core().state.lock().unwrap();
-            let Some(entry) = st.plugins.get_mut(id) else {
-                return;
-            };
-            entry.enabled = true;
-            entry.error = None;
-            if entry.state == PluginRuntimeState::Disabled {
-                entry.state = PluginRuntimeState::Stopped;
+            st.disabled_ids.remove(id);
+            if let Some(entry) = st.plugins.get_mut(id) {
+                entry.enabled = true;
+                entry.error = None;
+                if entry.state == PluginRuntimeState::Disabled {
+                    entry.state = PluginRuntimeState::Stopped;
+                }
+                true
+            } else {
+                false
             }
+        };
+        if found {
+            self.core().start_plugin_by_id(id);
+        } else {
+            let _ = self.load_wasm_plugin(id, true);
         }
-        self.core().start_plugin_by_id(id);
     }
 
     pub fn disable_plugin(&self, id: &str) {
         let stop_tx = {
             let mut st = self.core().state.lock().unwrap();
+            st.disabled_ids.insert(id.to_string());
             let Some(entry) = st.plugins.get_mut(id) else {
                 return;
             };
@@ -746,16 +1490,30 @@ impl PluginHost {
             entry.generation = entry.generation.wrapping_add(1);
             entry.outbound_tx = None;
             entry.pid = None;
+            let cleared: Vec<PluginSlot> = entry.ui_specs.keys().copied().collect();
             entry.ui_specs.clear();
             entry.error = None;
             entry.state = PluginRuntimeState::Disabled;
             if let Ok(mut pending) = entry.pending.lock() {
                 pending.clear();
             }
+            if let PluginBackend::V2Wasm {
+                running,
+                prev_joins,
+                ..
+            } = &mut entry.backend
+            {
+                if let Some(h) = running.take() {
+                    if let Some(j) = h.signal_stop() {
+                        prev_joins.push(j);
+                    }
+                }
+            }
             let tx = entry.stop_tx.take();
             if id == EASYTIER_PLUGIN_ID {
                 st.easytier_cached = EasyTierPluginStatus::unavailable();
             }
+            st.emit_cleared_slots(id, cleared);
             st.emit_capabilities_changed();
             tx
         };
@@ -778,10 +1536,23 @@ impl PluginHost {
             entry.generation = entry.generation.wrapping_add(1);
             entry.outbound_tx = None;
             entry.pid = None;
+            let cleared: Vec<PluginSlot> = entry.ui_specs.keys().copied().collect();
             entry.ui_specs.clear();
             entry.error = None;
             if let Ok(mut pending) = entry.pending.lock() {
                 pending.clear();
+            }
+            if let PluginBackend::V2Wasm {
+                running,
+                prev_joins,
+                ..
+            } = &mut entry.backend
+            {
+                if let Some(h) = running.take() {
+                    if let Some(j) = h.signal_stop() {
+                        prev_joins.push(j);
+                    }
+                }
             }
             let tx = entry.stop_tx.take();
             let enabled = entry.enabled;
@@ -790,6 +1561,7 @@ impl PluginHost {
             } else {
                 PluginRuntimeState::Disabled
             };
+            st.emit_cleared_slots(id, cleared);
             st.emit_capabilities_changed();
             (tx, enabled)
         };
@@ -806,6 +1578,11 @@ impl PluginHost {
         }
     }
 
+    /// Restarts a plugin (re-verifying from disk for V2 Wasm plugins).
+    pub fn restart_plugin(&self, id: &str) {
+        self.reload_plugin(id);
+    }
+
     pub fn stop_all(&self) {
         self.core().stop_all_internal();
     }
@@ -813,6 +1590,63 @@ impl PluginHost {
     pub fn snapshots(&self) -> Vec<PluginStatusSnapshot> {
         let st = self.core().state.lock().unwrap();
         st.plugins.values().map(PluginEntry::snapshot).collect()
+    }
+
+    pub fn plugin_snapshot(&self, id: &str) -> Option<PluginStatusSnapshot> {
+        let st = self.core().state.lock().unwrap();
+        st.plugins.get(id).map(PluginEntry::snapshot)
+    }
+
+    /// Reads a persisted `storage.kv` key for a V2 Wasm plugin (for tooling/tests).
+    pub fn wasm_kv_get(&self, plugin_id: &str, key: &str) -> Option<Vec<u8>> {
+        let pkg_mgr = {
+            let sec = self.core().v2_security.lock().unwrap();
+            sec.package_manager.clone()
+        }?;
+        let path = plugin_kv_path(pkg_mgr.plugins_dir(), plugin_id);
+        let store = PluginKvStore::open(path).ok()?;
+        store.get(key).map(|b| b.to_vec())
+    }
+
+    /// Fans an event out to all running V2 Wasm plugins holding the required permission.
+    /// Non-blocking: drops the event for any plugin whose bounded queue is full.
+    pub fn dispatch_wasm_event(&self, kind: WasmEventKind, payload: serde_json::Value) {
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let req_perm = kind.required_permission();
+        let targets: Vec<std_mpsc::SyncSender<WasmWorkerCmd>> = {
+            let st = self.core().state.lock().unwrap();
+            st.plugins
+                .values()
+                .filter_map(|e| {
+                    if e.state != PluginRuntimeState::Running {
+                        return None;
+                    }
+                    let PluginBackend::V2Wasm {
+                        permissions,
+                        running: Some(h),
+                        ..
+                    } = &e.backend
+                    else {
+                        return None;
+                    };
+                    if let Some(perm) = req_perm {
+                        if !permissions.iter().any(|p| p == perm) {
+                            return None;
+                        }
+                    }
+                    Some(h.cmd_tx.clone())
+                })
+                .collect()
+        };
+        let code = kind.code();
+        for tx in targets {
+            let _ = tx.try_send(WasmWorkerCmd::Event {
+                kind: code,
+                payload: bytes.clone(),
+            });
+        }
     }
 
     pub fn ui_nodes_for_slot(&self, slot: PluginSlot) -> Vec<(String, Vec<UiNode>)> {
@@ -854,17 +1688,35 @@ impl PluginHost {
         action: &str,
         value: serde_json::Value,
     ) {
-        let (outbound, is_builtin_easytier) = {
+        let (outbound, wasm_tx, is_builtin_easytier) = {
             let st = self.core().state.lock().unwrap();
             let Some(entry) = st.plugins.get(plugin_id) else {
                 return;
             };
+            let wasm_tx = match &entry.backend {
+                PluginBackend::V2Wasm {
+                    running: Some(h), ..
+                } if entry.state == PluginRuntimeState::Running => Some(h.cmd_tx.clone()),
+                _ => None,
+            };
             (
                 entry.outbound_tx.clone(),
+                wasm_tx,
                 plugin_id == EASYTIER_PLUGIN_ID
                     && entry.state == PluginRuntimeState::BuiltinActive,
             )
         };
+
+        if let Some(tx) = wasm_tx {
+            let payload = UiActionPayload {
+                slot,
+                control_id: control_id.to_string(),
+                action: action.to_string(),
+                value,
+            };
+            let _ = tx.try_send(WasmWorkerCmd::UiAction(payload));
+            return;
+        }
 
         if let Some(tx) = outbound {
             let payload = UiActionPayload {
@@ -915,12 +1767,32 @@ impl PluginHost {
     }
 
     pub fn send_event(&self, plugin_id: &str, event: &str, payload: serde_json::Value) {
-        let tx = {
+        let (tx, wasm_tx) = {
             let st = self.core().state.lock().unwrap();
-            st.plugins
-                .get(plugin_id)
-                .and_then(|e| e.outbound_tx.clone())
+            let Some(entry) = st.plugins.get(plugin_id) else {
+                return;
+            };
+            let wasm_tx = match &entry.backend {
+                PluginBackend::V2Wasm {
+                    running: Some(h), ..
+                } if entry.state == PluginRuntimeState::Running => Some(h.cmd_tx.clone()),
+                _ => None,
+            };
+            (entry.outbound_tx.clone(), wasm_tx)
         };
+        if let Some(tx) = wasm_tx {
+            let envelope = serde_json::json!({
+                "type": event,
+                "payload": payload,
+            });
+            if let Ok(bytes) = serde_json::to_vec(&envelope) {
+                let _ = tx.try_send(WasmWorkerCmd::Event {
+                    kind: EVENT_CUSTOM,
+                    payload: bytes,
+                });
+            }
+            return;
+        }
         if let Some(tx) = tx {
             let msg = EventPayload {
                 event: event.to_string(),
@@ -1647,26 +2519,220 @@ async fn run_external_plugin(
     }
 }
 
+fn apply_wasm_effects_locked(
+    st: &mut HostState,
+    plugin_id: &str,
+    generation: u64,
+    effects: WasmCallEffects,
+) {
+    let mut updated_slots: Vec<PluginSlot> = Vec::new();
+    let Some(entry) = st.plugins.get_mut(plugin_id) else {
+        return;
+    };
+    if entry.generation != generation {
+        return;
+    }
+    if !effects.logs.is_empty() {
+        entry.push_log_lines(effects.logs);
+    }
+    for upd in effects.ui_updates {
+        match upd {
+            UiUpdateEffect::Publish { slot, nodes } => {
+                if nodes.is_empty() {
+                    entry.ui_specs.remove(&slot);
+                } else {
+                    entry.ui_specs.insert(slot, nodes);
+                }
+                updated_slots.push(slot);
+            }
+            UiUpdateEffect::ClearSlot { slot } => {
+                entry.ui_specs.remove(&slot);
+                updated_slots.push(slot);
+            }
+            UiUpdateEffect::ClearAll => {
+                let prev: Vec<PluginSlot> = entry.ui_specs.keys().copied().collect();
+                entry.ui_specs.clear();
+                updated_slots.extend(prev);
+            }
+        }
+    }
+    for slot in updated_slots {
+        st.push_event(HostEvent::UiUpdated {
+            plugin_id: plugin_id.to_string(),
+            slot,
+        });
+    }
+    for msg in effects.outgoing_messages {
+        st.push_event(HostEvent::HostAction {
+            plugin_id: plugin_id.to_string(),
+            action: "message.send".to_string(),
+            value: serde_json::json!({
+                "channelId": msg.channel_id,
+                "content": msg.content,
+            }),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_wasm_plugin_worker(
+    core: Arc<RuntimeCore>,
+    plugin_id: String,
+    record: InstalledPackageRecord,
+    generation: u64,
+    cmd_rx: std_mpsc::Receiver<WasmWorkerCmd>,
+    cancelled: Arc<AtomicBool>,
+    stop_handle_slot: Arc<Mutex<Option<WasmStopHandle>>>,
+    prev_joins: Vec<JoinHandle<()>>,
+) {
+    // Wait for any prior generation worker of this plugin to finish flushing KV before opening.
+    for j in prev_joins {
+        let _ = j.join();
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let sec = core.v2_security.lock().unwrap().clone();
+    let Some(pkg_mgr) = sec.package_manager else {
+        mark_crashed_if_current(
+            &core,
+            &plugin_id,
+            generation,
+            "V2 package manager is not configured".to_string(),
+        );
+        return;
+    };
+
+    let ks = sec
+        .trust_store
+        .effective_keyset_for_installed(record.server_url.as_deref(), &sec.index_revoked);
+    let mut verify_opts =
+        VerifyOptions::desktop_default(ks.trusted_keys, ks.revoked_keys, sec.dev_mode);
+    verify_opts.host_version = sec.wasm_limits.host_version.clone();
+
+    let (mut inst, init_effects) = match WasmPluginInstance::load_verified(
+        &pkg_mgr,
+        &plugin_id,
+        &verify_opts,
+        &sec.wasm_limits,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+            mark_crashed_if_current(&core, &plugin_id, generation, err.to_string());
+            return;
+        }
+    };
+
+    if let Ok(mut guard) = stop_handle_slot.lock() {
+        *guard = Some(inst.stop_handle());
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        inst.shutdown_best_effort();
+        return;
+    }
+
+    // Mark Running and apply initial `rh_init` effects atomically.
+    let activated = {
+        let mut st = core.state.lock().unwrap();
+        let ok = if let Some(entry) = st.plugins.get_mut(&plugin_id) {
+            if entry.generation != generation {
+                false
+            } else {
+                entry.state = PluginRuntimeState::Running;
+                entry.error = None;
+                entry.active_capabilities = inst.manifest().capabilities.clone();
+                if let PluginBackend::V2Wasm {
+                    active_signature_status,
+                    active_key_id,
+                    permissions,
+                    ui_mode,
+                    ..
+                } = &mut entry.backend
+                {
+                    *active_signature_status = inst.signature_status();
+                    *active_key_id = inst.key_id().map(String::from);
+                    *permissions = inst.manifest().permissions.clone();
+                    *ui_mode = inst.manifest().ui.mode;
+                }
+                true
+            }
+        } else {
+            false
+        };
+        if ok {
+            apply_wasm_effects_locked(&mut st, &plugin_id, generation, init_effects);
+            st.emit_capabilities_changed();
+        }
+        ok
+    };
+    if !activated {
+        inst.shutdown_best_effort();
+        return;
+    }
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        if cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        let call_res = match cmd {
+            WasmWorkerCmd::Stop => break,
+            WasmWorkerCmd::Event { kind, payload } => inst.call_on_event(kind, &payload),
+            WasmWorkerCmd::UiAction(action) => inst.call_on_ui_action(&action),
+        };
+        match call_res {
+            Ok(effects) => {
+                let mut st = core.state.lock().unwrap();
+                apply_wasm_effects_locked(&mut st, &plugin_id, generation, effects);
+            }
+            Err(err) => {
+                if cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                // Crash isolation: drop Wasm instance without flushing crashed call's dirty KV
+                // and mark ONLY this plugin Crashed (clearing all its UiSpec slots).
+                drop(inst);
+                mark_crashed_if_current(&core, &plugin_id, generation, err.to_string());
+                return;
+            }
+        }
+    }
+
+    inst.shutdown_best_effort();
+    mark_stopped_if_current(&core, &plugin_id, generation);
+}
+
 fn mark_stopped_if_current(core: &RuntimeCore, plugin_id: &str, generation: u64) {
     let mut st = core.state.lock().unwrap();
-    if let Some(entry) = st.plugins.get_mut(plugin_id) {
+    let cleared = if let Some(entry) = st.plugins.get_mut(plugin_id) {
         if entry.generation != generation {
             return;
         }
         entry.outbound_tx = None;
         entry.stop_tx = None;
         entry.pid = None;
+        let cleared: Vec<PluginSlot> = entry.ui_specs.keys().copied().collect();
         entry.ui_specs.clear();
+        if let PluginBackend::V2Wasm { running, .. } = &mut entry.backend {
+            *running = None;
+        }
         entry.state = if entry.enabled {
             PluginRuntimeState::Stopped
         } else {
             PluginRuntimeState::Disabled
         };
-        if plugin_id == EASYTIER_PLUGIN_ID {
-            st.easytier_cached = EasyTierPluginStatus::unavailable();
-        }
-        st.emit_capabilities_changed();
+        cleared
+    } else {
+        return;
+    };
+    if plugin_id == EASYTIER_PLUGIN_ID {
+        st.easytier_cached = EasyTierPluginStatus::unavailable();
     }
+    st.emit_cleared_slots(plugin_id, cleared);
+    st.emit_capabilities_changed();
 }
 
 fn mark_crashed_if_current(
@@ -1676,25 +2742,33 @@ fn mark_crashed_if_current(
     reason: String,
 ) {
     let mut st = core.state.lock().unwrap();
-    if let Some(entry) = st.plugins.get_mut(plugin_id) {
+    let cleared = if let Some(entry) = st.plugins.get_mut(plugin_id) {
         if entry.generation != generation {
             return;
         }
         entry.outbound_tx = None;
         entry.stop_tx = None;
         entry.pid = None;
+        let cleared: Vec<PluginSlot> = entry.ui_specs.keys().copied().collect();
         entry.ui_specs.clear();
+        if let PluginBackend::V2Wasm { running, .. } = &mut entry.backend {
+            *running = None;
+        }
         entry.error = Some(reason.clone());
         entry.state = PluginRuntimeState::Crashed(reason.clone());
-        if plugin_id == EASYTIER_PLUGIN_ID {
-            st.easytier_cached = EasyTierPluginStatus::unavailable();
-        }
-        st.push_event(HostEvent::PluginCrashed {
-            plugin_id: plugin_id.to_string(),
-            error: reason,
-        });
-        st.emit_capabilities_changed();
+        cleared
+    } else {
+        return;
+    };
+    if plugin_id == EASYTIER_PLUGIN_ID {
+        st.easytier_cached = EasyTierPluginStatus::unavailable();
     }
+    st.emit_cleared_slots(plugin_id, cleared);
+    st.push_event(HostEvent::PluginCrashed {
+        plugin_id: plugin_id.to_string(),
+        error: reason,
+    });
+    st.emit_capabilities_changed();
 }
 
 #[cfg(test)]

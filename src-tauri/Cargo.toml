@@ -41,6 +41,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 unicase = "2"
 url = "2"
+wasmtime = { version = "52", default-features = false, features = ["std", "runtime", "cranelift"] }
+wat = { version = "1", default-features = false }
 webrtc = "0.17"
 
 # ---------------------------------------------------------------------------

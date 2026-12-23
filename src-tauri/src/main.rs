@@ -48,7 +48,7 @@ use rushhush_core::plugin_host::{
 use rushhush_core::plugin_manifest::{current_platform_key, PluginSource};
 use rushhush_core::plugin_package::{
     InstalledPackageRecord, PluginError, PluginErrorCode, PluginKind, PluginPackageManager,
-    SemVer, SignatureStatus, VerifyOptions, MAX_PACKAGE_BYTES,
+    PluginPlatform, SemVer, SignatureStatus, VerifyOptions, MAX_PACKAGE_BYTES,
 };
 use rushhush_core::plugin_registry::{
     self, FetchIndexOutcome, RegistryCache, RegistryIndex, RegistryPluginEntry,
@@ -58,6 +58,7 @@ use rushhush_core::plugin_trust::{PendingServerKey, TrustStore};
 use rushhush_core::plugin_ui::{
     PluginSlot, PluginUiDrafts, UiButtonStyle, UiNode, UiTone,
 };
+use rushhush_core::plugin_wasm::WasmEventKind;
 use rushhush_core::ptt;
 use rushhush_core::sfu_client::SfuClientHandle;
 use rushhush_core::sidecar::PortForward;
@@ -733,7 +734,16 @@ impl RushHushApp {
         let initial_overlay_enabled = cfg.overlay_enabled || cfg.overlay_compact;
         let _ = runtime.set_overlay_enabled(initial_overlay_enabled);
 
-        let plugin_host = PluginHost::new(cfg.disabled_plugins.clone());
+        let plugin_developer_mode = cfg.plugin_developer_mode;
+        let plugin_pkg_mgr = PluginPackageManager::default_user();
+        let plugin_registry_cache = RegistryCache::default_user();
+        let plugin_trust_store = TrustStore::load();
+        let plugin_host = PluginHost::new_with_v2(
+            cfg.disabled_plugins.clone(),
+            plugin_pkg_mgr.clone(),
+            plugin_trust_store.clone(),
+            plugin_developer_mode,
+        );
         let start_plugins_task = if tokio::runtime::Handle::try_current().is_ok() {
             plugin_host.start_enabled_plugins();
             Task::none()
@@ -750,10 +760,6 @@ impl RushHushApp {
         let easytier_status = plugin_host.easytier_cached_status();
         let last_has_mesh_easytier = plugin_host.has_capability(CAP_MESH_EASYTIER);
         let disabled_plugins = cfg.disabled_plugins.clone();
-        let plugin_developer_mode = cfg.plugin_developer_mode;
-        let plugin_pkg_mgr = PluginPackageManager::default_user();
-        let plugin_registry_cache = RegistryCache::default_user();
-        let plugin_trust_store = TrustStore::load();
         let installed_v2_plugins = plugin_pkg_mgr.list_installed();
         let plugin_registry_resolved =
             plugin_registry::resolve_registry(None, plugin_developer_mode);
@@ -1112,6 +1118,21 @@ impl RushHushApp {
             async move { host.easytier_refresh_status().await },
             Message::EasyTierStatusUpdated,
         )
+    }
+
+    fn sync_plugin_host_security(&mut self) -> Vec<Task<Message>> {
+        let index_revoked = self
+            .plugin_registry_index
+            .as_ref()
+            .map(|i| i.revoked_key_ids())
+            .unwrap_or_default();
+        self.plugin_host.set_v2_security_context(
+            self.plugin_trust_store.clone(),
+            index_revoked,
+            self.plugin_developer_mode,
+        );
+        self.plugin_snapshots = self.plugin_host.snapshots();
+        self.handle_host_events()
     }
 
     fn sync_registry_for_server_change(&mut self, force_fetch: bool) -> Task<Message> {
@@ -2288,7 +2309,11 @@ impl RushHushApp {
                     if let Some(snap) = snaps.iter().find(|s| s.id == plugin_id) {
                         if let Some(nodes) = snap.ui_specs.get(&slot) {
                             self.plugin_ui_drafts.prune_missing(&plugin_id, slot, nodes);
+                        } else {
+                            self.plugin_ui_drafts.clear_slot(&plugin_id, slot);
                         }
+                    } else {
+                        self.plugin_ui_drafts.clear_slot(&plugin_id, slot);
                     }
                     self.plugin_snapshots = snaps;
                     need_refresh_snapshots = false;
@@ -3123,6 +3148,18 @@ impl RushHushApp {
                                 }
                             }
                             WsEvent::StateUpdated { member } => {
+                                self.plugin_host.dispatch_wasm_event(
+                                    WasmEventKind::VoiceState,
+                                    serde_json::json!({
+                                        "type": "voice.state",
+                                        "userId": member.user_id,
+                                        "displayName": member.display_name,
+                                        "muted": member.muted,
+                                        "deafened": member.deafened,
+                                        "serverMuted": member.server_muted,
+                                        "activeTransport": member.active_transport,
+                                    }),
+                                );
                                 let is_self = self.user.as_ref().map(|u| u.id.as_str())
                                     == Some(member.user_id.as_str());
                                 if is_self && member.server_muted {
@@ -3147,6 +3184,18 @@ impl RushHushApp {
                                 }
                             }
                             WsEvent::MessageCreated { message } => {
+                                self.plugin_host.dispatch_wasm_event(
+                                    WasmEventKind::MessageCreated,
+                                    serde_json::json!({
+                                        "type": "message.created",
+                                        "channelId": message.channel_id,
+                                        "messageId": message.id,
+                                        "authorId": message.author_id,
+                                        "authorName": message.author_display_name,
+                                        "content": message.content,
+                                        "createdAt": message.created_at,
+                                    }),
+                                );
                                 let thumb_tasks = self.enqueue_thumb_fetches(std::slice::from_ref(&message));
                                 tick_tasks.extend(thumb_tasks);
                                 let list = self
@@ -4761,6 +4810,7 @@ impl RushHushApp {
                 }
             }
             Message::RefreshPluginRegistry => {
+                self.plugin_host.sync_installed_wasm_plugins();
                 self.plugin_snapshots = self.plugin_host.snapshots();
                 self.installed_v2_plugins = self.plugin_pkg_mgr.list_installed();
                 self.plugin_registry_resolved = plugin_registry::resolve_registry(
@@ -4792,6 +4842,10 @@ impl RushHushApp {
                         self.plugin_registry_stale_reason = outcome.stale_reason;
                         self.plugin_registry_fetched_at = Some(outcome.fetched_at);
                         self.plugin_registry_error = None;
+                        let sec_tasks = self.sync_plugin_host_security();
+                        if !sec_tasks.is_empty() {
+                            return Task::batch(sec_tasks);
+                        }
                     }
                     Err(err) => {
                         self.plugin_registry_error = Some(err.to_string());
@@ -4810,8 +4864,10 @@ impl RushHushApp {
                         "已关闭插件开发者模式：仅允许已验签且受信的插件".to_string()
                     },
                 ));
+                let mut tasks = self.sync_plugin_host_security();
                 // Re-resolve registry URL in case http:// custom source policy changed.
-                self.sync_registry_for_server_change(false)
+                tasks.push(self.sync_registry_for_server_change(false));
+                Task::batch(tasks)
             }
             Message::InstallRegistryPlugin(entry) => self.start_registry_install_task(entry),
             Message::PluginInstallCompleted {
@@ -4838,6 +4894,20 @@ impl RushHushApp {
                         );
                         self.plugin_v2_notice = Some((false, msg.clone()));
                         self.notice = Some(msg);
+                        if rec.kind == PluginKind::Wasm
+                            && rec.platforms.contains(&PluginPlatform::Desktop)
+                        {
+                            let mut tasks = self.sync_plugin_host_security();
+                            let start_now = !self.disabled_plugins.contains(&rec.id);
+                            if let Err(err) = self.plugin_host.load_wasm_plugin(&rec.id, start_now) {
+                                self.plugin_v2_notice = Some((true, format!("加载 Wasm 插件失败: {err}")));
+                            }
+                            self.plugin_snapshots = self.plugin_host.snapshots();
+                            tasks.extend(self.handle_host_events());
+                            if !tasks.is_empty() {
+                                return Task::batch(tasks);
+                            }
+                        }
                     }
                     Err(err) => {
                         // If a server-advertised key triggered untrusted-key dynamically,
@@ -4886,18 +4956,24 @@ impl RushHushApp {
             }
             Message::UninstallV2Plugin(plugin_id) => {
                 self.plugin_busy_ids.insert(plugin_id.clone());
+                self.plugin_ui_drafts.clear_plugin(&plugin_id);
+                let host = self.plugin_host.clone();
                 let pkg_mgr = self.plugin_pkg_mgr.clone();
                 let id_for_task = plugin_id.clone();
                 Task::perform(
                     async move {
-                        let res = tokio::task::spawn_blocking(move || pkg_mgr.uninstall(&id_for_task))
-                            .await
-                            .unwrap_or_else(|e| {
-                                Err(PluginError::new(
-                                    PluginErrorCode::PluginPackageInvalid,
-                                    format!("uninstall worker panicked: {e}"),
-                                ))
-                            });
+                        let res = tokio::task::spawn_blocking(move || {
+                            // Stop & unload running Wasm worker off the UI thread before removing files.
+                            host.unload_plugin(&id_for_task);
+                            pkg_mgr.uninstall(&id_for_task)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(PluginError::new(
+                                PluginErrorCode::PluginPackageInvalid,
+                                format!("uninstall worker panicked: {e}"),
+                            ))
+                        });
                         (plugin_id, res)
                     },
                     |(id, res)| Message::PluginUninstallCompleted(id, res),
@@ -4906,6 +4982,8 @@ impl RushHushApp {
             Message::PluginUninstallCompleted(plugin_id, res) => {
                 self.plugin_busy_ids.remove(&plugin_id);
                 self.installed_v2_plugins = self.plugin_pkg_mgr.list_installed();
+                self.plugin_snapshots = self.plugin_host.snapshots();
+                let host_tasks = self.handle_host_events();
                 match res {
                     Ok(true) => {
                         let msg = format!("已卸载插件 {plugin_id}");
@@ -4920,7 +4998,11 @@ impl RushHushApp {
                         self.plugin_v2_notice = Some((true, format!("卸载失败: {err}")));
                     }
                 }
-                Task::none()
+                if host_tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(host_tasks)
+                }
             }
             Message::VerifyInstalledV2Plugin(plugin_id) => {
                 let rec = self
@@ -5032,8 +5114,12 @@ impl RushHushApp {
                             false,
                             format!("已确认信任服务器公钥 {}", prompt.key_id),
                         ));
+                        let mut tasks = self.sync_plugin_host_security();
                         if let Some(entry) = prompt.pending_install {
-                            return self.start_registry_install_task(entry);
+                            tasks.push(self.start_registry_install_task(entry));
+                        }
+                        if !tasks.is_empty() {
+                            return Task::batch(tasks);
                         }
                     }
                     Err(e) => {
@@ -5061,6 +5147,10 @@ impl RushHushApp {
                     let _ = self.plugin_trust_store.save();
                     self.plugin_v2_notice =
                         Some((false, format!("已取消信任服务器公钥 {key_id}")));
+                    let tasks = self.sync_plugin_host_security();
+                    if !tasks.is_empty() {
+                        return Task::batch(tasks);
+                    }
                 }
                 Task::none()
             }
@@ -5072,6 +5162,10 @@ impl RushHushApp {
                             false,
                             format!("已永久吊销公钥 {key_id}（开发者模式也将拒绝）"),
                         ));
+                        let tasks = self.sync_plugin_host_security();
+                        if !tasks.is_empty() {
+                            return Task::batch(tasks);
+                        }
                     }
                     Err(e) => {
                         self.plugin_v2_notice = Some((true, format!("吊销失败: {e}")));
@@ -6257,6 +6351,12 @@ impl RushHushApp {
 
         let mut overlay_badge_items: Vec<Element<'_, Message>> = Vec::new();
         for snap in &self.plugin_snapshots {
+            if !matches!(
+                snap.state,
+                PluginRuntimeState::Running | PluginRuntimeState::BuiltinActive
+            ) {
+                continue;
+            }
             if let Some(nodes) = snap.ui_specs.get(&PluginSlot::OverlayBadge) {
                 if !nodes.is_empty() {
                     overlay_badge_items.push(self.render_plugin_nodes(
@@ -7273,6 +7373,12 @@ impl RushHushApp {
                     .align_y(Alignment::Center);
 
                     for snap in &self.plugin_snapshots {
+                        if !matches!(
+                            snap.state,
+                            PluginRuntimeState::Running | PluginRuntimeState::BuiltinActive
+                        ) {
+                            continue;
+                        }
                         if let Some(nodes) = snap.ui_specs.get(&PluginSlot::VoiceDockAction) {
                             if !nodes.is_empty() {
                                 dock_row = dock_row.push(self.render_plugin_nodes(
@@ -12001,7 +12107,44 @@ impl RushHushApp {
                         )
                 });
 
+                let live_snap = if rec.kind == PluginKind::Wasm {
+                    self.plugin_snapshots.iter().find(|s| s.id == rec.id)
+                } else {
+                    None
+                };
+                let is_enabled = live_snap
+                    .map(|s| s.enabled)
+                    .unwrap_or_else(|| !self.disabled_plugins.contains(&rec.id));
+
                 let mut actions = row![].spacing(6).align_y(Alignment::Center);
+                if rec.kind == PluginKind::Wasm
+                    && rec.platforms.contains(&PluginPlatform::Desktop)
+                {
+                    actions = actions.push(
+                        button(text(if is_enabled { "停用" } else { "启用" }).size(11))
+                            .padding([5, 10])
+                            .style(if is_enabled {
+                                th::btn_danger
+                            } else {
+                                th::btn_primary
+                            })
+                            .on_press_maybe(if busy {
+                                None
+                            } else {
+                                Some(Message::TogglePluginEnabled(rec.id.clone(), !is_enabled))
+                            }),
+                    );
+                    actions = actions.push(
+                        button(text("重载").size(11))
+                            .padding([5, 10])
+                            .style(th::btn_secondary(false))
+                            .on_press_maybe(if busy || !is_enabled {
+                                None
+                            } else {
+                                Some(Message::ReloadPlugin(rec.id.clone()))
+                            }),
+                    );
+                }
                 if let Some(upd) = update_candidate {
                     actions = actions.push(
                         button(
@@ -12048,6 +12191,29 @@ impl RushHushApp {
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center);
+                if let Some(snap) = live_snap {
+                    let (st_label, st_bg, st_fg) = match &snap.state {
+                        PluginRuntimeState::Running => {
+                            ("运行中", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+                        }
+                        PluginRuntimeState::Starting => {
+                            ("启动中", th::ACCENT_SFU_SOFT, th::ACCENT_SFU)
+                        }
+                        PluginRuntimeState::Stopped => {
+                            ("已停止", th::BG_ELEVATED, th::TEXT_MUTED)
+                        }
+                        PluginRuntimeState::Disabled => {
+                            ("已停用", th::BG_ELEVATED, th::TEXT_MUTED)
+                        }
+                        PluginRuntimeState::Crashed(_) => {
+                            ("已崩溃", th::STATUS_DANGER_SOFT, th::STATUS_DANGER)
+                        }
+                        PluginRuntimeState::BuiltinActive => {
+                            ("内置兜底", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)
+                        }
+                    };
+                    badges = badges.push(pill(st_label, st_bg, st_fg));
+                }
                 if let Some(kid) = &rec.key_id {
                     let short = if kid.len() > 22 {
                         format!("{}…", &kid[..22])
@@ -12104,6 +12270,36 @@ impl RushHushApp {
                         .font(th::MONO_FONT)
                         .color(th::TEXT_MUTED),
                 );
+
+                if let Some(snap) = live_snap {
+                    if let Some(err) = &snap.error {
+                        card_col = card_col.push(
+                            container(text(format!("运行错误：{err}")).size(11).color(th::STATUS_DANGER))
+                                .padding(8)
+                                .width(Length::Fill)
+                                .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+                        );
+                    } else if let PluginRuntimeState::Crashed(err) = &snap.state {
+                        card_col = card_col.push(
+                            container(text(format!("崩溃原因：{err}")).size(11).color(th::STATUS_DANGER))
+                                .padding(8)
+                                .width(Length::Fill)
+                                .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+                        );
+                    }
+                    if snap.state == PluginRuntimeState::Running {
+                        if let Some(nodes) = snap.ui_specs.get(&PluginSlot::SettingsPluginPanel) {
+                            if !nodes.is_empty() {
+                                card_col = card_col.push(self.render_plugin_nodes(
+                                    &snap.id,
+                                    PluginSlot::SettingsPluginPanel,
+                                    nodes,
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
 
                 let border = if rec.signature_status.is_dev_warning() {
                     th::STATUS_DANGER
@@ -12365,7 +12561,13 @@ impl RushHushApp {
             .align_y(Alignment::Center),
         );
 
-        if self.plugin_snapshots.is_empty() {
+        let v1_snapshots: Vec<&PluginStatusSnapshot> = self
+            .plugin_snapshots
+            .iter()
+            .filter(|s| s.api_version == 1 || s.kind != PluginKind::Wasm)
+            .collect();
+
+        if v1_snapshots.is_empty() {
             list_col = list_col.push(
                 container(text("未发现任何 V1 外部进程插件。").size(12).color(th::TEXT_MUTED))
                     .padding(16)
@@ -12375,7 +12577,7 @@ impl RushHushApp {
             return list_col.into();
         }
 
-        for snap in &self.plugin_snapshots {
+        for snap in v1_snapshots {
             let source_label = match snap.source {
                 PluginSource::UserDir => "用户目录",
                 PluginSource::BundledDir => "随包内置",

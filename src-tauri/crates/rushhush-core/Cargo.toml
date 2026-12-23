@@ -33,4 +33,8 @@ tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 unicase = { workspace = true }
 url = { workspace = true }
+wasmtime = { workspace = true }
 webrtc = { workspace = true }
+
+[dev-dependencies]
+wat = { workspace = true }

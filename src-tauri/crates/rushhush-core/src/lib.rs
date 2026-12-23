@@ -37,6 +37,7 @@ pub mod plugin_package;
 pub mod plugin_registry;
 pub mod plugin_trust;
 pub mod plugin_ui;
+pub mod plugin_wasm;
 pub mod plugin_zip;
 pub mod ptt;
 pub mod sfu_client;
