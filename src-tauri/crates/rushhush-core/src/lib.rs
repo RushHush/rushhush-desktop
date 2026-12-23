@@ -36,6 +36,7 @@ pub mod plugin_json;
 pub mod plugin_manifest;
 pub mod plugin_package;
 pub mod plugin_registry;
+pub mod plugin_shm;
 pub mod plugin_trust;
 pub mod plugin_ui;
 pub mod plugin_wasm;

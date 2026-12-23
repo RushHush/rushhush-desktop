@@ -217,6 +217,47 @@ pub struct ChatMessage {
     pub created_at: String,
 }
 
+/// Logical media stream kind matching `rushhush-server/internal/protocol/types.go`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaStreamKind {
+    Audio,
+    ScreenVideo,
+    ScreenAudio,
+}
+
+impl MediaStreamKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Audio => "audio",
+            Self::ScreenVideo => "screen_video",
+            Self::ScreenAudio => "screen_audio",
+        }
+    }
+
+    pub fn is_screen(self) -> bool {
+        matches!(self, Self::ScreenVideo | Self::ScreenAudio)
+    }
+}
+
+/// Published room media stream state carried by `media.state` WebSocket events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaStreamState {
+    pub user_id: String,
+    pub stream_kind: MediaStreamKind,
+    pub track_id: String,
+    pub stream_id: String,
+    #[serde(default)]
+    pub source_track_id: Option<String>,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub forwarding: bool,
+    #[serde(default)]
+    pub started_at: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IceServerConfig {
@@ -1048,6 +1089,16 @@ pub enum WsEvent {
         channel_id: String,
         message: String,
     },
+    MediaState {
+        channel_id: String,
+        streams: Vec<MediaStreamState>,
+    },
+    MediaError {
+        channel_id: String,
+        stream_kind: Option<String>,
+        code: String,
+        message: String,
+    },
     TransportSwitch {
         channel_id: String,
         target_transport: String,
@@ -1251,6 +1302,41 @@ impl WsHandle {
         );
     }
 
+    pub fn send_media_publish(
+        &self,
+        channel_id: &str,
+        stream_kind: MediaStreamKind,
+        track_id: Option<&str>,
+    ) {
+        let mut payload = serde_json::json!({
+            "channelId": channel_id,
+            "streamKind": stream_kind.as_str(),
+        });
+        if let Some(tid) = track_id.filter(|s| !s.is_empty()) {
+            payload["trackId"] = serde_json::Value::String(tid.to_string());
+        }
+        self.send_signal("media.publish", payload);
+    }
+
+    pub fn send_media_unpublish(&self, channel_id: &str, stream_kind: MediaStreamKind) {
+        self.send_signal(
+            "media.unpublish",
+            serde_json::json!({
+                "channelId": channel_id,
+                "streamKind": stream_kind.as_str(),
+            }),
+        );
+    }
+
+    pub fn send_media_state_request(&self, channel_id: &str) {
+        self.send_signal(
+            "media.state",
+            serde_json::json!({
+                "channelId": channel_id,
+            }),
+        );
+    }
+
     pub fn send_signal(&self, event_type: &str, payload: serde_json::Value) {
         let msg = serde_json::json!({
             "id": "sig",
@@ -1390,6 +1476,44 @@ fn parse_ws_envelope(raw: &str) -> Option<WsEvent> {
                 .to_string();
             Some(WsEvent::SfuError {
                 channel_id,
+                message,
+            })
+        }
+        "media.state" => {
+            let channel_id = p.get("channelId")?.as_str()?.to_string();
+            let streams = p
+                .get("streams")
+                .and_then(|x| serde_json::from_value::<Vec<MediaStreamState>>(x.clone()).ok())
+                .unwrap_or_default();
+            Some(WsEvent::MediaState {
+                channel_id,
+                streams,
+            })
+        }
+        "media.error" => {
+            let channel_id = p
+                .get("channelId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let stream_kind = p
+                .get("streamKind")
+                .and_then(|x| x.as_str())
+                .map(String::from);
+            let code = p
+                .get("code")
+                .and_then(|x| x.as_str())
+                .unwrap_or("media_error")
+                .to_string();
+            let message = p
+                .get("message")
+                .and_then(|x| x.as_str())
+                .unwrap_or("media signaling error")
+                .to_string();
+            Some(WsEvent::MediaError {
+                channel_id,
+                stream_kind,
+                code,
                 message,
             })
         }

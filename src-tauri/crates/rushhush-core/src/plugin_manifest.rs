@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const EASYTIER_MANIFEST_ID: &str = "rushhush.easytier";
+pub const SCREENSHARE_MANIFEST_ID: &str = "rushhush.screenshare";
 
 fn default_api_version() -> u32 {
     1
@@ -239,11 +240,11 @@ fn scan_plugins_root(root: &Path, source: PluginSource, out: &mut Vec<PluginDesc
     }
 }
 
-fn sibling_easytier_plugin_binary() -> Option<PathBuf> {
+fn sibling_plugin_binary(stem: &str) -> Option<PathBuf> {
     let bin_name = if cfg!(windows) {
-        "rushhush-plugin-easytier.exe"
+        format!("{stem}.exe")
     } else {
-        "rushhush-plugin-easytier"
+        stem.to_string()
     };
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let candidate = exe_dir.join(bin_name);
@@ -252,6 +253,14 @@ fn sibling_easytier_plugin_binary() -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn sibling_easytier_plugin_binary() -> Option<PathBuf> {
+    sibling_plugin_binary("rushhush-plugin-easytier")
+}
+
+fn sibling_screenshare_plugin_binary() -> Option<PathBuf> {
+    sibling_plugin_binary("rushhush-plugin-screenshare")
 }
 
 /// Returns the Builtin Fallback descriptor for `rushhush.easytier`.
@@ -323,6 +332,23 @@ pub fn discover_plugins() -> Vec<PluginDescriptor> {
             desc.sha256_verified = false;
             seen.insert(EASYTIER_MANIFEST_ID.to_string());
             found.push(desc);
+        }
+    }
+
+    // 2d. Sibling binary probe for rushhush-plugin-screenshare(.exe) (strictly out-of-process).
+    if let Some(sibling_bin) = sibling_screenshare_plugin_binary() {
+        if let Some(existing) = found
+            .iter_mut()
+            .find(|d| d.manifest.id == SCREENSHARE_MANIFEST_ID && d.binary_path.is_none())
+        {
+            if existing.source != PluginSource::UserDir
+                || !existing
+                    .manifest
+                    .sha256
+                    .contains_key(current_platform_key())
+            {
+                apply_binary_and_hash(existing, sibling_bin);
+            }
         }
     }
 

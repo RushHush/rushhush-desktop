@@ -1,4 +1,4 @@
-//! Pure-Rust WebRTC SFU voice client (`webrtc 0.17` + `mousiki 0.2` Opus)
+//! Pure-Rust WebRTC SFU voice & V2 screen-share client (`webrtc 0.17` + `mousiki 0.2` Opus)
 //! talking directly to RushHush's embedded pure-Go Pion WebRTC SFU over `/ws`.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -9,7 +9,7 @@ use bytes::Bytes;
 use mousiki::{Application, Bitrate, Channels, Decoder, Encoder};
 use tokio::sync::{mpsc, Mutex};
 use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_OPUS};
+use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_VP8};
 use webrtc::api::APIBuilder;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -18,31 +18,231 @@ use webrtc::media::Sample;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::peer_connection::signaling_state::RTCSignalingState;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
+use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
+use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
-use crate::api_client::IceServerConfig;
+use crate::api_client::{IceServerConfig, MediaStreamKind};
 use crate::audio_dsp::FRAME_SAMPLES;
 use crate::audio_quality::AudioTier;
 use crate::native_audio::PeerMixer;
+use crate::plugin_ipc::VideoCodecId;
 
 const OPUS_MAX_FRAME_SAMPLES: usize = FRAME_SAMPLES * 4; // up to 40ms @ 48kHz (1920 samples)
+
+/// Remote screen-share video RTP packet received from the multi-track SFU.
+#[derive(Debug, Clone)]
+pub struct RemoteScreenVideoPacket {
+    pub user_id: String,
+    pub track_id: String,
+    pub stream_id: String,
+    pub mime_type: String,
+    pub rtp_timestamp: u32,
+    pub marker: bool,
+    pub payload: Bytes,
+}
+
+/// Optional V2 multi-track SFU features gated by the `media.screen` capability.
+#[derive(Default)]
+pub struct SfuClientOptions {
+    /// When `false` (default), video codecs are omitted so legacy audio-only SDP is unchanged.
+    pub enable_media_screen: bool,
+    /// Optional non-blocking sink receiving remote `screen_video` RTP packets when subscribed.
+    pub screen_video_tx: Option<mpsc::Sender<RemoteScreenVideoPacket>>,
+}
+
+/// Classifies an incoming remote SFU track into `(MediaStreamKind, source_user_id)` matching
+/// `rushhush-server/internal/sfu/sfu.go` (`audio-<uid>`, `screen_video-<uid>`, `screen_audio-<uid>`,
+/// stream id `<uid>` or `screen-<uid>`).
+pub fn classify_remote_track(
+    codec_type: RTPCodecType,
+    track_id: &str,
+    stream_id: &str,
+) -> (MediaStreamKind, String) {
+    let has_screen = track_id.to_ascii_lowercase().contains("screen")
+        || stream_id.to_ascii_lowercase().contains("screen");
+    let kind = if codec_type == RTPCodecType::Video {
+        MediaStreamKind::ScreenVideo
+    } else if has_screen {
+        MediaStreamKind::ScreenAudio
+    } else {
+        MediaStreamKind::Audio
+    };
+
+    let user_id = match kind {
+        MediaStreamKind::Audio => {
+            if !stream_id.is_empty() {
+                stream_id.to_string()
+            } else {
+                track_id.trim_start_matches("audio-").to_string()
+            }
+        }
+        MediaStreamKind::ScreenVideo => {
+            if let Some(u) = stream_id.strip_prefix("screen-") {
+                u.to_string()
+            } else if let Some(u) = track_id.strip_prefix("screen_video-") {
+                u.to_string()
+            } else if !stream_id.is_empty() {
+                stream_id.to_string()
+            } else {
+                track_id.to_string()
+            }
+        }
+        MediaStreamKind::ScreenAudio => {
+            if let Some(u) = stream_id.strip_prefix("screen-") {
+                u.to_string()
+            } else if let Some(u) = track_id.strip_prefix("screen_audio-") {
+                u.to_string()
+            } else if !stream_id.is_empty() {
+                stream_id.to_string()
+            } else {
+                track_id.to_string()
+            }
+        }
+    };
+    (kind, user_id)
+}
+
+/// Builds the SFU `MediaEngine` with Opus PT 111 and (only when `enable_media_screen` is true)
+/// VP8 PT 96 + H264 PT 102 matching `rushhush-server/internal/sfu/sfu.go`.
+pub(crate) fn build_sfu_media_engine(enable_media_screen: bool) -> MediaEngine {
+    let mut m = MediaEngine::default();
+    let _ = m.register_codec(
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                rtcp_feedback: vec![],
+            },
+            payload_type: 111,
+            ..Default::default()
+        },
+        RTPCodecType::Audio,
+    );
+
+    if enable_media_screen {
+        let video_fb = vec![
+            RTCPFeedback {
+                typ: "goog-remb".to_owned(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "ccm".to_owned(),
+                parameter: "fir".to_owned(),
+            },
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: "pli".to_owned(),
+            },
+        ];
+        let _ = m.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_VP8.to_owned(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: video_fb.clone(),
+                },
+                payload_type: 96,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
+        );
+        let _ = m.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_H264.to_owned(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line:
+                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                            .to_owned(),
+                    rtcp_feedback: video_fb,
+                },
+                payload_type: 102,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
+        );
+    }
+    m
+}
 
 pub enum SfuCommand {
     Answer(String),
     ServerOffer(String),
     Candidate(RTCIceCandidateInit),
+    PublishScreenVideo {
+        codec: VideoCodecId,
+        track_id: String,
+        stream_id: String,
+    },
+    PushScreenVideoSample {
+        data: Bytes,
+        duration: Duration,
+    },
+    UnpublishScreenVideo,
+    PublishScreenAudio {
+        track_id: String,
+        stream_id: String,
+    },
+    PushScreenAudioSample {
+        data: Bytes,
+        duration: Duration,
+    },
+    UnpublishScreenAudio,
     Close,
+}
+
+/// Lightweight cloneable sender for forwarding encoded screen video/audio samples from an
+/// out-of-process sidecar (e.g. `rushhush.screenshare`) into an active [`SfuClientHandle`]
+/// without transferring lifecycle ownership of the PeerConnection.
+#[derive(Clone)]
+pub struct SfuScreenMediaSender {
+    cmd_tx: mpsc::UnboundedSender<SfuCommand>,
+    media_screen_enabled: bool,
+}
+
+impl SfuScreenMediaSender {
+    pub fn push_video(&self, data: impl Into<Bytes>, duration: Duration) {
+        if !self.media_screen_enabled {
+            return;
+        }
+        let _ = self.cmd_tx.send(SfuCommand::PushScreenVideoSample {
+            data: data.into(),
+            duration,
+        });
+    }
+
+    pub fn push_audio(&self, data: impl Into<Bytes>, duration: Duration) {
+        if !self.media_screen_enabled {
+            return;
+        }
+        let _ = self.cmd_tx.send(SfuCommand::PushScreenAudioSample {
+            data: data.into(),
+            duration,
+        });
+    }
 }
 
 pub struct SfuClientHandle {
     pub channel_id: String,
     cmd_tx: mpsc::UnboundedSender<SfuCommand>,
     connected: Arc<AtomicBool>,
+    media_screen_enabled: bool,
     target_tier: Arc<AtomicU8>,
     state_label: Arc<StdMutex<String>>,
 }
@@ -52,14 +252,36 @@ impl SfuClientHandle {
         channel_id: String,
         ice_servers: Vec<IceServerConfig>,
         ws_tx: mpsc::UnboundedSender<String>,
+        mic_rx: mpsc::UnboundedReceiver<[f32; FRAME_SAMPLES]>,
+        mixer: Arc<StdMutex<PeerMixer>>,
+        initial_tier: AudioTier,
+    ) -> Self {
+        Self::connect_with_options(
+            channel_id,
+            ice_servers,
+            ws_tx,
+            mic_rx,
+            mixer,
+            initial_tier,
+            SfuClientOptions::default(),
+        )
+    }
+
+    pub fn connect_with_options(
+        channel_id: String,
+        ice_servers: Vec<IceServerConfig>,
+        ws_tx: mpsc::UnboundedSender<String>,
         mut mic_rx: mpsc::UnboundedReceiver<[f32; FRAME_SAMPLES]>,
         mixer: Arc<StdMutex<PeerMixer>>,
         initial_tier: AudioTier,
+        options: SfuClientOptions,
     ) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SfuCommand>();
         let connected = Arc::new(AtomicBool::new(false));
         let target_tier = Arc::new(AtomicU8::new(initial_tier.to_u8()));
         let state_label = Arc::new(StdMutex::new("连接中...".to_string()));
+        let media_screen_enabled = options.enable_media_screen;
+        let screen_video_tx = options.screen_video_tx;
 
         let conn_flag = Arc::clone(&connected);
         let tier_arc = Arc::clone(&target_tier);
@@ -67,21 +289,7 @@ impl SfuClientHandle {
         let ch_id = channel_id.clone();
 
         tokio::spawn(async move {
-            let mut m = MediaEngine::default();
-            let _ = m.register_codec(
-                RTCRtpCodecParameters {
-                    capability: RTCRtpCodecCapability {
-                        mime_type: MIME_TYPE_OPUS.to_owned(),
-                        clock_rate: 48000,
-                        channels: 2,
-                        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-                        rtcp_feedback: vec![],
-                    },
-                    payload_type: 111,
-                    ..Default::default()
-                },
-                RTPCodecType::Audio,
-            );
+            let mut m = build_sfu_media_engine(media_screen_enabled);
 
             let mut registry = Registry::new();
             registry = match register_default_interceptors(registry, &mut m) {
@@ -181,39 +389,79 @@ impl SfuClientHandle {
                 Box::pin(async {})
             }));
 
-            // Receive remote peer Opus tracks -> decode via pure-Rust mousiki -> PeerMixer.
+            // Receive remote peer tracks:
+            // - Audio (legacy mic): decode via pure-Rust mousiki -> PeerMixer(user_id)
+            // - ScreenAudio (when media.screen enabled): decode -> PeerMixer("screen-audio:<uid>")
+            // - ScreenVideo (when media.screen enabled): forward RTP packets to screen_video_tx
             let mixer_rx = Arc::clone(&mixer);
+            let screen_video_sink = screen_video_tx.clone();
             pc.on_track(Box::new(move |track, _, _| {
                 let mixer_track = Arc::clone(&mixer_rx);
+                let video_sink = screen_video_sink.clone();
                 Box::pin(async move {
-                    if track.kind() != RTPCodecType::Audio {
-                        return;
-                    }
-                    let mut user_id = track.stream_id().to_string();
-                    if user_id.is_empty() {
-                        user_id = track.id().trim_start_matches("audio-").to_string();
-                    }
-                    tokio::spawn(async move {
-                        let Ok(mut decoder) = Decoder::new(48000, Channels::Mono) else {
-                            return;
-                        };
-                        let mut pcm_out = vec![0.0f32; 2880]; // up to 60ms mono
-                        while let Ok((pkt, _)) = track.read_rtp().await {
-                            if pkt.payload.is_empty() {
-                                continue;
+                    let track_id = track.id().to_string();
+                    let stream_id = track.stream_id().to_string();
+                    let (stream_kind, user_id) =
+                        classify_remote_track(track.kind(), &track_id, &stream_id);
+                    match stream_kind {
+                        MediaStreamKind::Audio | MediaStreamKind::ScreenAudio => {
+                            if stream_kind == MediaStreamKind::ScreenAudio && !media_screen_enabled {
+                                return;
                             }
-                            if let Ok(samples) = decoder.decode_float(&pkt.payload, &mut pcm_out, false) {
-                                if samples > 0 {
-                                    if let Ok(mut mx) = mixer_track.lock() {
-                                        mx.push_peer_pcm_48k(&user_id, &pcm_out[..samples]);
+                            let mixer_key = if stream_kind == MediaStreamKind::ScreenAudio {
+                                format!("screen-audio:{user_id}")
+                            } else {
+                                user_id
+                            };
+                            tokio::spawn(async move {
+                                let Ok(mut decoder) = Decoder::new(48000, Channels::Mono) else {
+                                    return;
+                                };
+                                let mut pcm_out = vec![0.0f32; 2880]; // up to 60ms mono
+                                while let Ok((pkt, _)) = track.read_rtp().await {
+                                    if pkt.payload.is_empty() {
+                                        continue;
+                                    }
+                                    if let Ok(samples) =
+                                        decoder.decode_float(&pkt.payload, &mut pcm_out, false)
+                                    {
+                                        if samples > 0 {
+                                            if let Ok(mut mx) = mixer_track.lock() {
+                                                mx.push_peer_pcm_48k(&mixer_key, &pcm_out[..samples]);
+                                            }
+                                        }
                                     }
                                 }
+                                if let Ok(mut mx) = mixer_track.lock() {
+                                    mx.remove_peer(&mixer_key);
+                                }
+                            });
+                        }
+                        MediaStreamKind::ScreenVideo => {
+                            if !media_screen_enabled {
+                                return;
                             }
+                            let mime_type = track.codec().capability.mime_type.clone();
+                            tokio::spawn(async move {
+                                while let Ok((pkt, _)) = track.read_rtp().await {
+                                    if pkt.payload.is_empty() {
+                                        continue;
+                                    }
+                                    if let Some(tx) = &video_sink {
+                                        let _ = tx.try_send(RemoteScreenVideoPacket {
+                                            user_id: user_id.clone(),
+                                            track_id: track_id.clone(),
+                                            stream_id: stream_id.clone(),
+                                            mime_type: mime_type.clone(),
+                                            rtp_timestamp: pkt.header.timestamp,
+                                            marker: pkt.header.marker,
+                                            payload: pkt.payload,
+                                        });
+                                    }
+                                }
+                            });
                         }
-                        if let Ok(mut mx) = mixer_track.lock() {
-                            mx.remove_peer(&user_id);
-                        }
-                    });
+                    }
                 })
             }));
 
@@ -314,10 +562,14 @@ impl SfuClientHandle {
                 }
             });
 
-            // Signaling command loop (answers, renegotiation offers, trickle ICE).
+            // Signaling command loop (answers, renegotiation offers, trickle ICE, screen publish/unpublish).
             let remote_set = Arc::new(AtomicBool::new(false));
             let pending_cands: Arc<Mutex<Vec<RTCIceCandidateInit>>> =
                 Arc::new(Mutex::new(Vec::new()));
+            let mut screen_video_pub: Option<(Arc<TrackLocalStaticSample>, Arc<RTCRtpSender>)> =
+                None;
+            let mut screen_audio_pub: Option<(Arc<TrackLocalStaticSample>, Arc<RTCRtpSender>)> =
+                None;
 
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -337,49 +589,204 @@ impl SfuClientHandle {
                             set_label(&state_arc, format!("Answer SDP异常: {e}"));
                         }
                     },
-                    SfuCommand::ServerOffer(sdp) => match RTCSessionDescription::offer(sdp) {
-                        Ok(desc) => match pc.set_remote_description(desc).await {
-                            Ok(()) => {
-                                remote_set.store(true, Ordering::Relaxed);
-                                flush_candidates(&pc, &pending_cands).await;
-                                match pc.create_answer(None).await {
-                                    Ok(ans) => match pc.set_local_description(ans.clone()).await {
-                                        Ok(()) => {
-                                            send_ws_signal(
-                                                &ws_tx,
-                                                "sfu.answer",
-                                                serde_json::json!({
-                                                    "channelId": ch_id,
-                                                    "sdp": ans.sdp,
-                                                }),
-                                            );
-                                        }
+                    SfuCommand::ServerOffer(sdp) => {
+                        // Server is the polite peer on glare (rolls back its offer and answers
+                        // ours, then re-offers). Ignore colliding server offers while waiting for
+                        // an answer to our own in-place renegotiation offer.
+                        if pc.signaling_state() == RTCSignalingState::HaveLocalOffer {
+                            continue;
+                        }
+                        match RTCSessionDescription::offer(sdp) {
+                            Ok(desc) => match pc.set_remote_description(desc).await {
+                                Ok(()) => {
+                                    remote_set.store(true, Ordering::Relaxed);
+                                    flush_candidates(&pc, &pending_cands).await;
+                                    match pc.create_answer(None).await {
+                                        Ok(ans) => match pc.set_local_description(ans.clone()).await {
+                                            Ok(()) => {
+                                                send_ws_signal(
+                                                    &ws_tx,
+                                                    "sfu.answer",
+                                                    serde_json::json!({
+                                                        "channelId": ch_id,
+                                                        "sdp": ans.sdp,
+                                                    }),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                eprintln!("[sfu_client] set_local_description(reneg answer) failed: {e}");
+                                                set_label(&state_arc, format!("重协商本地SDP失败: {e}"));
+                                            }
+                                        },
                                         Err(e) => {
-                                            eprintln!("[sfu_client] set_local_description(reneg answer) failed: {e}");
-                                            set_label(&state_arc, format!("重协商本地SDP失败: {e}"));
+                                            eprintln!("[sfu_client] create_answer(reneg) failed: {e}");
+                                            set_label(&state_arc, format!("重协商Answer失败: {e}"));
                                         }
-                                    },
-                                    Err(e) => {
-                                        eprintln!("[sfu_client] create_answer(reneg) failed: {e}");
-                                        set_label(&state_arc, format!("重协商Answer失败: {e}"));
                                     }
                                 }
-                            }
+                                Err(e) => {
+                                    eprintln!("[sfu_client] set_remote_description(server offer) failed: {e}");
+                                    set_label(&state_arc, format!("重协商Offer失败: {e}"));
+                                }
+                            },
                             Err(e) => {
-                                eprintln!("[sfu_client] set_remote_description(server offer) failed: {e}");
-                                set_label(&state_arc, format!("重协商Offer失败: {e}"));
+                                eprintln!("[sfu_client] invalid server offer SDP: {e}");
+                                set_label(&state_arc, format!("Offer SDP异常: {e}"));
                             }
-                        },
-                        Err(e) => {
-                            eprintln!("[sfu_client] invalid server offer SDP: {e}");
-                            set_label(&state_arc, format!("Offer SDP异常: {e}"));
                         }
-                    },
+                    }
                     SfuCommand::Candidate(cand) => {
                         if !remote_set.load(Ordering::Relaxed) {
                             pending_cands.lock().await.push(cand);
                         } else {
                             let _ = pc.add_ice_candidate(cand).await;
+                        }
+                    }
+                    SfuCommand::PublishScreenVideo {
+                        codec,
+                        track_id,
+                        stream_id,
+                    } => {
+                        if !media_screen_enabled {
+                            continue;
+                        }
+                        if let Some((_, old_sender)) = screen_video_pub.take() {
+                            let _ = pc.remove_track(&old_sender).await;
+                        }
+                        let cap = match codec {
+                            VideoCodecId::H264 => RTCRtpCodecCapability {
+                                mime_type: MIME_TYPE_H264.to_owned(),
+                                clock_rate: 90000,
+                                channels: 0,
+                                sdp_fmtp_line:
+                                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                                        .to_owned(),
+                                rtcp_feedback: vec![],
+                            },
+                            VideoCodecId::Vp8 | VideoCodecId::RawRgba => RTCRtpCodecCapability {
+                                mime_type: MIME_TYPE_VP8.to_owned(),
+                                clock_rate: 90000,
+                                channels: 0,
+                                sdp_fmtp_line: String::new(),
+                                rtcp_feedback: vec![],
+                            },
+                        };
+                        let video_track = Arc::new(TrackLocalStaticSample::new(
+                            cap,
+                            track_id.clone(),
+                            stream_id,
+                        ));
+                        match pc
+                            .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
+                            .await
+                        {
+                            Ok(sender) => {
+                                screen_video_pub = Some((video_track, sender));
+                                send_ws_signal(
+                                    &ws_tx,
+                                    "media.publish",
+                                    serde_json::json!({
+                                        "channelId": ch_id,
+                                        "streamKind": MediaStreamKind::ScreenVideo.as_str(),
+                                        "trackId": track_id,
+                                    }),
+                                );
+                                send_renegotiate_offer(&pc, &ws_tx, &ch_id).await;
+                            }
+                            Err(e) => {
+                                eprintln!("[sfu_client] publish screen_video add_track failed: {e}");
+                            }
+                        }
+                    }
+                    SfuCommand::PushScreenVideoSample { data, duration } => {
+                        if let Some((track, _)) = &screen_video_pub {
+                            let sample = Sample {
+                                data,
+                                duration,
+                                ..Default::default()
+                            };
+                            let _ = track.write_sample(&sample).await;
+                        }
+                    }
+                    SfuCommand::UnpublishScreenVideo => {
+                        if let Some((_, sender)) = screen_video_pub.take() {
+                            send_ws_signal(
+                                &ws_tx,
+                                "media.unpublish",
+                                serde_json::json!({
+                                    "channelId": ch_id,
+                                    "streamKind": MediaStreamKind::ScreenVideo.as_str(),
+                                }),
+                            );
+                            let _ = pc.remove_track(&sender).await;
+                            send_renegotiate_offer(&pc, &ws_tx, &ch_id).await;
+                        }
+                    }
+                    SfuCommand::PublishScreenAudio {
+                        track_id,
+                        stream_id,
+                    } => {
+                        if !media_screen_enabled {
+                            continue;
+                        }
+                        if let Some((_, old_sender)) = screen_audio_pub.take() {
+                            let _ = pc.remove_track(&old_sender).await;
+                        }
+                        let audio_track = Arc::new(TrackLocalStaticSample::new(
+                            RTCRtpCodecCapability {
+                                mime_type: MIME_TYPE_OPUS.to_owned(),
+                                clock_rate: 48000,
+                                channels: 2,
+                                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                                rtcp_feedback: vec![],
+                            },
+                            track_id.clone(),
+                            stream_id,
+                        ));
+                        match pc
+                            .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
+                            .await
+                        {
+                            Ok(sender) => {
+                                screen_audio_pub = Some((audio_track, sender));
+                                send_ws_signal(
+                                    &ws_tx,
+                                    "media.publish",
+                                    serde_json::json!({
+                                        "channelId": ch_id,
+                                        "streamKind": MediaStreamKind::ScreenAudio.as_str(),
+                                        "trackId": track_id,
+                                    }),
+                                );
+                                send_renegotiate_offer(&pc, &ws_tx, &ch_id).await;
+                            }
+                            Err(e) => {
+                                eprintln!("[sfu_client] publish screen_audio add_track failed: {e}");
+                            }
+                        }
+                    }
+                    SfuCommand::PushScreenAudioSample { data, duration } => {
+                        if let Some((track, _)) = &screen_audio_pub {
+                            let sample = Sample {
+                                data,
+                                duration,
+                                ..Default::default()
+                            };
+                            let _ = track.write_sample(&sample).await;
+                        }
+                    }
+                    SfuCommand::UnpublishScreenAudio => {
+                        if let Some((_, sender)) = screen_audio_pub.take() {
+                            send_ws_signal(
+                                &ws_tx,
+                                "media.unpublish",
+                                serde_json::json!({
+                                    "channelId": ch_id,
+                                    "streamKind": MediaStreamKind::ScreenAudio.as_str(),
+                                }),
+                            );
+                            let _ = pc.remove_track(&sender).await;
+                            send_renegotiate_offer(&pc, &ws_tx, &ch_id).await;
                         }
                     }
                     SfuCommand::Close => {
@@ -402,9 +809,87 @@ impl SfuClientHandle {
             channel_id,
             cmd_tx,
             connected,
+            media_screen_enabled,
             target_tier,
             state_label,
         }
+    }
+
+    pub fn media_screen_enabled(&self) -> bool {
+        self.media_screen_enabled
+    }
+
+    /// Returns a cloneable sender for pushing encoded screen video/audio frames into this SFU
+    /// session from background IPC media sinks.
+    pub fn screen_media_sender(&self) -> SfuScreenMediaSender {
+        SfuScreenMediaSender {
+            cmd_tx: self.cmd_tx.clone(),
+            media_screen_enabled: self.media_screen_enabled,
+        }
+    }
+
+    /// Announces and attaches a local `screen_video-<uid>` track in stream `screen-<uid>`
+    /// (gated by `media.screen` capability). Does not disturb the voice microphone track.
+    pub fn publish_screen_video(&self, codec: VideoCodecId, local_user_id: &str) {
+        if !self.media_screen_enabled {
+            return;
+        }
+        let uid = if local_user_id.trim().is_empty() {
+            "local"
+        } else {
+            local_user_id.trim()
+        };
+        let _ = self.cmd_tx.send(SfuCommand::PublishScreenVideo {
+            codec,
+            track_id: format!("screen_video-{uid}"),
+            stream_id: format!("screen-{uid}"),
+        });
+    }
+
+    pub fn push_screen_video_sample(&self, data: impl Into<Bytes>, duration: Duration) {
+        if !self.media_screen_enabled {
+            return;
+        }
+        let _ = self.cmd_tx.send(SfuCommand::PushScreenVideoSample {
+            data: data.into(),
+            duration,
+        });
+    }
+
+    /// Stops publishing `screen_video` and triggers in-place renegotiation while keeping voice live.
+    pub fn unpublish_screen_video(&self) {
+        let _ = self.cmd_tx.send(SfuCommand::UnpublishScreenVideo);
+    }
+
+    /// Announces and attaches a local `screen_audio-<uid>` track in stream `screen-<uid>`.
+    pub fn publish_screen_audio(&self, local_user_id: &str) {
+        if !self.media_screen_enabled {
+            return;
+        }
+        let uid = if local_user_id.trim().is_empty() {
+            "local"
+        } else {
+            local_user_id.trim()
+        };
+        let _ = self.cmd_tx.send(SfuCommand::PublishScreenAudio {
+            track_id: format!("screen_audio-{uid}"),
+            stream_id: format!("screen-{uid}"),
+        });
+    }
+
+    pub fn push_screen_audio_sample(&self, data: impl Into<Bytes>, duration: Duration) {
+        if !self.media_screen_enabled {
+            return;
+        }
+        let _ = self.cmd_tx.send(SfuCommand::PushScreenAudioSample {
+            data: data.into(),
+            duration,
+        });
+    }
+
+    /// Stops publishing `screen_audio` while keeping microphone voice unaffected.
+    pub fn unpublish_screen_audio(&self) {
+        let _ = self.cmd_tx.send(SfuCommand::UnpublishScreenAudio);
     }
 
     pub fn set_audio_tier(&self, tier: AudioTier) {
@@ -460,6 +945,28 @@ async fn flush_candidates(
     let list = std::mem::take(&mut *pending.lock().await);
     for c in list {
         let _ = pc.add_ice_candidate(c).await;
+    }
+}
+
+async fn send_renegotiate_offer(
+    pc: &Arc<RTCPeerConnection>,
+    ws_tx: &mpsc::UnboundedSender<String>,
+    ch_id: &str,
+) {
+    if pc.signaling_state() != RTCSignalingState::Stable {
+        return;
+    }
+    if let Ok(offer) = pc.create_offer(None).await {
+        if pc.set_local_description(offer.clone()).await.is_ok() {
+            send_ws_signal(
+                ws_tx,
+                "sfu.offer",
+                serde_json::json!({
+                    "channelId": ch_id,
+                    "sdp": offer.sdp,
+                }),
+            );
+        }
     }
 }
 
@@ -561,5 +1068,85 @@ mod tests {
             assert_eq!(samples, frame_samples);
             assert!(decoded[..samples].iter().all(|s| s.is_finite()));
         }
+    }
+
+    #[test]
+    fn classify_remote_tracks_matches_server_sfu_contract() {
+        assert_eq!(
+            classify_remote_track(RTPCodecType::Audio, "audio-u_alice", "u_alice"),
+            (MediaStreamKind::Audio, "u_alice".to_string())
+        );
+        assert_eq!(
+            classify_remote_track(RTPCodecType::Audio, "audio-u_bob", ""),
+            (MediaStreamKind::Audio, "u_bob".to_string())
+        );
+        assert_eq!(
+            classify_remote_track(RTPCodecType::Video, "screen_video-u_alice", "screen-u_alice"),
+            (MediaStreamKind::ScreenVideo, "u_alice".to_string())
+        );
+        assert_eq!(
+            classify_remote_track(RTPCodecType::Audio, "screen_audio-u_alice", "screen-u_alice"),
+            (MediaStreamKind::ScreenAudio, "u_alice".to_string())
+        );
+        assert_eq!(
+            classify_remote_track(RTPCodecType::Video, "screen_video-u_carol", ""),
+            (MediaStreamKind::ScreenVideo, "u_carol".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn sfu_media_engine_gates_vp8_h264_by_media_screen_capability() {
+        // Legacy audio-only client must NOT advertise VP8/H264 video codecs in SDP.
+        let m_audio = build_sfu_media_engine(false);
+        let api_audio = APIBuilder::new().with_media_engine(m_audio).build();
+        let pc_audio = api_audio
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap();
+        let mic = Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48000,
+                channels: 2,
+                ..Default::default()
+            },
+            "audio-local".to_owned(),
+            "rushhush-local".to_owned(),
+        ));
+        pc_audio
+            .add_track(mic as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .unwrap();
+        let offer_audio = pc_audio.create_offer(None).await.unwrap();
+        assert!(offer_audio.sdp.contains("opus/48000"));
+        assert!(!offer_audio.sdp.contains("VP8/90000"));
+        assert!(!offer_audio.sdp.contains("H264/90000"));
+        let _ = pc_audio.close().await;
+
+        // media.screen-enabled client negotiates Opus (111) + VP8 (96) + H264 (102).
+        let m_screen = build_sfu_media_engine(true);
+        let api_screen = APIBuilder::new().with_media_engine(m_screen).build();
+        let pc_screen = api_screen
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap();
+        let vid = Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_VP8.to_owned(),
+                clock_rate: 90000,
+                ..Default::default()
+            },
+            "screen_video-u_me".to_owned(),
+            "screen-u_me".to_owned(),
+        ));
+        pc_screen
+            .add_track(vid as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .unwrap();
+        let offer_screen = pc_screen.create_offer(None).await.unwrap();
+        assert!(offer_screen.sdp.contains("VP8/90000"));
+        assert!(offer_screen.sdp.contains("a=rtpmap:96 VP8/90000"));
+        assert!(offer_screen.sdp.contains("a=rtpmap:102 H264/90000"));
+        let _ = pc_screen.close().await;
     }
 }

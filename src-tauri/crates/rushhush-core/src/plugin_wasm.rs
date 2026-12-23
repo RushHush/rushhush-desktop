@@ -1,8 +1,9 @@
 //! Sandboxed `wasmtime` WebAssembly plugin runtime for RushHush Desktop (Plugin V2 · Phase 2A).
 //!
 //! # Security & Sandbox Guarantees
-//! - **Zero WebView**: supports `ui.mode: "none"` and `ui.mode: "declarative"` (reusing V1
-//!   `UiSpec` / `UiNode` validation and `PluginUiDrafts`).
+//! - **Zero WebView**: supports `ui.mode: "none"`, `ui.mode: "declarative"` (reusing V1
+//!   `UiSpec` / `UiNode` validation and `PluginUiDrafts`), and `ui.mode: "canvas"` (bounded 2D
+//!   vector draw lists rendered via `iced::widget::canvas`).
 //! - **Load-time re-verification**: every load/start/reload re-verifies the installed `.rhplugin`
 //!   package via [`PluginPackageManager::load_verified_package`] (manifest, `hashes.json`,
 //!   strict Ed25519 signature, trust & revocation sets, developer-mode gate, symlink/path safety)
@@ -41,6 +42,10 @@
 //!   (`0` ok, `-2` bad args / invalid `UiSpec`, `-3` undeclared slot or per-call budget exceeded)
 //! - `ui_clear(sptr, slen: i32) -> i32` — `ui.slots` + `ui.mode == "declarative"` (`slen == 0`
 //!   clears all slots for this plugin; `0` ok, `-2` bad args, `-3` undeclared slot / budget)
+//! - `canvas_publish(sptr, slen, cptr, clen: i32) -> i32` — `ui.slots` + `ui.mode == "canvas"`
+//!   (JSON `CanvasDrawList`; `0` ok, `-2` bad args / invalid draw list, `-3` undeclared slot / budget)
+//! - `canvas_clear(sptr, slen: i32) -> i32` — `ui.slots` + `ui.mode == "canvas"` (`slen == 0`
+//!   clears all slots for this plugin; `0` ok, `-2` bad args, `-3` undeclared slot / budget)
 //! - `message_send(cptr, clen, tptr, tlen: i32) -> i32` — `message.send` (aligned with server
 //!   `wazero` ABI so cross-platform `["server", "desktop"]` `.wasm` modules link cleanly;
 //!   `0` queued, `-2` bad args, `-3` per-call limit)
@@ -68,7 +73,9 @@ use crate::plugin_package::{
     NormalizedManifest, PluginKind, PluginPackageManager, PluginPlatform, PluginUiMode,
     SignatureStatus, VerifiedInstalledPackage, VerifyOptions,
 };
-use crate::plugin_ui::{validate_ui_spec, PluginSlot, UiNode};
+use crate::plugin_ui::{
+    validate_canvas_draw_list, validate_ui_spec, CanvasDrawList, PluginSlot, UiNode,
+};
 
 /// Host import module name (identical to `rushhush-server/internal/pluginhost`).
 pub const WASM_HOST_MODULE: &str = "rushhush";
@@ -631,6 +638,8 @@ fn validate_compiled_module(
     let allow_kv = has_permission(manifest, "storage.kv");
     let allow_ui = manifest.ui.mode == PluginUiMode::Declarative
         && has_permission(manifest, "ui.slots");
+    let allow_canvas = manifest.ui.mode == PluginUiMode::Canvas
+        && has_permission(manifest, "ui.slots");
     let allow_msg_send = has_permission(manifest, "message.send");
 
     let mut denied_imports = Vec::new();
@@ -722,6 +731,30 @@ fn validate_compiled_module(
                 } else if !check_i32_sig(&func_ty, 2, 1) {
                     return Err(WasmError::ModuleInvalid(
                         "import rushhush.ui_clear has wrong signature".to_string(),
+                    ));
+                }
+            }
+            "canvas_publish" => {
+                if !allow_canvas {
+                    denied_imports.push(
+                        "rushhush.canvas_publish (requires ui.mode=canvas and permission ui.slots)"
+                            .to_string(),
+                    );
+                } else if !check_i32_sig(&func_ty, 4, 1) {
+                    return Err(WasmError::ModuleInvalid(
+                        "import rushhush.canvas_publish has wrong signature".to_string(),
+                    ));
+                }
+            }
+            "canvas_clear" => {
+                if !allow_canvas {
+                    denied_imports.push(
+                        "rushhush.canvas_clear (requires ui.mode=canvas and permission ui.slots)"
+                            .to_string(),
+                    );
+                } else if !check_i32_sig(&func_ty, 2, 1) {
+                    return Err(WasmError::ModuleInvalid(
+                        "import rushhush.canvas_clear has wrong signature".to_string(),
                     ));
                 }
             }
@@ -1070,6 +1103,107 @@ fn link_host_imports(
             .map_err(|e| WasmError::ModuleInvalid(format!("failed to link ui_clear: {e}")))?;
     }
 
+    // 3b. Permission-gated 2D Canvas imports (`ui.slots` + `ui.mode == "canvas"`).
+    if manifest.ui.mode == PluginUiMode::Canvas && has_permission(manifest, "ui.slots") {
+        linker
+            .func_wrap(
+                WASM_HOST_MODULE,
+                "canvas_publish",
+                |mut caller: Caller<'_, StoreData>,
+                 sptr: i32,
+                 slen: i32,
+                 cptr: i32,
+                 clen: i32|
+                 -> i32 {
+                    if caller.data().ui_budget == 0 {
+                        return -3;
+                    }
+                    let Some(slot_bytes) = read_guest_bytes(&mut caller, sptr, slen, 64) else {
+                        return -2;
+                    };
+                    let Ok(slot_str) = std::str::from_utf8(&slot_bytes) else {
+                        return -2;
+                    };
+                    let Some(slot) = PluginSlot::from_str_name(slot_str) else {
+                        return -2;
+                    };
+                    if !caller.data().allowed_slots.contains(&slot) {
+                        return -3;
+                    }
+                    let Some(canvas_bytes) =
+                        read_guest_bytes(&mut caller, cptr, clen, MAX_UI_JSON_BYTES)
+                    else {
+                        return -2;
+                    };
+                    let Ok(draw_list) = serde_json::from_slice::<CanvasDrawList>(&canvas_bytes)
+                    else {
+                        return -2;
+                    };
+                    if validate_canvas_draw_list(&draw_list).is_err() {
+                        return -2;
+                    }
+                    let node = UiNode::Canvas {
+                        id: draw_list.id,
+                        width: draw_list.width,
+                        height: draw_list.height,
+                        background: draw_list.background,
+                        commands: draw_list.commands,
+                    };
+                    caller.data_mut().ui_budget -= 1;
+                    caller
+                        .data_mut()
+                        .pending_ui_updates
+                        .push(UiUpdateEffect::Publish {
+                            slot,
+                            nodes: vec![node],
+                        });
+                    0
+                },
+            )
+            .map_err(|e| WasmError::ModuleInvalid(format!("failed to link canvas_publish: {e}")))?;
+
+        linker
+            .func_wrap(
+                WASM_HOST_MODULE,
+                "canvas_clear",
+                |mut caller: Caller<'_, StoreData>, sptr: i32, slen: i32| -> i32 {
+                    if caller.data().ui_budget == 0 {
+                        return -3;
+                    }
+                    if slen < 0 {
+                        return -2;
+                    }
+                    if slen == 0 {
+                        caller.data_mut().ui_budget -= 1;
+                        caller
+                            .data_mut()
+                            .pending_ui_updates
+                            .push(UiUpdateEffect::ClearAll);
+                        return 0;
+                    }
+                    let Some(slot_bytes) = read_guest_bytes(&mut caller, sptr, slen, 64) else {
+                        return -2;
+                    };
+                    let Ok(slot_str) = std::str::from_utf8(&slot_bytes) else {
+                        return -2;
+                    };
+                    let Some(slot) = PluginSlot::from_str_name(slot_str) else {
+                        return -2;
+                    };
+                    if !caller.data().allowed_slots.contains(&slot) {
+                        return -3;
+                    }
+                    caller.data_mut().ui_budget -= 1;
+                    caller
+                        .data_mut()
+                        .pending_ui_updates
+                        .push(UiUpdateEffect::ClearSlot { slot });
+                    0
+                },
+            )
+            .map_err(|e| WasmError::ModuleInvalid(format!("failed to link canvas_clear: {e}")))?;
+    }
+
     // 4. Permission-gated `message.send` (cross-platform ABI compatibility with server host).
     if has_permission(manifest, "message.send") {
         linker
@@ -1234,13 +1368,7 @@ impl WasmPluginInstance {
             ));
         }
         match manifest.ui.mode {
-            PluginUiMode::None | PluginUiMode::Declarative => {}
-            PluginUiMode::Canvas => {
-                return Err(WasmError::UnsupportedUiMode(
-                    "ui.mode \"canvas\" is not yet supported in Phase 2A (planned for Phase 2C)"
-                        .to_string(),
-                ));
-            }
+            PluginUiMode::None | PluginUiMode::Declarative | PluginUiMode::Canvas => {}
             PluginUiMode::Webview => {
                 return Err(WasmError::UnsupportedUiMode(
                     "ui.mode \"webview\" is forbidden for kind=wasm plugins".to_string(),
@@ -1435,8 +1563,10 @@ impl WasmPluginInstance {
     }
 
     pub fn supports_ui_action(&self) -> bool {
-        self.manifest.ui.mode == PluginUiMode::Declarative
-            && self.has_permission("ui.slots")
+        matches!(
+            self.manifest.ui.mode,
+            PluginUiMode::Declarative | PluginUiMode::Canvas
+        ) && self.has_permission("ui.slots")
             && (self.rh_on_ui_action.is_some() || self.rh_on_event.is_some())
     }
 
@@ -1551,7 +1681,11 @@ impl WasmPluginInstance {
         &mut self,
         action: &UiActionPayload,
     ) -> Result<WasmCallEffects, WasmError> {
-        if self.manifest.ui.mode != PluginUiMode::Declarative || !self.has_permission("ui.slots") {
+        if !matches!(
+            self.manifest.ui.mode,
+            PluginUiMode::Declarative | PluginUiMode::Canvas
+        ) || !self.has_permission("ui.slots")
+        {
             return Ok(WasmCallEffects::default());
         }
         let (Some(alloc), Some(memory)) = (self.rh_alloc.clone(), self.memory) else {
@@ -1994,5 +2128,119 @@ mod tests {
         assert_eq!(reopened.get("clicks"), Some(b"1".as_slice()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canvas_mode_publishes_and_clears_vector_draw_list_and_enforces_gates() {
+        let slot = "SettingsPluginPanel";
+        let undeclared_slot = "OverlayBadge";
+        let draw_list = r#"{"id":"rtt_chart","width":320,"height":100,"background":{"r":20,"g":22,"b":26,"a":255},"commands":[{"op":"line","x1":0,"y1":50,"x2":320,"y2":50,"color":{"r":100,"g":100,"b":110}},{"op":"polyline","points":[{"x":0,"y":80},{"x":160,"y":40},{"x":320,"y":60}],"color":{"r":46,"g":204,"b":113},"strokeWidth":2.0},{"op":"text","x":8,"y":8,"text":"18 ms","color":{"r":240,"g":240,"b":245},"size":12.0}]}"#;
+        let bad_draw_list = r#"{"id":"bad","width":0,"height":100,"commands":[]}"#;
+
+        let wat_src = format!(
+            r#"
+            (module
+                (import "rushhush" "canvas_publish" (func $canvas_publish (param i32 i32 i32 i32) (result i32)))
+                (import "rushhush" "canvas_clear" (func $canvas_clear (param i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "{slot}")
+                (data (i32.const 64) "{undeclared}")
+                (data (i32.const 128) {draw_lit})
+                (data (i32.const 1024) {bad_lit})
+                (func (export "rh_alloc") (param i32) (result i32)
+                    i32.const 2048)
+                (func (export "rh_init") (result i32)
+                    ;; Reject invalid draw list (-2)
+                    (if (i32.ne (call $canvas_publish (i32.const 0) (i32.const {slot_len}) (i32.const 1024) (i32.const {bad_len})) (i32.const -2))
+                        (then (return (i32.const 11))))
+                    ;; Reject undeclared slot (-3)
+                    (if (i32.ne (call $canvas_publish (i32.const 64) (i32.const {undecl_len}) (i32.const 128) (i32.const {draw_len})) (i32.const -3))
+                        (then (return (i32.const 12))))
+                    ;; Publish valid draw list (0)
+                    (call $canvas_publish (i32.const 0) (i32.const {slot_len}) (i32.const 128) (i32.const {draw_len})))
+                (func (export "rh_on_event") (param i32 i32 i32) (result i32)
+                    (call $canvas_clear (i32.const 0) (i32.const {slot_len})))
+            )
+            "#,
+            slot = slot,
+            slot_len = slot.len(),
+            undeclared = undeclared_slot,
+            undecl_len = undeclared_slot.len(),
+            draw_lit = serde_json::to_string(draw_list).unwrap(),
+            draw_len = draw_list.len(),
+            bad_lit = serde_json::to_string(bad_draw_list).unwrap(),
+            bad_len = bad_draw_list.len(),
+        );
+        let wasm = wat::parse_str(&wat_src).unwrap();
+
+        // Denied when ui.mode != canvas
+        let wrong_mode = test_manifest(
+            "test.canvas.denied",
+            PluginUiMode::Declarative,
+            vec!["SettingsPluginPanel"],
+            vec!["ui.slots"],
+            None,
+        );
+        let denied = WasmPluginInstance::from_verified_bytes(
+            wrong_mode,
+            &wasm,
+            None,
+            &WasmHostLimits::default(),
+            SignatureStatus::Verified,
+            None,
+        );
+        assert!(matches!(denied, Err(WasmError::ImportDenied(_))));
+
+        // Allowed when ui.mode == canvas + ui.slots
+        let ok_manifest = test_manifest(
+            "test.canvas.ok",
+            PluginUiMode::Canvas,
+            vec!["SettingsPluginPanel"],
+            vec!["ui.slots"],
+            None,
+        );
+        let (mut inst, init_eff) = WasmPluginInstance::from_verified_bytes(
+            ok_manifest,
+            &wasm,
+            None,
+            &WasmHostLimits::default(),
+            SignatureStatus::Verified,
+            None,
+        )
+        .expect("canvas plugin should instantiate");
+
+        assert_eq!(init_eff.ui_updates.len(), 1);
+        match &init_eff.ui_updates[0] {
+            UiUpdateEffect::Publish { slot, nodes } => {
+                assert_eq!(*slot, PluginSlot::SettingsPluginPanel);
+                assert_eq!(nodes.len(), 1);
+                match &nodes[0] {
+                    UiNode::Canvas {
+                        id,
+                        width,
+                        height,
+                        commands,
+                        ..
+                    } => {
+                        assert_eq!(id, "rtt_chart");
+                        assert_eq!(*width, 320);
+                        assert_eq!(*height, 100);
+                        assert_eq!(commands.len(), 3);
+                    }
+                    other => panic!("expected UiNode::Canvas, got {other:?}"),
+                }
+            }
+            other => panic!("unexpected ui update: {other:?}"),
+        }
+
+        let clear_eff = inst
+            .call_on_event(EVENT_CUSTOM, br#"{"clear":true}"#)
+            .expect("canvas_clear event");
+        assert_eq!(
+            clear_eff.ui_updates,
+            vec![UiUpdateEffect::ClearSlot {
+                slot: PluginSlot::SettingsPluginPanel
+            }]
+        );
     }
 }
