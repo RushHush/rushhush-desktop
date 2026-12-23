@@ -1255,26 +1255,35 @@ pub async fn fetch_registry_index(
     })
 }
 
-/// Downloads a `.rhplugin` package from a registry entry, enforcing:
-/// - `downloadUrl` resolution & transport policy (no https->http downgrade)
-/// - max 3 redirects & redirect security
+/// Downloads a `.rhplugin` package from an already-validated resolved URL,
+/// enforcing:
+/// - transport security (`validate_registry_url`, no remote `http://` unless `dev_mode`)
+/// - max 3 redirects & redirect security (no `https -> http` downgrade)
 /// - 128 MiB streaming size cap (`PLUGIN_PACKAGE_TOO_LARGE`)
-/// - whole-file `size` and `sha256` verification against `entry` BEFORE
-///   returning bytes for ZIP inspection (`PLUGIN_HASH_MISMATCH`, spec §4.5 #1).
-pub async fn download_plugin_package(
-    index_url: &str,
-    entry: &RegistryPluginEntry,
+/// - whole-file `size` and `sha256` verification BEFORE returning bytes for ZIP
+///   inspection (`PLUGIN_HASH_MISMATCH`, spec §4.5 #1).
+pub async fn download_verified_bytes(
+    resolved_url: &str,
+    expected_size: u64,
+    expected_sha256: &str,
     dev_mode: bool,
 ) -> Result<Vec<u8>, PluginError> {
-    if entry.size == 0 || entry.size > MAX_PACKAGE_BYTES {
+    if expected_size == 0 || expected_size > MAX_PACKAGE_BYTES {
         return Err(PluginError::new(
             PluginErrorCode::PluginPackageTooLarge,
-            format!("declared package size {} exceeds 128 MiB", entry.size),
+            format!("declared package size {expected_size} exceeds 128 MiB"),
         ));
     }
-    let url = resolve_download_url(index_url, &entry.download_url, dev_mode)?;
+    if !is_valid_sha256_lower(expected_sha256) {
+        return Err(PluginError::new(
+            PluginErrorCode::PluginHashMismatch,
+            "expected sha256 must be 64 lowercase hex characters",
+        ));
+    }
+    let validated_url = validate_registry_url(resolved_url, dev_mode)
+        .map_err(|e| PluginError::new(PluginErrorCode::PluginDownloadFailed, e.detail))?;
     let client = build_http_client(PACKAGE_CONNECT_TIMEOUT, PACKAGE_DOWNLOAD_TIMEOUT, dev_mode)?;
-    let resp = client.get(&url).send().await.map_err(|e| {
+    let resp = client.get(&validated_url).send().await.map_err(|e| {
         PluginError::new(
             PluginErrorCode::PluginDownloadFailed,
             format!("failed to download package: {e}"),
@@ -1296,19 +1305,40 @@ pub async fn download_plugin_package(
     .await?;
 
     let actual_sha = hex::encode(Sha256::digest(&bytes));
-    if (bytes.len() as u64) != entry.size || actual_sha != entry.sha256 {
+    if (bytes.len() as u64) != expected_size || actual_sha != expected_sha256 {
         return Err(PluginError::new(
             PluginErrorCode::PluginHashMismatch,
             format!(
                 "downloaded package mismatch: got size={} sha256={}, expected size={} sha256={}",
                 bytes.len(),
                 actual_sha,
-                entry.size,
-                entry.sha256
+                expected_size,
+                expected_sha256
             ),
         ));
     }
     Ok(bytes)
+}
+
+/// Downloads a `.rhplugin` package from a registry entry, enforcing:
+/// - `downloadUrl` resolution & transport policy (no https->http downgrade)
+/// - max 3 redirects & redirect security
+/// - 128 MiB streaming size cap (`PLUGIN_PACKAGE_TOO_LARGE`)
+/// - whole-file `size` and `sha256` verification against `entry` BEFORE
+///   returning bytes for ZIP inspection (`PLUGIN_HASH_MISMATCH`, spec §4.5 #1).
+pub async fn download_plugin_package(
+    index_url: &str,
+    entry: &RegistryPluginEntry,
+    dev_mode: bool,
+) -> Result<Vec<u8>, PluginError> {
+    if entry.size == 0 || entry.size > MAX_PACKAGE_BYTES {
+        return Err(PluginError::new(
+            PluginErrorCode::PluginPackageTooLarge,
+            format!("declared package size {} exceeds 128 MiB", entry.size),
+        ));
+    }
+    let url = resolve_download_url(index_url, &entry.download_url, dev_mode)?;
+    download_verified_bytes(&url, entry.size, &entry.sha256, dev_mode).await
 }
 
 #[cfg(test)]

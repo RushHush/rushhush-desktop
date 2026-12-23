@@ -1,0 +1,47 @@
+[
+  {
+    "id": "community.p0",
+    "kind": "web-extension",
+    "version": "0.1.0"
+  },
+  {
+    "id": "community.p1",
+    "kind": "web-extension",
+    "version": "0.1.0"
+  },
+  {
+    "id": "community.p2",
+    "kind": "web-extension",
+    "version": "0.1.0"
+  },
+  {
+    "id": "community.p3",
+    "kind": "web-extension",
+    "version": "0.1.0"
+  },
+  {
+    "id": "community.p4",
+    "kind": "web-extension",
+    "version": "0.1.0"
+  },
+  {
+    "id": "community.p5",
+    "kind": "web-extension",
+    "version": "0.1.0"
+  },
+  {
+    "id": "community.p6",
+    "kind": "web-extension",
+    "version": "0.1.0"
+  },
+  {
+    "id": "community.p7",
+    "kind": "web-extension",
+    "version": "0.1.0"
+  },
+  {
+    "id": "community.p8",
+    "kind": "web-extension",
+    "version": "0.1.0"
+  }
+]

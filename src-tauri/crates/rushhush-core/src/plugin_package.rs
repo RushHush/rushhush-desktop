@@ -110,6 +110,8 @@ pub enum PluginErrorCode {
     PluginNotFound,
     #[serde(rename = "PLUGIN_DOWNLOAD_FAILED")]
     PluginDownloadFailed,
+    #[serde(rename = "PLUGIN_ROOM_DECLARATION_MISMATCH")]
+    PluginRoomDeclarationMismatch,
 }
 
 impl PluginErrorCode {
@@ -137,6 +139,7 @@ impl PluginErrorCode {
             Self::PluginRegistrySchemaUnsupported => "PLUGIN_REGISTRY_SCHEMA_UNSUPPORTED",
             Self::PluginNotFound => "PLUGIN_NOT_FOUND",
             Self::PluginDownloadFailed => "PLUGIN_DOWNLOAD_FAILED",
+            Self::PluginRoomDeclarationMismatch => "PLUGIN_ROOM_DECLARATION_MISMATCH",
         }
     }
 }

@@ -1,0 +1,38 @@
+[
+  {
+    "id": "community.soundboard",
+    "kind": "web-extension",
+    "version": "0.1.0",
+    "permissions": [
+      "voice.state",
+      "channel.read",
+      "storage.kv",
+      "ui.slots"
+    ],
+    "keyId": "sha256:b8fb78af3ff9f41a5e9cf6c4ade3f2ea4bb5ec7e1d8df3cd59571c6781a13227",
+    "note": "Channel soundboard (approved by admins)"
+  },
+  {
+    "id": "community.whiteboard",
+    "kind": "web-extension",
+    "version": "1.2.0-beta.1",
+    "permissions": [
+      "channel.read",
+      "message.read",
+      "message.send",
+      "net.http"
+    ],
+    "downloadUrl": "/plugins/community.whiteboard-1.2.0-beta.1.rhplugin",
+    "sha256": "3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f",
+    "size": 123456,
+    "keyId": "sha256:b8fb78af3ff9f41a5e9cf6c4ade3f2ea4bb5ec7e1d8df3cd59571c6781a13227"
+  },
+  {
+    "id": "community.scoreboard",
+    "kind": "web-extension",
+    "version": "2.0.0",
+    "downloadUrl": "https://plugins.example.com/community.scoreboard-2.0.0.rhplugin",
+    "sha256": "3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f",
+    "size": 2048
+  }
+]

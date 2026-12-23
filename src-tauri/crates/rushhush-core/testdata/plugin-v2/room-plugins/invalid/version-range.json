@@ -1,0 +1,7 @@
+[
+  {
+    "id": "community.soundboard",
+    "kind": "web-extension",
+    "version": "^0.1.0"
+  }
+]

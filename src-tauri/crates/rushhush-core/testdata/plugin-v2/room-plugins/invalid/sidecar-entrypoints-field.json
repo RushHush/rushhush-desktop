@@ -1,0 +1,10 @@
+[
+  {
+    "id": "community.soundboard",
+    "kind": "web-extension",
+    "version": "0.1.0",
+    "entrypoints": {
+      "windows-x86_64": "evil.exe"
+    }
+  }
+]
