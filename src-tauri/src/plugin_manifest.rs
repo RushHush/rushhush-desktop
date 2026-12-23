@@ -124,11 +124,47 @@ pub fn user_plugins_dir() -> PathBuf {
     }
 }
 
+/// If `exe_path` resides inside `<App>.app/Contents/MacOS/<bin>`, returns
+/// `<App>.app/Contents/Resources`.
+pub fn macos_bundle_resources_dir_for_exe(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    Some(contents_dir.join("Resources"))
+}
+
+/// Returns candidate bundled plugin directories for a given executable path:
+/// 1. `<exe_dir>/plugins`
+/// 2. `<App>.app/Contents/Resources/plugins` (when running inside a macOS `.app` bundle)
+pub fn bundled_plugins_dirs_for_exe(exe_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(exe_dir) = exe_path.parent() {
+        dirs.push(exe_dir.join("plugins"));
+    }
+    if let Some(resources_dir) = macos_bundle_resources_dir_for_exe(exe_path) {
+        dirs.push(resources_dir.join("plugins"));
+    }
+    dirs
+}
+
 /// Returns `<exe_dir>/plugins` if the current executable directory can be resolved.
 pub fn bundled_plugins_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("plugins")))
+}
+
+/// Returns all bundled plugin directories applicable to the current executable.
+pub fn bundled_plugins_dirs() -> Vec<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .map(|p| bundled_plugins_dirs_for_exe(&p))
+        .unwrap_or_default()
 }
 
 /// Computes SHA-256 of `path` and compares against `expected_hex` (case-insensitive).
@@ -283,7 +319,8 @@ pub fn builtin_easytier_descriptor() -> PluginDescriptor {
 
 /// Discovers plugins in priority order:
 /// 1. User dir (`%APPDATA%\RushHush\plugins` or `$XDG_CONFIG_HOME/rushhush/plugins`)
-/// 2. Bundled dir (`<exe_dir>/plugins`), dev `<CARGO_MANIFEST_DIR>/plugins`, and sibling `rushhush-plugin-easytier(.exe)`
+/// 2. Bundled dir (`<exe_dir>/plugins` and macOS `<App>.app/Contents/Resources/plugins`),
+///    dev `<CARGO_MANIFEST_DIR>/plugins`, and sibling binaries in `<exe_dir>`
 /// 3. Builtin fallback for `rushhush.easytier` when no external binary is found.
 pub fn discover_plugins() -> Vec<PluginDescriptor> {
     let mut found = Vec::new();
@@ -292,8 +329,8 @@ pub fn discover_plugins() -> Vec<PluginDescriptor> {
     // 1. User directory (highest priority).
     scan_plugins_root(&user_plugins_dir(), PluginSource::UserDir, &mut found, &mut seen);
 
-    // 2a. Bundled directory next to executable.
-    if let Some(bundled) = bundled_plugins_dir() {
+    // 2a. Bundled directories next to executable and inside macOS `.app/Contents/Resources`.
+    for bundled in bundled_plugins_dirs() {
         scan_plugins_root(&bundled, PluginSource::BundledDir, &mut found, &mut seen);
     }
 
@@ -301,7 +338,26 @@ pub fn discover_plugins() -> Vec<PluginDescriptor> {
     let dev_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins");
     scan_plugins_root(&dev_plugins, PluginSource::BundledDir, &mut found, &mut seen);
 
-    // 2c. Sibling binary probe for rushhush-plugin-easytier(.exe).
+    // 2c. For bundled manifests whose entrypoint binary is placed in `<exe_dir>`
+    //     (e.g. macOS `.app/Contents/MacOS/<helper>` for strict codesign compliance),
+    //     resolve the entrypoint relative to `<exe_dir>` when not present next to manifest.json.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let platform = current_platform_key();
+            for existing in found
+                .iter_mut()
+                .filter(|d| d.source == PluginSource::BundledDir && d.binary_path.is_none())
+            {
+                if let Some(rel) = existing.manifest.entrypoints.get(platform).cloned() {
+                    if let Some(candidate) = safe_relative_join(exe_dir, &rel) {
+                        apply_binary_and_hash(existing, candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2d. Sibling binary probe for rushhush-plugin-easytier(.exe).
     if let Some(sibling_bin) = sibling_easytier_plugin_binary() {
         if let Some(existing) = found
             .iter_mut()
@@ -380,5 +436,30 @@ mod tests {
         let key = current_platform_key();
         assert!(!key.is_empty());
         assert_ne!(key, "unknown");
+    }
+
+    #[test]
+    fn macos_bundle_resources_dir_detects_app_bundle_layout() {
+        let app_exe = PathBuf::from("/Applications/RushHush.app/Contents/MacOS/rushhush-desktop");
+        assert_eq!(
+            macos_bundle_resources_dir_for_exe(&app_exe),
+            Some(PathBuf::from("/Applications/RushHush.app/Contents/Resources"))
+        );
+
+        let dirs = bundled_plugins_dirs_for_exe(&app_exe);
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/Applications/RushHush.app/Contents/MacOS/plugins"),
+                PathBuf::from("/Applications/RushHush.app/Contents/Resources/plugins"),
+            ]
+        );
+
+        let plain_exe = PathBuf::from("/usr/local/bin/rushhush-desktop");
+        assert_eq!(macos_bundle_resources_dir_for_exe(&plain_exe), None);
+        assert_eq!(
+            bundled_plugins_dirs_for_exe(&plain_exe),
+            vec![PathBuf::from("/usr/local/bin/plugins")]
+        );
     }
 }

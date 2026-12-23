@@ -30,8 +30,12 @@
 
 ```text
 .github/workflows/
-├── ci.yml                              # Windows & Linux cargo check + cargo test 门禁
-└── release.yml                         # Win/Linux/macOS 构建并打包主程序与插件发布 Release
+├── ci.yml                              # Windows / Linux / macOS cargo check + cargo test 门禁
+└── release.yml                         # Win(.zip) / Linux(.tar.gz) / macOS(.app + .dmg) 发布 Release
+packaging/macos/
+└── Info.plist.template                 # macOS .app 元数据与麦克风/本地网络权限声明模板
+scripts/
+└── package-macos.sh                    # 一键生成 RushHush.app、Ad-hoc 自签名与 .dmg 安装镜像
 src-tauri/
 ├── Cargo.toml                          # 双二进制目标：rushhush-desktop + rushhush-plugin-easytier
 ├── plugins/rushhush.easytier/
@@ -69,7 +73,7 @@ src-tauri/
 
 - **插件查找顺序**（高优先级同名 `id` 覆盖低优先级）：
   1. 用户插件目录：Windows `%APPDATA%\RushHush\plugins\<id>\manifest.json`；Unix `$XDG_CONFIG_HOME/rushhush/plugins/<id>/manifest.json` 或 `~/.config/rushhush/plugins/<id>/manifest.json`
-  2. 随安装包目录：`<exe_dir>/plugins/<id>/manifest.json`（及开发态 `src-tauri/plugins/` / 同级二进制探针）
+  2. 随安装包目录：`<exe_dir>/plugins/<id>/manifest.json`、macOS `.app/Contents/Resources/plugins/<id>/manifest.json`（及开发态 `src-tauri/plugins/` / `<exe_dir>` 同级二进制探针）
   3. 内置兜底（`BuiltinFallback`）：未发现外置 `rushhush-plugin-easytier` 时自动启用内置双槽适配层
 - **EasyTier 配置路径**：`%APPDATA%\RushHush\plugins\rushhush.easytier\config.json`（或 Unix `$XDG_CONFIG_HOME/rushhush/plugins/rushhush.easytier/config.json`；测试可用 `RUSHHUSH_EASYTIER_CONFIG_PATH` 覆盖）。
 
@@ -100,10 +104,22 @@ cargo build --release
 
 > Release 构建完成后产物位于 `src-tauri/target/release/`（Windows 为 `rushhush-desktop.exe` 和 `rushhush-plugin-easytier.exe`）。
 
+### macOS 打包为 `.app` 与 `.dmg`
+
+在 macOS 上可直接运行打包脚本，自动编译 Release 二进制、从 `icon.png` 生成 `AppIcon.icns`、组装标准 `RushHush.app`（含 `Info.plist` 麦克风权限声明与 `rushhush-plugin-easytier`）、执行 Ad-hoc 自签名并封装为 `.dmg`：
+
+```bash
+bash scripts/package-macos.sh
+# 产物位于 dist/RushHush.app 与 dist/rushhush-desktop-macos-arm64.dmg
+```
+
+- 如后续具备 Apple Developer 证书，可通过环境变量 `MACOS_SIGN_IDENTITY="Developer ID Application: ..."` 指定正式签名身份。
+- **未公证（Ad-hoc 自签名）版本首次打开说明**：将 `RushHush.app` 拖入「应用程序」后，如 macOS 提示“无法验证开发者”或“已损坏”，可右键点击 `RushHush.app` 选择「打开」，或在终端执行一次 `xattr -cr /Applications/RushHush.app` 后正常双击启动（麦克风权限将正确归属到 **RushHush** 而非终端）。
+
 ## GitHub Actions 与 Release
 
-- `.github/workflows/ci.yml`：在 `ubuntu-latest` 与 `windows-latest` 执行 `cargo check --all-targets` 与 `cargo test`。
-- `.github/workflows/release.yml`：推送 `v*` 标签时构建 Windows / Linux / macOS 发行包，将 `rushhush-plugin-easytier(.exe)` 与 `manifest.json` 一并打包至 `plugins/rushhush.easytier/` 并发布 GitHub Release（附 `SHA256SUMS.txt`）。
+- `.github/workflows/ci.yml`：在 `ubuntu-latest`、`windows-latest` 与 `macos-latest` 执行 `cargo check --all-targets` 与 `cargo test`。
+- `.github/workflows/release.yml`：推送 `v*` 标签时构建 Windows（`.zip`）/ Linux（`.tar.gz`）/ macOS（`.app` + `.dmg`）发行包，将 `rushhush-plugin-easytier(.exe)` 与 `manifest.json` 一并打包并发布 GitHub Release（附 `SHA256SUMS.txt`）。
 
 ## LGPL-3.0 合规说明
 

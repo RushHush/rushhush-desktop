@@ -109,7 +109,20 @@ pub fn resolve_sidecar_binary() -> PathBuf {
             for candidate in [
                 dir.join(exe_name),
                 dir.join(triple_name),
+                dir.join("binaries").join(exe_name),
                 dir.join("binaries").join(triple_name),
+            ] {
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
+        if let Some(resources_dir) = crate::plugin_manifest::macos_bundle_resources_dir_for_exe(&exe) {
+            for candidate in [
+                resources_dir.join(exe_name),
+                resources_dir.join(triple_name),
+                resources_dir.join("binaries").join(exe_name),
+                resources_dir.join("binaries").join(triple_name),
             ] {
                 if candidate.exists() {
                     return candidate;

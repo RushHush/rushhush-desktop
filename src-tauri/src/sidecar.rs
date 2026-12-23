@@ -468,6 +468,18 @@ pub fn resolve_easytier_binary(extra_dirs: &[PathBuf]) -> PathBuf {
                 }
             }
         }
+        if let Some(resources_dir) = crate::plugin_manifest::macos_bundle_resources_dir_for_exe(&exe) {
+            for candidate in [
+                resources_dir.join(exe_name),
+                resources_dir.join(triple_name),
+                resources_dir.join("binaries").join(exe_name),
+                resources_dir.join("binaries").join(triple_name),
+            ] {
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
     }
 
     let manifest_binaries = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");

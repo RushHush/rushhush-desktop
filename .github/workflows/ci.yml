@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
 
     defaults:
       run:
@@ -47,3 +47,10 @@ jobs:
 
       - name: Test
         run: cargo test
+
+      - name: Lint macOS packaging assets
+        if: runner.os == 'macOS'
+        working-directory: .
+        run: |
+          bash -n scripts/package-macos.sh
+          plutil -lint packaging/macos/Info.plist.template
