@@ -68,14 +68,6 @@ mod tests {
     #[test]
     fn dev_asset_root_points_at_workspace_root() {
         let root = dev_asset_root();
-        assert!(
-            root.join("plugins")
-                .join("rushhush.easytier")
-                .join("manifest.json")
-                .is_file(),
-            "bundled EasyTier manifest not found under {}",
-            root.display()
-        );
         assert!(root.join("binaries").is_dir());
         assert!(root.join("icons").join("app.rc").is_file());
         assert!(root.join("Cargo.toml").is_file());

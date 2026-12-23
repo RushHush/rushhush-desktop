@@ -6478,27 +6478,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rushhush-plugin-easytier"
-version = "0.1.0"
-dependencies = [
- "embed-resource",
- "rushhush-core",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "rushhush-plugin-screenshare"
-version = "0.1.0"
-dependencies = [
- "embed-resource",
- "rushhush-core",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "rust-ini"
 version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

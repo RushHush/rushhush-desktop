@@ -3,15 +3,11 @@ resolver = "2"
 members = [
     ".",
     "crates/rushhush-core",
-    "crates/rushhush-plugin-easytier",
-    "crates/rushhush-plugin-screenshare",
 ]
 # Plain `cargo build` / `cargo test` from `src-tauri/` covers every crate (same as `--workspace`).
 default-members = [
     ".",
     "crates/rushhush-core",
-    "crates/rushhush-plugin-easytier",
-    "crates/rushhush-plugin-screenshare",
 ]
 
 [workspace.package]
@@ -55,8 +51,8 @@ wry = { version = "0.58", features = ["devtools"] }
 # ---------------------------------------------------------------------------
 # `rushhush-desktop`: pure Rust iced 0.14 GPU UI shell (main window, overlay,
 # plugin slot rendering). All media / network / plugin-host logic lives in
-# `crates/rushhush-core`; the V1 EasyTier sidecar lives in
-# `crates/rushhush-plugin-easytier`.
+# `crates/rushhush-core`; official sidecar plugins (`rushhush.easytier`,
+# `rushhush.screenshare`) live in `RushHush/rushhush-plugins`.
 # ---------------------------------------------------------------------------
 [package]
 name = "rushhush-desktop"
