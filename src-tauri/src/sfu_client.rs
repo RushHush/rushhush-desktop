@@ -321,34 +321,60 @@ impl SfuClientHandle {
 
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    SfuCommand::Answer(sdp) => {
-                        if let Ok(desc) = RTCSessionDescription::answer(sdp) {
-                            if pc.set_remote_description(desc).await.is_ok() {
+                    SfuCommand::Answer(sdp) => match RTCSessionDescription::answer(sdp) {
+                        Ok(desc) => match pc.set_remote_description(desc).await {
+                            Ok(()) => {
                                 remote_set.store(true, Ordering::Relaxed);
                                 flush_candidates(&pc, &pending_cands).await;
                             }
+                            Err(e) => {
+                                eprintln!("[sfu_client] set_remote_description(answer) failed: {e}");
+                                set_label(&state_arc, format!("Answer失败: {e}"));
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("[sfu_client] invalid answer SDP: {e}");
+                            set_label(&state_arc, format!("Answer SDP异常: {e}"));
                         }
-                    }
-                    SfuCommand::ServerOffer(sdp) => {
-                        if let Ok(desc) = RTCSessionDescription::offer(sdp) {
-                            if pc.set_remote_description(desc).await.is_ok() {
+                    },
+                    SfuCommand::ServerOffer(sdp) => match RTCSessionDescription::offer(sdp) {
+                        Ok(desc) => match pc.set_remote_description(desc).await {
+                            Ok(()) => {
                                 remote_set.store(true, Ordering::Relaxed);
                                 flush_candidates(&pc, &pending_cands).await;
-                                if let Ok(ans) = pc.create_answer(None).await {
-                                    if pc.set_local_description(ans.clone()).await.is_ok() {
-                                        send_ws_signal(
-                                            &ws_tx,
-                                            "sfu.answer",
-                                            serde_json::json!({
-                                                "channelId": ch_id,
-                                                "sdp": ans.sdp,
-                                            }),
-                                        );
+                                match pc.create_answer(None).await {
+                                    Ok(ans) => match pc.set_local_description(ans.clone()).await {
+                                        Ok(()) => {
+                                            send_ws_signal(
+                                                &ws_tx,
+                                                "sfu.answer",
+                                                serde_json::json!({
+                                                    "channelId": ch_id,
+                                                    "sdp": ans.sdp,
+                                                }),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            eprintln!("[sfu_client] set_local_description(reneg answer) failed: {e}");
+                                            set_label(&state_arc, format!("重协商本地SDP失败: {e}"));
+                                        }
+                                    },
+                                    Err(e) => {
+                                        eprintln!("[sfu_client] create_answer(reneg) failed: {e}");
+                                        set_label(&state_arc, format!("重协商Answer失败: {e}"));
                                     }
                                 }
                             }
+                            Err(e) => {
+                                eprintln!("[sfu_client] set_remote_description(server offer) failed: {e}");
+                                set_label(&state_arc, format!("重协商Offer失败: {e}"));
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("[sfu_client] invalid server offer SDP: {e}");
+                            set_label(&state_arc, format!("Offer SDP异常: {e}"));
                         }
-                    }
+                    },
                     SfuCommand::Candidate(cand) => {
                         if !remote_set.load(Ordering::Relaxed) {
                             pending_cands.lock().await.push(cand);
