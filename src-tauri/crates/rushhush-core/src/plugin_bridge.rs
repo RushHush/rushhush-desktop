@@ -51,6 +51,11 @@ pub const MAX_STORAGE_NAMESPACE_BYTES: usize = 1024 * 1024;
 pub const MAX_STORAGE_KEYS_PER_NAMESPACE: usize = 1024;
 pub const MAX_AUDIT_ENTRIES: usize = 256;
 pub const MAX_SAFE_SEQ: i64 = (1_i64 << 53) - 1;
+pub const MAX_PLAY_CLIP_BASE64_LEN: usize = 700_000;
+pub const MAX_PLAY_CLIP_BYTES: usize = crate::native_audio::MAX_PLUGIN_CLIP_BYTES;
+pub const MAX_PLAY_CLIP_DURATION_MS: u32 = crate::native_audio::MAX_PLUGIN_CLIP_DURATION_MS;
+pub const PLAY_CLIP_SAMPLE_RATE: i64 = 48_000;
+pub const PLAY_CLIP_COOLDOWN_MS: u64 = crate::native_audio::PLUGIN_CLIP_COOLDOWN_MS;
 
 pub const CUSTOM_PROTOCOL_SCHEME: &str = "rhplugin";
 
@@ -668,6 +673,59 @@ pub fn is_valid_error_code(s: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
 }
 
+/// `^[A-Za-z0-9._-]{1,64}$` (used for `params.voice.playClip.clipId`).
+pub fn is_valid_clip_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates standard padded RFC 4648 Base64 matching:
+/// `^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$`
+/// with `minLength: 4`, `maxLength: 700000`.
+pub fn is_valid_padded_base64(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 4 || b.len() > MAX_PLAY_CLIP_BASE64_LEN || b.len() % 4 != 0 {
+        return false;
+    }
+    let is_b64 = |c: u8| c.is_ascii_alphanumeric() || c == b'+' || c == b'/';
+    if !b[..b.len() - 4].iter().all(|&c| is_b64(c)) {
+        return false;
+    }
+    let tail = &b[b.len() - 4..];
+    (is_b64(tail[0]) && is_b64(tail[1]) && tail[2] == b'=' && tail[3] == b'=')
+        || (is_b64(tail[0]) && is_b64(tail[1]) && is_b64(tail[2]) && tail[3] == b'=')
+        || tail.iter().all(|&c| is_b64(c))
+}
+
+/// Validates `$defs.voicePlayClipResult`.
+pub fn validate_voice_play_clip_result(v: &Value) -> Result<(), String> {
+    let obj = v.as_object().ok_or("voicePlayClipResult must be object")?;
+    check_allowed_keys(
+        obj,
+        &["accepted", "durationMs", "cooldownMs"],
+        "voicePlayClipResult",
+    )?;
+    if !obj.get("accepted").is_some_and(Value::is_boolean) {
+        return Err("voicePlayClipResult.accepted must be boolean".into());
+    }
+    let dur = obj
+        .get("durationMs")
+        .ok_or_else(|| "voicePlayClipResult.durationMs required".to_string())
+        .and_then(|x| require_exact_i64(x, "durationMs"))?;
+    if !(0..=MAX_PLAY_CLIP_DURATION_MS as i64).contains(&dur) {
+        return Err("voicePlayClipResult.durationMs must be 0..=5000".into());
+    }
+    if let Some(cd) = obj.get("cooldownMs") {
+        let n = require_exact_i64(cd, "cooldownMs")?;
+        if n < 0 {
+            return Err("voicePlayClipResult.cooldownMs must be >= 0".into());
+        }
+    }
+    Ok(())
+}
+
 /// `^[A-Za-z0-9._:-]{1,128}$`.
 pub fn is_valid_storage_key(s: &str) -> bool {
     !s.is_empty()
@@ -971,7 +1029,7 @@ pub fn ok_response_json(id: &str, result: Value) -> Result<String, BridgeError> 
     Ok(text)
 }
 
-/// All 16 normative Bridge methods (§4.1).
+/// All 17 normative Bridge methods (§4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BridgeMethod {
     HostGetContext,
@@ -979,6 +1037,7 @@ pub enum BridgeMethod {
     WindowSetTitle,
     WindowClose,
     VoiceGetState,
+    VoicePlayClip,
     ChannelGetCurrent,
     ChannelList,
     MessageList,
@@ -1000,6 +1059,7 @@ impl BridgeMethod {
             "window.setTitle" => Some(Self::WindowSetTitle),
             "window.close" => Some(Self::WindowClose),
             "voice.getState" => Some(Self::VoiceGetState),
+            "voice.playClip" => Some(Self::VoicePlayClip),
             "channel.getCurrent" => Some(Self::ChannelGetCurrent),
             "channel.list" => Some(Self::ChannelList),
             "message.list" => Some(Self::MessageList),
@@ -1022,6 +1082,7 @@ impl BridgeMethod {
             Self::WindowSetTitle => "window.setTitle",
             Self::WindowClose => "window.close",
             Self::VoiceGetState => "voice.getState",
+            Self::VoicePlayClip => "voice.playClip",
             Self::ChannelGetCurrent => "channel.getCurrent",
             Self::ChannelList => "channel.list",
             Self::MessageList => "message.list",
@@ -1043,7 +1104,7 @@ impl BridgeMethod {
             | Self::BridgeCancel
             | Self::WindowSetTitle
             | Self::WindowClose => None,
-            Self::VoiceGetState => Some("voice.state"),
+            Self::VoiceGetState | Self::VoicePlayClip => Some("voice.state"),
             Self::ChannelGetCurrent | Self::ChannelList => Some("channel.read"),
             Self::MessageList => Some("message.read"),
             Self::MessageSend => Some("message.send"),
@@ -1765,6 +1826,54 @@ pub fn validate_method_params_schema(
             }
             Ok(())
         }
+        BridgeMethod::VoicePlayClip => {
+            if !params_present {
+                return Err("voice.playClip requires params".into());
+            }
+            check_allowed_keys(
+                params,
+                &["pcm16Base64", "sampleRate", "channels", "gain", "clipId"],
+                "params.voice.playClip",
+            )?;
+            let b64 = params
+                .get("pcm16Base64")
+                .and_then(Value::as_str)
+                .ok_or("voice.playClip requires string pcm16Base64")?;
+            if !is_valid_padded_base64(b64) {
+                return Err("voice.playClip.pcm16Base64 must be standard padded Base64 (4..=700000 chars)".into());
+            }
+            let sr = params
+                .get("sampleRate")
+                .ok_or_else(|| "voice.playClip requires sampleRate".to_string())
+                .and_then(|v| require_exact_i64(v, "sampleRate"))?;
+            if sr != PLAY_CLIP_SAMPLE_RATE {
+                return Err("voice.playClip.sampleRate must be 48000".into());
+            }
+            let ch = params
+                .get("channels")
+                .ok_or_else(|| "voice.playClip requires channels".to_string())
+                .and_then(|v| require_exact_i64(v, "channels"))?;
+            if ch != 1 && ch != 2 {
+                return Err("voice.playClip.channels must be 1 or 2".into());
+            }
+            if let Some(gain_val) = params.get("gain") {
+                let g = gain_val
+                    .as_f64()
+                    .ok_or("voice.playClip.gain must be a number")?;
+                if !g.is_finite() || !(0.0..=1.0).contains(&g) {
+                    return Err("voice.playClip.gain must be in 0..=1".into());
+                }
+            }
+            if let Some(cid_val) = params.get("clipId") {
+                let cid = cid_val
+                    .as_str()
+                    .ok_or("voice.playClip.clipId must be a string")?;
+                if !is_valid_clip_id(cid) {
+                    return Err("invalid voice.playClip.clipId".into());
+                }
+            }
+            Ok(())
+        }
         BridgeMethod::MessageList => {
             check_allowed_keys(params, &["before", "limit"], "params.message.list")?;
             if let Some(b) = params.get("before") {
@@ -2223,6 +2332,13 @@ pub enum BridgeAction {
     },
     WindowClose,
     VoiceGetState,
+    VoicePlayClip {
+        pcm16_le: Vec<u8>,
+        channels: u8,
+        gain: f32,
+        clip_id: Option<String>,
+        duration_ms: u32,
+    },
     ChannelGetCurrent,
     ChannelList,
     MessageList {
@@ -2353,6 +2469,8 @@ pub struct BridgeSession {
     rate_ui_update_slot: RateBucket,
     rate_net_fetch: RateBucket,
     rate_storage_write: RateBucket,
+    rate_play_clip: RateBucket,
+    last_play_clip_accepted_at: Option<Instant>,
     audit_log: VecDeque<BridgeAuditEntry>,
     theme: BridgeTheme,
 }
@@ -2396,6 +2514,8 @@ impl BridgeSession {
             rate_ui_update_slot: RateBucket::default(),
             rate_net_fetch: RateBucket::default(),
             rate_storage_write: RateBucket::default(),
+            rate_play_clip: RateBucket::default(),
+            last_play_clip_accepted_at: None,
             audit_log: VecDeque::with_capacity(MAX_AUDIT_ENTRIES),
             theme: BridgeTheme::graphite_dark(),
         })
@@ -2735,6 +2855,48 @@ impl BridgeSession {
                 action,
                 method_timeout_cap_ms,
             } => {
+                // Enforce per-plugin voice.playClip cooldown (§4.3, §4.10):
+                // return `{ accepted: false, durationMs, cooldownMs }` with ok: true.
+                if let BridgeAction::VoicePlayClip { duration_ms, .. } = &action {
+                    let inflight_clip = self
+                        .in_flight
+                        .values()
+                        .any(|r| r.method == BridgeMethod::VoicePlayClip);
+                    let cooldown_rem_ms = if inflight_clip {
+                        PLAY_CLIP_COOLDOWN_MS
+                    } else if let Some(last) = self.last_play_clip_accepted_at {
+                        let elapsed = now.saturating_duration_since(last);
+                        let min_cd = Duration::from_millis(PLAY_CLIP_COOLDOWN_MS);
+                        if elapsed < min_cd {
+                            min_cd.saturating_sub(elapsed).as_millis().max(1) as u64
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    if cooldown_rem_ms > 0 {
+                        let result = json!({
+                            "accepted": false,
+                            "durationMs": *duration_ms,
+                            "cooldownMs": cooldown_rem_ms,
+                        });
+                        let resp = match ok_response_json(&req_id, result) {
+                            Ok(s) => {
+                                self.record_audit(method.as_str(), "COOLDOWN", 0);
+                                s
+                            }
+                            Err(e) => {
+                                self.record_audit(method.as_str(), e.code.as_str(), 0);
+                                e.to_response_json(&req_id)
+                            }
+                        };
+                        return BridgeIncomingOutcome::ImmediateResponses {
+                            responses: vec![resp],
+                            cancelled_req_id: None,
+                        };
+                    }
+                }
                 let effective_timeout_ms = req_timeout_ms.min(method_timeout_cap_ms);
                 self.in_flight.insert(
                     req_id.clone(),
@@ -2807,6 +2969,11 @@ impl BridgeSession {
                 self.rate_storage_write
                     .check_and_record(now, 60, Duration::from_secs(60))
             }
+            BridgeMethod::VoicePlayClip => {
+                // Flood protection distinct from the 1500ms accepted-clip cooldown.
+                self.rate_play_clip
+                    .check_and_record(now, 10, Duration::from_secs(10))
+            }
             _ => Ok(()),
         }
     }
@@ -2849,6 +3016,63 @@ impl BridgeSession {
                 action: BridgeAction::VoiceGetState,
                 method_timeout_cap_ms: method.max_timeout_ms(),
             }),
+            BridgeMethod::VoicePlayClip => {
+                let b64 = params["pcm16Base64"].as_str().unwrap();
+                let channels = params["channels"].as_i64().unwrap() as u8;
+                let gain = params
+                    .get("gain")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0) as f32;
+                let clip_id = params
+                    .get("clipId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let pcm16_le = BASE64_STD.decode(b64).map_err(|_| {
+                    BridgeError::new(
+                        BridgeErrorCode::InvalidParams,
+                        "voice.playClip.pcm16Base64 failed standard Base64 decoding",
+                    )
+                })?;
+                if pcm16_le.len() > MAX_PLAY_CLIP_BYTES {
+                    return Err(BridgeError::new(
+                        BridgeErrorCode::InvalidParams,
+                        format!(
+                            "voice.playClip decoded size {} exceeds {} byte limit",
+                            pcm16_le.len(),
+                            MAX_PLAY_CLIP_BYTES
+                        ),
+                    ));
+                }
+                let frame_bytes = (channels as usize) * 2;
+                if pcm16_le.is_empty() || pcm16_le.len() % frame_bytes != 0 {
+                    return Err(BridgeError::new(
+                        BridgeErrorCode::InvalidParams,
+                        format!(
+                            "voice.playClip decoded size {} is not aligned to {frame_bytes}-byte frames",
+                            pcm16_le.len()
+                        ),
+                    ));
+                }
+                let frames = pcm16_le.len() / frame_bytes;
+                if frames > crate::native_audio::MAX_PLUGIN_CLIP_SAMPLES {
+                    return Err(BridgeError::new(
+                        BridgeErrorCode::InvalidParams,
+                        format!("voice.playClip duration exceeds {MAX_PLAY_CLIP_DURATION_MS}ms"),
+                    ));
+                }
+                let duration_ms = ((frames as u64 * 1000 + 47_999) / 48_000)
+                    .min(MAX_PLAY_CLIP_DURATION_MS as u64) as u32;
+                Ok(ParsedRequest::Action {
+                    action: BridgeAction::VoicePlayClip {
+                        pcm16_le,
+                        channels,
+                        gain: gain.clamp(0.0, 1.0),
+                        clip_id,
+                        duration_ms,
+                    },
+                    method_timeout_cap_ms: method.max_timeout_ms(),
+                })
+            }
             BridgeMethod::ChannelGetCurrent => Ok(ParsedRequest::Action {
                 action: BridgeAction::ChannelGetCurrent,
                 method_timeout_cap_ms: method.max_timeout_ms(),
@@ -3005,16 +3229,23 @@ impl BridgeSession {
         let meta = self.in_flight.remove(req_id)?;
         let dur_ms = now.saturating_duration_since(meta.started_at).as_millis() as u64;
         match outcome {
-            Ok(val) => match ok_response_json(req_id, val) {
-                Ok(json_str) => {
-                    self.record_audit(meta.method.as_str(), "OK", dur_ms);
-                    Some(json_str)
+            Ok(val) => {
+                if meta.method == BridgeMethod::VoicePlayClip
+                    && val.get("accepted").and_then(Value::as_bool) == Some(true)
+                {
+                    self.last_play_clip_accepted_at = Some(now);
                 }
-                Err(err) => {
-                    self.record_audit(meta.method.as_str(), err.code.as_str(), dur_ms);
-                    Some(err.to_response_json(req_id))
+                match ok_response_json(req_id, val) {
+                    Ok(json_str) => {
+                        self.record_audit(meta.method.as_str(), "OK", dur_ms);
+                        Some(json_str)
+                    }
+                    Err(err) => {
+                        self.record_audit(meta.method.as_str(), err.code.as_str(), dur_ms);
+                        Some(err.to_response_json(req_id))
+                    }
                 }
-            },
+            }
             Err(err) => {
                 self.record_audit(meta.method.as_str(), err.code.as_str(), dur_ms);
                 Some(err.to_response_json(req_id))
@@ -4365,7 +4596,8 @@ pub fn build_init_script(receiver_name: &str, theme: &BridgeTheme) -> String {
     on: on,
     off: off,
     voice: _freeze({{
-      getState: function() {{ return call("voice.getState", {{}}); }}
+      getState: function() {{ return call("voice.getState", {{}}); }},
+      playClip: function(p) {{ return call("voice.playClip", p); }}
     }}),
     channel: _freeze({{
       getCurrent: function() {{ return call("channel.getCurrent", {{}}); }},

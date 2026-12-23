@@ -19,6 +19,219 @@ use crate::audio_dsp::{
     create_suppressor, DspChain, DspConfig, NoiseMode, FRAME_SAMPLES, SAMPLE_RATE_HZ,
 };
 
+pub const MAX_PLUGIN_CLIP_BYTES: usize = 524_288; // 512 KiB
+pub const MAX_PLUGIN_CLIP_DURATION_MS: u32 = 5_000;
+pub const MAX_PLUGIN_CLIP_SAMPLES: usize =
+    (SAMPLE_RATE_HZ as usize * MAX_PLUGIN_CLIP_DURATION_MS as usize) / 1000; // 240,000 samples (5s @ 48kHz)
+pub const DEFAULT_PLUGIN_AUDIO_GAIN: f32 = 0.7;
+pub const PLUGIN_CLIP_COOLDOWN_MS: u64 = 1_500;
+
+/// Decodes little-endian signed 16-bit PCM (`PCM16LE`, 1 or 2 channels) to
+/// mono `f32` samples at 48 kHz, downmixing interleaved stereo via `(L + R) * 0.5`.
+pub fn decode_pcm16_le_to_mono(pcm16_le: &[u8], channels: u8) -> Result<Vec<f32>, String> {
+    if channels != 1 && channels != 2 {
+        return Err(format!("unsupported channel count {channels}; expected 1 or 2"));
+    }
+    if pcm16_le.len() > MAX_PLUGIN_CLIP_BYTES {
+        return Err(format!(
+            "decoded PCM size {} exceeds {} byte limit",
+            pcm16_le.len(),
+            MAX_PLUGIN_CLIP_BYTES
+        ));
+    }
+    let frame_bytes = (channels as usize) * 2;
+    if pcm16_le.len() % frame_bytes != 0 {
+        return Err(format!(
+            "decoded PCM size {} is not aligned to {frame_bytes}-byte frames",
+            pcm16_le.len()
+        ));
+    }
+    let frames = pcm16_le.len() / frame_bytes;
+    if frames > MAX_PLUGIN_CLIP_SAMPLES {
+        return Err(format!(
+            "clip duration exceeds {MAX_PLUGIN_CLIP_DURATION_MS}ms ({frames} frames > {MAX_PLUGIN_CLIP_SAMPLES})"
+        ));
+    }
+    let mut out = Vec::with_capacity(frames);
+    if channels == 1 {
+        for chunk in pcm16_le.chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32_768.0;
+            out.push(s.clamp(-1.0, 1.0));
+        }
+    } else {
+        for chunk in pcm16_le.chunks_exact(4) {
+            let l = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32_768.0;
+            let r = i16::from_le_bytes([chunk[2], chunk[3]]) as f32 / 32_768.0;
+            out.push(((l + r) * 0.5).clamp(-1.0, 1.0));
+        }
+    }
+    Ok(out)
+}
+
+/// Bounded, non-blocking uplink mixer for short plugin soundboard clips (`voice.playClip`).
+///
+/// Mixed strictly **after** mic DSP / DeepFilterNet3 / RNNoise / VAD noise gate so
+/// injected clips are never filtered out as noise and never falsely trigger mic
+/// speaking metrics. Uses `try_lock` on the audio path so the real-time worker/callback
+/// never blocks.
+pub struct AudioClipMixer {
+    enabled: AtomicBool,
+    gain_bits: AtomicU32,
+    capacity: usize,
+    queue: Mutex<VecDeque<f32>>,
+}
+
+impl Default for AudioClipMixer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioClipMixer {
+    pub fn new() -> Self {
+        Self::with_capacity(MAX_PLUGIN_CLIP_SAMPLES)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            enabled: AtomicBool::new(false),
+            gain_bits: AtomicU32::new(DEFAULT_PLUGIN_AUDIO_GAIN.to_bits()),
+            capacity: cap,
+            queue: Mutex::new(VecDeque::with_capacity(cap.min(MAX_PLUGIN_CLIP_SAMPLES))),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.clear();
+        }
+    }
+
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.gain_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    pub fn set_gain(&self, gain: f32) {
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_PLUGIN_AUDIO_GAIN
+        };
+        self.gain_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+        }
+    }
+
+    pub fn queued_samples(&self) -> usize {
+        self.queue.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    /// Enqueues mono 48 kHz `f32` samples scaled by `clip_gain` (`0.0..=1.0`).
+    /// Drops oldest samples if adding exceeds `self.capacity`.
+    /// Returns number of enqueued samples (`0` if disabled or empty).
+    pub fn enqueue_mono_f32(&self, samples: &[f32], clip_gain: f32) -> usize {
+        if !self.is_enabled() || samples.is_empty() {
+            return 0;
+        }
+        let g = if clip_gain.is_finite() {
+            clip_gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let Ok(mut q) = self.queue.lock() else {
+            return 0;
+        };
+        let start = samples.len().saturating_sub(self.capacity);
+        let slice = &samples[start..];
+        let overflow = (q.len() + slice.len()).saturating_sub(self.capacity);
+        for _ in 0..overflow {
+            q.pop_front();
+        }
+        for &s in slice {
+            let scaled = if s.is_finite() {
+                (s * g).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            q.push_back(scaled);
+        }
+        slice.len()
+    }
+
+    /// Validates, decodes `PCM16LE` (mono or interleaved stereo), and queues it.
+    /// Returns `Ok(true)` if queued, `Ok(false)` if disabled-by-default opt-in is off,
+    /// or `Err` on invalid PCM format/bounds.
+    pub fn enqueue_pcm16_le(
+        &self,
+        pcm16_le: &[u8],
+        channels: u8,
+        clip_gain: f32,
+    ) -> Result<bool, String> {
+        let mono = decode_pcm16_le_to_mono(pcm16_le, channels)?;
+        if !self.is_enabled() {
+            return Ok(false);
+        }
+        self.enqueue_mono_f32(&mono, clip_gain);
+        Ok(true)
+    }
+
+    /// Non-blocking mix of queued plugin clip samples into a post-DSP/VAD uplink frame.
+    /// Hard-clamps every output sample to `[-1.0, 1.0]`.
+    /// Returns `true` if at least one clip sample was mixed into `frame`.
+    pub fn mix_into_frame(&self, frame: &mut [f32]) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let Ok(mut q) = self.queue.try_lock() else {
+            return false;
+        };
+        if q.is_empty() {
+            return false;
+        }
+        let master_gain = self.gain();
+        let mut mixed = false;
+        for dst in frame.iter_mut() {
+            if let Some(src) = q.pop_front() {
+                mixed = true;
+                *dst = (*dst + src * master_gain).clamp(-1.0, 1.0);
+            } else {
+                break;
+            }
+        }
+        mixed
+    }
+}
+
+/// Mixes injected plugin audio into an uplink frame strictly AFTER mic DSP/VAD/mute.
+/// When `mic_muted` is `true`, mic samples are zeroed before mixing so muted mics
+/// never leak while soundboard clips still pass through cleanly.
+/// Returns `(should_send, clip_mixed)`.
+pub fn apply_post_dsp_clip_mix(
+    frame: &mut [f32; FRAME_SAMPLES],
+    mic_muted: bool,
+    clip_mixer: &AudioClipMixer,
+) -> (bool, bool) {
+    if mic_muted {
+        frame.fill(0.0);
+    }
+    let clip_mixed = clip_mixer.mix_into_frame(frame);
+    (!mic_muted || clip_mixed, clip_mixed)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCue {
     Join,
@@ -267,6 +480,7 @@ pub struct NativeAudioEngine {
     session: Option<ActiveSession>,
     last_config: NativeAudioConfig,
     saved_gains: HashMap<String, f32>,
+    clip_mixer: Arc<AudioClipMixer>,
     muted: bool,
     deafened: bool,
     cues_enabled: bool,
@@ -286,12 +500,29 @@ impl NativeAudioEngine {
             session: None,
             last_config: NativeAudioConfig::default(),
             saved_gains: HashMap::new(),
+            clip_mixer: Arc::new(AudioClipMixer::new()),
             muted: false,
             deafened: false,
             cues_enabled: true,
             input_gain_pct: 100,
             output_volume_pct: 100,
         }
+    }
+
+    pub fn clip_mixer(&self) -> Arc<AudioClipMixer> {
+        Arc::clone(&self.clip_mixer)
+    }
+
+    pub fn set_plugin_audio_inject_enabled(&mut self, enabled: bool) {
+        self.clip_mixer.set_enabled(enabled);
+    }
+
+    pub fn set_plugin_audio_gain(&mut self, gain: f32) {
+        self.clip_mixer.set_gain(gain);
+    }
+
+    pub fn clear_plugin_audio(&self) {
+        self.clip_mixer.clear();
     }
 
     pub fn list_devices() -> NativeAudioDevices {
@@ -439,6 +670,7 @@ impl NativeAudioEngine {
             Arc::clone(&in_queue_notify),
             Arc::clone(&mode),
             Arc::clone(&mixer),
+            Arc::clone(&self.clip_mixer),
             Arc::clone(&cue_queue),
             Arc::clone(&out_rate),
             tx,
@@ -632,6 +864,7 @@ fn spawn_audio_worker(
     in_queue_notify: Arc<(Mutex<VecDeque<f32>>, Condvar)>,
     mode_state: Arc<Mutex<NoiseMode>>,
     mixer: Arc<Mutex<PeerMixer>>,
+    clip_mixer: Arc<AudioClipMixer>,
     cue_queue: Arc<Mutex<VecDeque<f32>>>,
     out_rate_slot: Arc<AtomicU32>,
     outbound_tx: Option<mpsc::UnboundedSender<[f32; FRAME_SAMPLES]>>,
@@ -747,6 +980,12 @@ fn spawn_audio_worker(
                 metrics.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                 metrics.vad_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                 metrics.gate_open.store(false, Ordering::Relaxed);
+                if let Some(tx) = &outbound_tx {
+                    let (should_send, _) = apply_post_dsp_clip_mix(&mut frame, true, &clip_mixer);
+                    if should_send {
+                        let _ = tx.send(frame);
+                    }
+                }
                 continue;
             }
 
@@ -764,12 +1003,6 @@ fn spawn_audio_worker(
             metrics.vad_bits.store(vad.to_bits(), Ordering::Relaxed);
             metrics.gate_open.store(open, Ordering::Relaxed);
 
-            if !is_muted {
-                if let Some(tx) = &outbound_tx {
-                    let _ = tx.send(frame);
-                }
-            }
-
             if metrics.loopback.load(Ordering::Relaxed) {
                 let resampled = resample_linear(&frame, SAMPLE_RATE_HZ as u32, out_rate);
                 if let Ok(mut oq) = loopback_queue.lock() {
@@ -778,6 +1011,13 @@ fn spawn_audio_worker(
                         oq.pop_front();
                     }
                     oq.extend(resampled);
+                }
+            }
+
+            if let Some(tx) = &outbound_tx {
+                let (should_send, _) = apply_post_dsp_clip_mix(&mut frame, is_muted, &clip_mixer);
+                if should_send {
+                    let _ = tx.send(frame);
                 }
             }
         }
@@ -1015,5 +1255,96 @@ mod tests {
             assert!(pcm.len() > 2000, "cue {:?} too short", cue);
             assert!(pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
         }
+    }
+
+    #[test]
+    fn audio_clip_mixer_downmix_gain_clamp_and_capacity() {
+        let mixer = AudioClipMixer::with_capacity(8);
+        assert!(!mixer.is_enabled());
+        assert!((mixer.gain() - DEFAULT_PLUGIN_AUDIO_GAIN).abs() < 1e-6);
+
+        // Disabled by default: PCM enqueue returns Ok(false) and queues nothing.
+        let mono_i16 = [16384i16, -16384i16];
+        let mono_bytes: Vec<u8> = mono_i16.iter().flat_map(|s| s.to_le_bytes()).collect();
+        assert_eq!(mixer.enqueue_pcm16_le(&mono_bytes, 1, 1.0).unwrap(), false);
+        assert_eq!(mixer.queued_samples(), 0);
+
+        // Stereo downmix: (L + R) * 0.5
+        mixer.set_enabled(true);
+        let stereo_i16 = [32767i16, 0i16, -32768i16, 32767i16];
+        let stereo_bytes: Vec<u8> = stereo_i16.iter().flat_map(|s| s.to_le_bytes()).collect();
+        assert_eq!(mixer.enqueue_pcm16_le(&stereo_bytes, 2, 1.0).unwrap(), true);
+        let mut frame = [0.0f32; 4];
+        assert!(mixer.mix_into_frame(&mut frame));
+        // Frame 0: (32767/32768 + 0) * 0.5 * 0.7 ≈ 0.35
+        assert!((frame[0] - 0.35).abs() < 1e-3, "got {}", frame[0]);
+        // Frame 1: (-1 + 1) * 0.5 * 0.7 ≈ 0.0
+        assert!(frame[1].abs() < 1e-3, "got {}", frame[1]);
+        assert_eq!(frame[2], 0.0);
+
+        // Gain clamping & hard output clamp to [-1.0, 1.0]
+        mixer.set_gain(5.0);
+        assert_eq!(mixer.gain(), 1.0);
+        mixer.set_gain(-2.0);
+        assert_eq!(mixer.gain(), 0.0);
+        mixer.set_gain(f32::NAN);
+        assert!((mixer.gain() - DEFAULT_PLUGIN_AUDIO_GAIN).abs() < 1e-6);
+        mixer.set_gain(1.0);
+        mixer.enqueue_mono_f32(&[0.9, -0.9], 1.0);
+        let mut hot = [0.8f32, -0.8f32];
+        assert!(mixer.mix_into_frame(&mut hot));
+        assert_eq!(hot[0], 1.0);
+        assert_eq!(hot[1], -1.0);
+
+        // Bounded capacity: enqueueing more than capacity keeps latest samples within cap.
+        let overflow: Vec<f32> = (0..12).map(|i| i as f32 * 0.05).collect();
+        assert_eq!(mixer.enqueue_mono_f32(&overflow, 1.0), 8);
+        assert_eq!(mixer.queued_samples(), 8);
+        let mut drained = [0.0f32; 8];
+        assert!(mixer.mix_into_frame(&mut drained));
+        assert!((drained[0] - 0.20).abs() < 1e-5);
+        assert!((drained[7] - 0.55).abs() < 1e-5);
+
+        // Post-DSP/VAD bypass: muted/gated mic frame stays zeroed, clip audio still sends.
+        let full_mixer = AudioClipMixer::new();
+        full_mixer.set_enabled(true);
+        full_mixer.set_gain(0.5);
+        full_mixer.enqueue_mono_f32(&[0.8; FRAME_SAMPLES], 1.0);
+        let mut mic_frame = [0.99f32; FRAME_SAMPLES];
+        let (should_send, clip_mixed) = apply_post_dsp_clip_mix(&mut mic_frame, true, &full_mixer);
+        assert!(should_send);
+        assert!(clip_mixed);
+        assert!(mic_frame.iter().all(|s| (*s - 0.4).abs() < 1e-5));
+
+        // Once clip finishes while muted, silence is not sent.
+        let (should_send_after, clip_mixed_after) =
+            apply_post_dsp_clip_mix(&mut mic_frame, true, &full_mixer);
+        assert!(!should_send_after);
+        assert!(!clip_mixed_after);
+        assert!(mic_frame.iter().all(|&s| s == 0.0));
+
+        // Disabling clears queued samples immediately.
+        mixer.enqueue_mono_f32(&[0.5; 4], 1.0);
+        mixer.set_enabled(false);
+        assert_eq!(mixer.queued_samples(), 0);
+        assert!(!mixer.mix_into_frame(&mut frame));
+
+        // Misaligned / wrong channels / oversized PCM16LE rejected.
+        assert!(decode_pcm16_le_to_mono(&[0u8; 3], 2).is_err());
+        assert!(decode_pcm16_le_to_mono(&[0u8; 2], 3).is_err());
+        assert!(decode_pcm16_le_to_mono(&vec![0u8; MAX_PLUGIN_CLIP_BYTES + 2], 1).is_err());
+        assert!(decode_pcm16_le_to_mono(&vec![0u8; (MAX_PLUGIN_CLIP_SAMPLES + 1) * 2], 1).is_err());
+    }
+
+    #[test]
+    fn audio_clip_mixer_non_blocking_when_locked() {
+        let mixer = AudioClipMixer::new();
+        mixer.set_enabled(true);
+        mixer.enqueue_mono_f32(&[0.5; 4], 1.0);
+        let _guard = mixer.queue.lock().unwrap();
+        let mut frame = [0.25f32; 4];
+        // Must return immediately without deadlocking when queue mutex is held.
+        assert!(!mixer.mix_into_frame(&mut frame));
+        assert!(frame.iter().all(|&s| s == 0.25));
     }
 }

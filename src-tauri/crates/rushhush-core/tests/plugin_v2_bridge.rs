@@ -17,16 +17,19 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use rushhush_core::api_client::{Attachment, ChatMessage, VoiceMemberState};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use rushhush_core::plugin_bridge::{
     build_host_dispatch_js, build_init_script, execute_net_fetch, is_blocked_ip,
     is_forbidden_net_header, is_same_plugin_origin, is_valid_dotted_quad_ipv4,
     parse_bridge_json, plugin_entry_wry_url, plugin_origin_for_platform, plugin_origin_host,
     sanitize_game_lan_channel_id, sanitize_virtual_ipv4, validate_bridge_message,
-    validate_event_data_schema, validate_net_fetch_url, BridgeAction, BridgeError,
-    BridgeErrorCode, BridgeEventKind, BridgeIncomingOutcome, BridgeMethod, BridgeSession,
-    BridgeSessionConfig, BridgeTheme, LaunchSource, MessageSummary, NetFetchRequest,
-    PluginKvStore, PluginProtocolHandler, VoiceMember, VoiceState, GRAPHITE_DARK_THEME_VARS,
-    MAX_PLUGIN_TO_HOST_BYTES, STRICT_CSP_HEADER,
+    validate_event_data_schema, validate_net_fetch_url, validate_voice_play_clip_result,
+    BridgeAction, BridgeError, BridgeErrorCode, BridgeEventKind, BridgeIncomingOutcome,
+    BridgeMethod, BridgeSession, BridgeSessionConfig, BridgeTheme, LaunchSource, MessageSummary,
+    NetFetchRequest, PluginKvStore, PluginProtocolHandler, VoiceMember, VoiceState,
+    GRAPHITE_DARK_THEME_VARS, MAX_PLAY_CLIP_BYTES, MAX_PLUGIN_TO_HOST_BYTES,
+    PLAY_CLIP_COOLDOWN_MS, STRICT_CSP_HEADER,
 };
 use rushhush_core::plugin_package::{
     verify_package, FileHashEntry, PluginErrorCode, VerifyOptions,
@@ -1309,4 +1312,202 @@ fn voice_state_changed_gamelan_matches_docs_valid_and_invalid_fixtures() {
             "invalid gamelan case {i} was unexpectedly accepted"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 10. `voice.playClip` short-audio PCM16LE injection (desktop#19)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn voice_play_clip_permission_validation_and_cooldown() {
+    let sample_mono = [0i16; 480]; // 10 ms @ 48 kHz mono
+    let mono_bytes: Vec<u8> = sample_mono.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mono_b64 = BASE64_STD.encode(&mono_bytes);
+
+    let sample_stereo = [1000i16, -1000i16, 2000i16, -2000i16]; // 2 stereo frames
+    let stereo_bytes: Vec<u8> = sample_stereo.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let stereo_b64 = BASE64_STD.encode(&stereo_bytes);
+
+    // Permission denied when `voice.state` is not granted.
+    let mut no_perm = make_session(&["channel.read"], &[], Some("ch_100"));
+    let url = format!("{}/ui/index.html", no_perm.expected_origin());
+    handshake(&mut no_perm);
+    let req_valid = json!({
+        "rhb": 1, "type": "request", "id": "pc-np",
+        "method": "voice.playClip",
+        "params": {
+            "pcm16Base64": mono_b64,
+            "sampleRate": 48000,
+            "channels": 1,
+            "gain": 0.8,
+            "clipId": "horn.v1_01-a"
+        }
+    })
+    .to_string();
+    match no_perm.handle_incoming(&url, &req_valid) {
+        BridgeIncomingOutcome::ImmediateResponses { responses, .. } => {
+            let v = parse_bridge_json(responses[0].as_bytes()).unwrap();
+            assert_eq!(v["error"]["code"], "PLUGIN_BRIDGE_PERMISSION_DENIED");
+            assert_eq!(v["error"]["details"]["permission"], "voice.state");
+        }
+        other => panic!("expected PERMISSION_DENIED, got {other:?}"),
+    }
+
+    // Valid mono & stereo requests pass schema validation and emit BridgeAction::VoicePlayClip.
+    let mut sess = make_session(&["voice.state"], &[], Some("ch_100"));
+    let url = format!("{}/ui/index.html", sess.expected_origin());
+    handshake(&mut sess);
+
+    let t0 = Instant::now();
+    // If host rejects (e.g. allow_plugin_audio_inject == false or !inVoice), cooldown does NOT start.
+    match sess.handle_incoming_at(&url, &req_valid, t0) {
+        BridgeIncomingOutcome::Execute {
+            req_id,
+            method,
+            action:
+                BridgeAction::VoicePlayClip {
+                    pcm16_le,
+                    channels,
+                    gain,
+                    clip_id,
+                    duration_ms,
+                },
+            ..
+        } => {
+            assert_eq!(req_id, "pc-np");
+            assert_eq!(method, BridgeMethod::VoicePlayClip);
+            assert_eq!(pcm16_le, mono_bytes);
+            assert_eq!(channels, 1);
+            assert!((gain - 0.8).abs() < 1e-6);
+            assert_eq!(clip_id.as_deref(), Some("horn.v1_01-a"));
+            assert_eq!(duration_ms, 10);
+        }
+        other => panic!("expected VoicePlayClip execute, got {other:?}"),
+    }
+    let disabled_result = json!({ "accepted": false, "durationMs": 10 });
+    validate_voice_play_clip_result(&disabled_result).unwrap();
+    assert!(sess
+        .complete_request_at("pc-np", Ok(disabled_result), t0)
+        .is_some());
+
+    // Immediately retrying after opt-in disabled rejection is allowed; stereo accepted.
+    let req_stereo = json!({
+        "rhb": 1, "type": "request", "id": "pc-st",
+        "method": "voice.playClip",
+        "params": {
+            "pcm16Base64": stereo_b64,
+            "sampleRate": 48000,
+            "channels": 2
+        }
+    })
+    .to_string();
+    assert!(validate_bridge_message(&parse_bridge_json(req_stereo.as_bytes()).unwrap()).is_ok());
+    let t1 = t0 + Duration::from_millis(50);
+    match sess.handle_incoming_at(&url, &req_stereo, t1) {
+        BridgeIncomingOutcome::Execute {
+            action:
+                BridgeAction::VoicePlayClip {
+                    pcm16_le,
+                    channels,
+                    gain,
+                    clip_id,
+                    duration_ms,
+                },
+            ..
+        } => {
+            assert_eq!(pcm16_le, stereo_bytes);
+            assert_eq!(channels, 2);
+            assert!((gain - 1.0).abs() < 1e-6);
+            assert_eq!(clip_id, None);
+            assert_eq!(duration_ms, 1);
+        }
+        other => panic!("expected stereo VoicePlayClip execute, got {other:?}"),
+    }
+    let accepted_result = json!({
+        "accepted": true,
+        "durationMs": 1,
+        "cooldownMs": PLAY_CLIP_COOLDOWN_MS,
+    });
+    validate_voice_play_clip_result(&accepted_result).unwrap();
+    assert!(sess
+        .complete_request_at("pc-st", Ok(accepted_result), t1)
+        .is_some());
+
+    // Cooldown enforced for 1500ms after accepted clip: returns ok:true, accepted:false, cooldownMs > 0.
+    let t_cd = t1 + Duration::from_millis(500);
+    let req_cd = json!({
+        "rhb": 1, "type": "request", "id": "pc-cd",
+        "method": "voice.playClip",
+        "params": {
+            "pcm16Base64": mono_b64,
+            "sampleRate": 48000,
+            "channels": 1
+        }
+    })
+    .to_string();
+    match sess.handle_incoming_at(&url, &req_cd, t_cd) {
+        BridgeIncomingOutcome::ImmediateResponses { responses, .. } => {
+            let v = parse_bridge_json(responses[0].as_bytes()).unwrap();
+            assert_eq!(v["ok"], true);
+            validate_voice_play_clip_result(&v["result"]).unwrap();
+            assert_eq!(v["result"]["accepted"], false);
+            assert_eq!(v["result"]["durationMs"], 10);
+            assert_eq!(v["result"]["cooldownMs"], 1000);
+        }
+        other => panic!("expected cooldown response, got {other:?}"),
+    }
+
+    // After 1500ms cooldown elapses, request executes again.
+    let t_after = t1 + Duration::from_millis(PLAY_CLIP_COOLDOWN_MS);
+    assert!(matches!(
+        sess.handle_incoming_at(&url, &req_cd, t_after),
+        BridgeIncomingOutcome::Execute {
+            method: BridgeMethod::VoicePlayClip,
+            ..
+        }
+    ));
+    let _ = sess.complete_request_at("pc-cd", Ok(json!({ "accepted": false, "durationMs": 10 })), t_after);
+
+    // Invalid params rejected with PLUGIN_BRIDGE_INVALID_PARAMS.
+    let oversized_b64 = BASE64_STD.encode(vec![0u8; MAX_PLAY_CLIP_BYTES + 2]);
+    let over_5s_mono_b64 = BASE64_STD.encode(vec![0u8; (240_000 + 1) * 2]);
+    let misaligned_stereo_b64 = BASE64_STD.encode(vec![0u8; 6]); // not divisible by 4
+    let unpadded_b64 = BASE64_STD.encode([1u8, 2u8]).trim_end_matches('=').to_string();
+
+    let bad_params: Vec<(&str, Value)> = vec![
+        ("bad-sr", json!({ "pcm16Base64": mono_b64, "sampleRate": 44100, "channels": 1 })),
+        ("bad-ch", json!({ "pcm16Base64": mono_b64, "sampleRate": 48000, "channels": 3 })),
+        ("gain-hi", json!({ "pcm16Base64": mono_b64, "sampleRate": 48000, "channels": 1, "gain": 1.5 })),
+        ("gain-lo", json!({ "pcm16Base64": mono_b64, "sampleRate": 48000, "channels": 1, "gain": -0.1 })),
+        ("extra", json!({ "pcm16Base64": mono_b64, "sampleRate": 48000, "channels": 1, "loop": true })),
+        ("bad-clip-id", json!({ "pcm16Base64": mono_b64, "sampleRate": 48000, "channels": 1, "clipId": "bad id!" })),
+        ("unpadded", json!({ "pcm16Base64": unpadded_b64, "sampleRate": 48000, "channels": 1 })),
+        ("oversized", json!({ "pcm16Base64": oversized_b64, "sampleRate": 48000, "channels": 1 })),
+        ("over-5s", json!({ "pcm16Base64": over_5s_mono_b64, "sampleRate": 48000, "channels": 1 })),
+        ("misaligned", json!({ "pcm16Base64": misaligned_stereo_b64, "sampleRate": 48000, "channels": 2 })),
+    ];
+    let mut sess_bad = make_session(&["voice.state"], &[], Some("ch_100"));
+    let url_bad = format!("{}/ui/index.html", sess_bad.expected_origin());
+    handshake(&mut sess_bad);
+    for (label, params) in bad_params {
+        let req = json!({
+            "rhb": 1, "type": "request", "id": format!("bad-{label}"),
+            "method": "voice.playClip", "params": params
+        })
+        .to_string();
+        match sess_bad.handle_incoming(&url_bad, &req) {
+            BridgeIncomingOutcome::ImmediateResponses { responses, .. } => {
+                let v = parse_bridge_json(responses[0].as_bytes()).unwrap();
+                assert_eq!(
+                    v["error"]["code"], "PLUGIN_BRIDGE_INVALID_PARAMS",
+                    "case {label} returned unexpected error: {v}"
+                );
+            }
+            other => panic!("case {label} should fail with INVALID_PARAMS, got {other:?}"),
+        }
+    }
+
+    // Init script exposes frozen `voice.playClip` helper.
+    let script = build_init_script("__rhb_recv_pc", &BridgeTheme::graphite_dark());
+    assert!(script.contains("playClip: function(p)"));
 }
