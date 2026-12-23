@@ -471,7 +471,7 @@ impl AudioDspPluginSlot {
 
     #[inline]
     pub fn hook_point(&self) -> DspHookPoint {
-        DspHookPoint::from_u8(self.atomic_hook.load(Ordering::Relaxed))
+        DspHookPoint::from_u8(self.atomic_hook.load(Ordering::Acquire))
     }
 
     #[inline]
@@ -483,15 +483,44 @@ impl AudioDspPluginSlot {
     ///
     /// Activation of the incoming stage and deactivation/drop of any displaced stage occur
     /// strictly *outside* the slot mutex so the audio thread never stalls on initialization or
-    /// resource teardown.
+    /// resource teardown. Any panic inside `activate` or `descriptor` is caught and returned as
+    /// [`AudioDspPluginError::Panicked`] without disturbing any currently active stage.
     pub fn attach(
         &self,
         mut stage: Box<dyn AudioDspPluginStage>,
     ) -> Result<AudioDspStageDescriptor, AudioDspPluginError> {
-        stage.activate(SAMPLE_RATE_HZ as u32, FRAME_SAMPLES)?;
-        let desc = stage.descriptor();
+        let activate_res = catch_unwind(AssertUnwindSafe(|| {
+            stage.activate(SAMPLE_RATE_HZ as u32, FRAME_SAMPLES)
+        }));
+        match activate_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(payload) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| drop(stage)));
+                return Err(AudioDspPluginError::Panicked(panic_payload_to_string(
+                    payload,
+                )));
+            }
+        }
+
+        let desc = match catch_unwind(AssertUnwindSafe(|| stage.descriptor())) {
+            Ok(d) => d,
+            Err(payload) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    stage.deactivate();
+                    drop(stage);
+                }));
+                return Err(AudioDspPluginError::Panicked(panic_payload_to_string(
+                    payload,
+                )));
+            }
+        };
+
         if desc.latency_samples > DEFAULT_MAX_VOICE_LATENCY_SAMPLES {
-            stage.deactivate();
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                stage.deactivate();
+                drop(stage);
+            }));
             return Err(AudioDspPluginError::ExcessiveLatency {
                 reported_samples: desc.latency_samples,
                 max_allowed_samples: DEFAULT_MAX_VOICE_LATENCY_SAMPLES,
@@ -529,10 +558,9 @@ impl AudioDspPluginSlot {
     }
 
     /// Hot-unloads the currently attached plugin stage, immediately returning to pass-through.
-    /// Deactivation and drop execute outside the slot mutex.
+    /// State transition is serialized under the slot mutex while deactivation and drop execute
+    /// strictly outside the mutex.
     pub fn detach(&self) -> Option<AudioDspStageDescriptor> {
-        self.atomic_state
-            .store(SlotState::Empty.to_u8(), Ordering::Release);
         let (old_stage, old_desc) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let stage = guard.stage.take();
@@ -540,6 +568,8 @@ impl AudioDspPluginSlot {
             guard.trip_reason = None;
             guard.consecutive_overruns = 0;
             guard.consecutive_errors = 0;
+            self.atomic_state
+                .store(SlotState::Empty.to_u8(), Ordering::Release);
             (stage, desc)
         };
 
@@ -760,12 +790,6 @@ impl AudioDspPluginSlot {
                 }
 
                 self.counters
-                    .processed_frames
-                    .fetch_add(1, Ordering::Relaxed);
-                self.counters
-                    .total_process_us
-                    .fetch_add(elapsed_us, Ordering::Relaxed);
-                self.counters
                     .last_frame_us
                     .store(elapsed_us, Ordering::Relaxed);
                 self.counters.record_max_us(elapsed_us);
@@ -792,6 +816,13 @@ impl AudioDspPluginSlot {
                     guard.consecutive_overruns = 0;
                 }
 
+                self.counters
+                    .processed_frames
+                    .fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .total_process_us
+                    .fetch_add(elapsed_us, Ordering::Relaxed);
+
                 StageProcessOutcome::Processed { elapsed_us }
             }
         }
@@ -799,15 +830,23 @@ impl AudioDspPluginSlot {
 
     /// Returns a consistent telemetry snapshot for UI diagnostics and tests.
     pub fn snapshot(&self) -> AudioDspSlotSnapshot {
+        let poisoned = self.inner.is_poisoned();
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let processed = self.counters.processed_frames.load(Ordering::Relaxed);
         let total_us = self.counters.total_process_us.load(Ordering::Relaxed);
+        let trip_reason = guard.trip_reason.clone().or_else(|| {
+            if poisoned {
+                Some(CircuitTripReason::LockPoisoned)
+            } else {
+                None
+            }
+        });
         AudioDspSlotSnapshot {
             state: self.state(),
             hook_point: self.hook_point(),
             manual_bypass: guard.manual_bypass,
             active_descriptor: guard.descriptor.clone(),
-            trip_reason: guard.trip_reason.clone(),
+            trip_reason,
             processed_frames: processed,
             bypassed_frames: self.counters.bypassed_frames.load(Ordering::Relaxed),
             lock_contention_bypasses: self
@@ -1276,42 +1315,52 @@ pub mod clap {
         })
     }
 
+    fn push_unique_path(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
+        if !candidate.as_os_str().is_empty() && !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+
     /// Standard OS discovery paths defined by the MIT CLAP specification (`entry.h`),
-    /// plus `CLAP_PATH` environment overrides.
+    /// plus `CLAP_PATH` environment overrides (deduplicated).
     pub fn standard_clap_search_paths() -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
         if let Some(env_paths) = std::env::var_os("CLAP_PATH") {
             for p in std::env::split_paths(&env_paths) {
-                if !p.as_os_str().is_empty() && !dirs.contains(&p) {
-                    dirs.push(p);
-                }
+                push_unique_path(&mut dirs, p);
             }
         }
 
         #[cfg(target_os = "windows")]
         {
             if let Some(common) = std::env::var_os("COMMONPROGRAMFILES") {
-                dirs.push(PathBuf::from(common).join("CLAP"));
+                push_unique_path(&mut dirs, PathBuf::from(common).join("CLAP"));
             }
             if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                dirs.push(PathBuf::from(local).join("Programs").join("Common").join("CLAP"));
+                push_unique_path(
+                    &mut dirs,
+                    PathBuf::from(local).join("Programs").join("Common").join("CLAP"),
+                );
             }
         }
 
         #[cfg(target_os = "macos")]
         {
-            dirs.push(PathBuf::from("/Library/Audio/Plug-Ins/CLAP"));
+            push_unique_path(&mut dirs, PathBuf::from("/Library/Audio/Plug-Ins/CLAP"));
             if let Some(home) = std::env::var_os("HOME") {
-                dirs.push(PathBuf::from(home).join("Library/Audio/Plug-Ins/CLAP"));
+                push_unique_path(
+                    &mut dirs,
+                    PathBuf::from(home).join("Library/Audio/Plug-Ins/CLAP"),
+                );
             }
         }
 
         #[cfg(target_os = "linux")]
         {
-            dirs.push(PathBuf::from("/usr/lib/clap"));
+            push_unique_path(&mut dirs, PathBuf::from("/usr/lib/clap"));
             if let Some(home) = std::env::var_os("HOME") {
-                dirs.push(PathBuf::from(home).join(".clap"));
+                push_unique_path(&mut dirs, PathBuf::from(home).join(".clap"));
             }
         }
 
@@ -1531,6 +1580,9 @@ pub mod clap {
             let status = match format.routing {
                 ClapChannelRouting::MonoDirect => {
                     self.in_l.copy_from_slice(frame);
+                    // Zero output buffer before plugin invocation so a silent/sleeping plugin
+                    // that skips writing outputs can never replay stale PCM from prior frames.
+                    self.out_l.fill(0.0);
                     let inputs: [&[f32]; 1] = [&self.in_l[..]];
                     let mut outputs: [&mut [f32]; 1] = [&mut self.out_l[..]];
                     self.backend.process(&inputs, &mut outputs, ctx.frame_index)
@@ -1538,6 +1590,8 @@ pub mod clap {
                 ClapChannelRouting::StereoDualMono => {
                     self.in_l.copy_from_slice(frame);
                     self.in_r.copy_from_slice(frame);
+                    self.out_l.fill(0.0);
+                    self.out_r.fill(0.0);
                     let inputs: [&[f32]; 2] = [&self.in_l[..], &self.in_r[..]];
                     let mut outputs: [&mut [f32]; 2] = [&mut self.out_l[..], &mut self.out_r[..]];
                     self.backend.process(&inputs, &mut outputs, ctx.frame_index)
@@ -2031,6 +2085,8 @@ mod tests {
 
         let snap = slot.snapshot();
         assert_eq!(snap.overrun_count, 3);
+        assert_eq!(snap.processed_frames, 2);
+        assert_eq!(snap.bypassed_frames, 2);
         assert!(matches!(
             snap.trip_reason,
             Some(CircuitTripReason::LatencyBudgetExceeded { consecutive: 3, .. })
@@ -2503,6 +2559,112 @@ mod tests {
         assert!(deactivated.load(Ordering::SeqCst));
         assert_eq!(adapter.lifecycle_state(), ClapLifecycleState::Created);
         assert!(!standard_clap_search_paths().is_empty());
+    }
+
+    #[test]
+    fn attach_catches_panicking_activate_without_disturbing_active_stage() {
+        struct PanicOnActivate;
+        impl AudioDspPluginStage for PanicOnActivate {
+            fn descriptor(&self) -> AudioDspStageDescriptor {
+                PassThroughStage::new(DspHookPoint::PostSuppressor).descriptor()
+            }
+            fn activate(
+                &mut self,
+                _sample_rate_hz: u32,
+                _max_frame_samples: usize,
+            ) -> Result<(), AudioDspPluginError> {
+                panic!("boom inside activate");
+            }
+            fn process_frame(
+                &mut self,
+                _frame: &mut [f32; FRAME_SAMPLES],
+                _ctx: AudioDspContext,
+            ) -> Result<(), AudioDspPluginError> {
+                Ok(())
+            }
+        }
+
+        let slot = AudioDspPluginSlot::new();
+        slot.attach(Box::new(GainStage::new(0.5, DspHookPoint::PostSuppressor)))
+            .expect("attach baseline");
+        let err = slot.attach(Box::new(PanicOnActivate)).unwrap_err();
+        assert!(matches!(err, AudioDspPluginError::Panicked(ref m) if m.contains("boom inside activate")));
+        assert_eq!(slot.state(), SlotState::Active);
+        assert_eq!(
+            slot.snapshot()
+                .active_descriptor
+                .as_ref()
+                .map(|d| d.plugin_id.as_str()),
+            Some("rushhush.builtin.gain")
+        );
+    }
+
+    #[test]
+    fn clap_adapter_zeros_output_buffers_so_sleeping_plugin_never_replays_stale_audio() {
+        struct SleepOnSecondFrameClap {
+            calls: u32,
+        }
+        impl ClapPluginBackend for SleepOnSecondFrameClap {
+            fn descriptor(&self) -> ClapPluginDescriptor {
+                MockClapPlugin::new(ClapAudioPortsConfig::mono_io(), 1.0, 1.0).descriptor()
+            }
+            fn audio_ports(&self) -> ClapAudioPortsConfig {
+                ClapAudioPortsConfig::mono_io()
+            }
+            fn activate(
+                &mut self,
+                _sample_rate_hz: f64,
+                _min_frames_count: u32,
+                _max_frames_count: u32,
+            ) -> Result<(), AudioDspPluginError> {
+                Ok(())
+            }
+            fn start_processing(&mut self) -> Result<(), AudioDspPluginError> {
+                Ok(())
+            }
+            fn process(
+                &mut self,
+                inputs: &[&[f32]],
+                outputs: &mut [&mut [f32]],
+                _frame_index: u64,
+            ) -> ClapProcessStatus {
+                self.calls += 1;
+                if self.calls == 1 {
+                    outputs[0].copy_from_slice(inputs[0]);
+                    ClapProcessStatus::Continue
+                } else {
+                    // Deliberately skip writing outputs[0] on Sleep.
+                    ClapProcessStatus::Sleep
+                }
+            }
+            fn stop_processing(&mut self) {}
+            fn deactivate(&mut self) {}
+        }
+
+        let slot = AudioDspPluginSlot::new();
+        slot.attach(Box::new(ClapHostStageAdapter::new(
+            SleepOnSecondFrameClap { calls: 0 },
+            DspHookPoint::PostSuppressor,
+        )))
+        .expect("attach sleeping CLAP");
+
+        let mut frame1 = sine_frame(440.0, 0.5, 0);
+        assert!(matches!(
+            slot.process_frame(&mut frame1),
+            StageProcessOutcome::Processed { .. }
+        ));
+        assert!(rms(&frame1) > 0.3);
+
+        let mut frame2 = sine_frame(440.0, 0.5, 1);
+        assert!(matches!(
+            slot.process_frame(&mut frame2),
+            StageProcessOutcome::Processed { .. }
+        ));
+        assert_eq!(
+            rms(&frame2),
+            0.0,
+            "sleeping CLAP plugin that skips writing output must produce silence, never stale prior-frame PCM"
+        );
     }
 
     /// Reproducible real-time latency & CPU benchmark (run in `--release` mode):
