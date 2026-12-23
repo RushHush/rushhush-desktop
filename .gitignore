@@ -3,3 +3,6 @@ src-tauri/gen/
 src-tauri/binaries/easytier-core*
 !src-tauri/binaries/.gitkeep
 *.exe
+dist/
+*.dmg
+*.app/

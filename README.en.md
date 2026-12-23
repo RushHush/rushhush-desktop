@@ -30,8 +30,12 @@ The native cross-platform desktop client for **RushHush** (Windows / Linux / mac
 
 ```text
 .github/workflows/
-├── ci.yml                              # Windows & Linux cargo check + cargo test gate
-└── release.yml                         # Win/Linux/macOS release build + plugin bundling
+├── ci.yml                              # Windows / Linux / macOS cargo check + cargo test gate
+└── release.yml                         # Win(.zip) / Linux(.tar.gz) / macOS(.app + .dmg) release builds
+packaging/macos/
+└── Info.plist.template                 # macOS .app metadata & microphone/local-network usage descriptions
+scripts/
+└── package-macos.sh                    # Builds RushHush.app, ad-hoc signs it, and creates the .dmg image
 src-tauri/
 ├── Cargo.toml                          # Two binaries: rushhush-desktop + rushhush-plugin-easytier
 ├── plugins/rushhush.easytier/
@@ -69,7 +73,7 @@ src-tauri/
 
 - **Plugin discovery priority** (higher priority overrides matching `id`):
   1. User plugins dir: Windows `%APPDATA%\RushHush\plugins\<id>\manifest.json`; Unix `$XDG_CONFIG_HOME/rushhush/plugins/<id>/manifest.json` or `~/.config/rushhush/plugins/<id>/manifest.json`
-  2. Bundled plugins dir: `<exe_dir>/plugins/<id>/manifest.json` (plus dev `src-tauri/plugins/` and sibling binary probe)
+  2. Bundled plugins dir: `<exe_dir>/plugins/<id>/manifest.json`, macOS `.app/Contents/Resources/plugins/<id>/manifest.json` (plus dev `src-tauri/plugins/` and `<exe_dir>` sibling binary probe)
   3. Builtin Fallback: activates automatically if no external `rushhush-plugin-easytier` binary is present
 - **EasyTier config file**: `%APPDATA%\RushHush\plugins\rushhush.easytier\config.json` (Unix: `$XDG_CONFIG_HOME/rushhush/plugins/rushhush.easytier/config.json`; override in tests via `RUSHHUSH_EASYTIER_CONFIG_PATH`).
 
@@ -100,10 +104,22 @@ cargo build --release
 
 > Release binaries are emitted under `src-tauri/target/release/`.
 
+### macOS `.app` & `.dmg` Packaging
+
+On macOS, run the packaging script to build the release binaries, generate `AppIcon.icns` from `icon.png`, assemble `RushHush.app` (including `Info.plist` with `NSMicrophoneUsageDescription` and `rushhush-plugin-easytier`), ad-hoc sign it, and create a drag-to-install `.dmg`:
+
+```bash
+bash scripts/package-macos.sh
+# Outputs: dist/RushHush.app and dist/rushhush-desktop-macos-arm64.dmg
+```
+
+- When an Apple Developer certificate is available, pass `MACOS_SIGN_IDENTITY="Developer ID Application: ..."` to sign with hardened runtime and timestamp.
+- **First launch note (ad-hoc signed builds)**: After dragging `RushHush.app` into `/Applications`, if macOS Gatekeeper warns about an unverified developer, right-click `RushHush.app` → **Open**, or run `xattr -cr /Applications/RushHush.app` once. Microphone permissions are attributed directly to **RushHush** rather than Terminal.
+
 ## GitHub Actions & Releases
 
-- `.github/workflows/ci.yml` — Runs `cargo check --all-targets` and `cargo test` on `ubuntu-latest` and `windows-latest`.
-- `.github/workflows/release.yml` — Builds Windows / Linux / macOS archives including `plugins/rushhush.easytier/` (`rushhush-plugin-easytier` + `manifest.json`) and publishes GitHub Releases with `SHA256SUMS.txt` on `v*` tags.
+- `.github/workflows/ci.yml` — Runs `cargo check --all-targets` and `cargo test` on `ubuntu-latest`, `windows-latest`, and `macos-latest`.
+- `.github/workflows/release.yml` — Builds Windows (`.zip`), Linux (`.tar.gz`), and macOS (`.app` + `.dmg`) release artifacts with `rushhush-plugin-easytier` + `manifest.json` and publishes GitHub Releases with `SHA256SUMS.txt` on `v*` tags.
 
 ## LGPL-3.0 Compliance
 
