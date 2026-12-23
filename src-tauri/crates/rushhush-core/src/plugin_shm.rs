@@ -268,6 +268,11 @@ mod os_backend {
         type_: u32,
     }
 
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<MemoryBasicInformation>() == 48);
+    #[cfg(target_pointer_width = "32")]
+    const _: () = assert!(std::mem::size_of::<MemoryBasicInformation>() == 28);
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateFileMappingW(

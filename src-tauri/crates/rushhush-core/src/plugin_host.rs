@@ -47,6 +47,7 @@ pub const CAP_VOICE_OPUS: &str = "voice.opus";
 pub const CAP_MEDIA_SCREEN: &str = "media.screen";
 
 const MAX_HOST_EVENTS: usize = 256;
+const MAX_SHM_CANVASES_PER_PLUGIN: usize = 16;
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2889,7 +2890,15 @@ async fn run_external_plugin(
                                     }
                                 } else if ev.event == "screenshare.status" && plugin_id == SCREENSHARE_PLUGIN_ID {
                                     if let Ok(status) = serde_json::from_value::<ScreenshareStatus>(ev.payload) {
+                                        let stopped = !status.sharing;
                                         st.screenshare_cached = status;
+                                        drop(st);
+                                        if stopped {
+                                            if let Ok(mut mp) = core.media_plane.lock() {
+                                                mp.clear_plugin(SCREENSHARE_PLUGIN_ID);
+                                            }
+                                        }
+                                        continue;
                                     }
                                 }
                             }
@@ -2904,24 +2913,38 @@ async fn run_external_plugin(
                                         .unwrap_or(false)
                                 };
                                 if is_current {
+                                    let mut accepted = false;
                                     if let Ok(mut mp) = core.media_plane.lock() {
-                                        mp.counts
-                                            .entry(plugin_id.clone())
-                                            .or_default()
-                                            .shm_frames += 1;
-                                        mp.latest_shm.insert(
-                                            (plugin_id.clone(), shm_frame.canvas_id.clone()),
-                                            shm_frame.clone(),
-                                        );
+                                        let key = (plugin_id.clone(), shm_frame.canvas_id.clone());
+                                        let current_canvases = mp
+                                            .latest_shm
+                                            .keys()
+                                            .filter(|(pid, _)| pid == &plugin_id)
+                                            .count();
+                                        if mp.latest_shm.contains_key(&key)
+                                            || current_canvases < MAX_SHM_CANVASES_PER_PLUGIN
+                                        {
+                                            mp.counts
+                                                .entry(plugin_id.clone())
+                                                .or_default()
+                                                .shm_frames += 1;
+                                            mp.latest_shm.insert(key, shm_frame.clone());
+                                            accepted = true;
+                                        }
                                     }
-                                    let mut st = core.state.lock().unwrap();
-                                    if st
-                                        .plugins
-                                        .get(&plugin_id)
-                                        .map(|e| e.generation == generation)
-                                        .unwrap_or(false)
-                                    {
-                                        st.push_shm_ready_coalesced(plugin_id.clone(), shm_frame);
+                                    if accepted {
+                                        let mut st = core.state.lock().unwrap();
+                                        if st
+                                            .plugins
+                                            .get(&plugin_id)
+                                            .map(|e| e.generation == generation)
+                                            .unwrap_or(false)
+                                        {
+                                            st.push_shm_ready_coalesced(
+                                                plugin_id.clone(),
+                                                shm_frame,
+                                            );
+                                        }
                                     }
                                 }
                             }

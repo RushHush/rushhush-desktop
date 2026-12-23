@@ -293,7 +293,7 @@ struct RushHushApp {
     plugin_host: PluginHost,
     plugin_ui_drafts: PluginUiDrafts,
     plugin_snapshots: Vec<PluginStatusSnapshot>,
-    plugin_textures: HashMap<(String, String), (u64, image::Handle)>,
+    plugin_textures: HashMap<(String, String), (String, u64, image::Handle)>,
     room_media_streams: HashMap<String, Vec<MediaStreamState>>,
     disabled_plugins: Vec<String>,
     // Plugin V2 registry, .rhplugin verification, trust & developer mode
@@ -2452,7 +2452,9 @@ impl RushHushApp {
                     let stale = self
                         .plugin_textures
                         .get(&key)
-                        .map(|(seq, _)| *seq >= frame.seq)
+                        .map(|(cached_shm, seq, _)| {
+                            *cached_shm == frame.shm_name && *seq >= frame.seq
+                        })
                         .unwrap_or(false);
                     if !stale {
                         if let Ok(Some(snap)) = self
@@ -2461,7 +2463,8 @@ impl RushHushApp {
                         {
                             let handle =
                                 image::Handle::from_rgba(snap.width, snap.height, snap.rgba);
-                            self.plugin_textures.insert(key, (snap.seq, handle));
+                            self.plugin_textures
+                                .insert(key, (frame.shm_name.clone(), snap.seq, handle));
                         }
                     }
                 }
@@ -2532,16 +2535,17 @@ impl RushHushApp {
                         tasks.push(self.refresh_easytier_task());
                     }
                     "screenshare_started" if plugin_id == SCREENSHARE_PLUGIN_ID => {
+                        let codec = value
+                            .get("codec")
+                            .and_then(|v| serde_json::from_value::<VideoCodecId>(v.clone()).ok())
+                            .unwrap_or(VideoCodecId::Vp8);
+                        let include_audio = value
+                            .get("includeAudio")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        self.attach_screenshare_sfu_sinks();
                         if let Some(sfu) = &self.sfu {
                             if sfu.media_screen_enabled() {
-                                let codec = value
-                                    .get("codec")
-                                    .and_then(|v| serde_json::from_value::<VideoCodecId>(v.clone()).ok())
-                                    .unwrap_or(VideoCodecId::Vp8);
-                                let include_audio = value
-                                    .get("includeAudio")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
                                 let uid = self
                                     .user
                                     .as_ref()
@@ -2557,6 +2561,8 @@ impl RushHushApp {
                     "screenshare_stopped" if plugin_id == SCREENSHARE_PLUGIN_ID => {
                         self.plugin_textures
                             .retain(|(pid, _), _| pid != SCREENSHARE_PLUGIN_ID);
+                        self.plugin_host.set_media_video_sink(None);
+                        self.plugin_host.set_media_audio_sink(None);
                         if let Some(sfu) = &self.sfu {
                             sfu.unpublish_screen_video();
                             sfu.unpublish_screen_audio();
@@ -2574,6 +2580,40 @@ impl RushHushApp {
             self.easytier_status = self.plugin_host.easytier_cached_status();
         }
         tasks
+    }
+
+    fn attach_screenshare_sfu_sinks(&self) {
+        let Some(sfu) = &self.sfu else {
+            return;
+        };
+        if !sfu.media_screen_enabled() {
+            return;
+        }
+        let (vid_tx, mut vid_rx) = mpsc::channel(32);
+        let (aud_tx, mut aud_rx) = mpsc::channel(32);
+        self.plugin_host.set_media_video_sink(Some(vid_tx));
+        self.plugin_host.set_media_audio_sink(Some(aud_tx));
+        let media_sender = sfu.screen_media_sender();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    v = vid_rx.recv() => match v {
+                        Some((pid, frame)) if pid == SCREENSHARE_PLUGIN_ID => {
+                            media_sender.push_video(frame.payload, Duration::from_millis(66));
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                    a = aud_rx.recv() => match a {
+                        Some((pid, frame)) if pid == SCREENSHARE_PLUGIN_ID => {
+                            media_sender.push_audio(frame.payload, Duration::from_millis(20));
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
+        });
     }
 
     fn teardown_voice_media(&mut self) -> Task<Message> {
@@ -2717,34 +2757,10 @@ impl RushHushApp {
                             screen_video_tx: None,
                         },
                     );
-                    if enable_media_screen {
-                        let (vid_tx, mut vid_rx) = mpsc::channel(32);
-                        let (aud_tx, mut aud_rx) = mpsc::channel(32);
-                        self.plugin_host.set_media_video_sink(Some(vid_tx));
-                        self.plugin_host.set_media_audio_sink(Some(aud_tx));
-                        let media_sender = handle.screen_media_sender();
-                        tokio::spawn(async move {
-                            loop {
-                                tokio::select! {
-                                    v = vid_rx.recv() => match v {
-                                        Some((pid, frame)) if pid == SCREENSHARE_PLUGIN_ID => {
-                                            media_sender.push_video(frame.payload, Duration::from_millis(66));
-                                        }
-                                        Some(_) => {}
-                                        None => break,
-                                    },
-                                    a = aud_rx.recv() => match a {
-                                        Some((pid, frame)) if pid == SCREENSHARE_PLUGIN_ID => {
-                                            media_sender.push_audio(frame.payload, Duration::from_millis(20));
-                                        }
-                                        Some(_) => {}
-                                        None => break,
-                                    }
-                                }
-                            }
-                        });
-                    }
                     self.sfu = Some(handle);
+                    if enable_media_screen {
+                        self.attach_screenshare_sfu_sinks();
+                    }
                 }
 
                 // Launch EasyTier voice sidecar (--no-tun) via PluginHost + P2P UDP bridge when capability is active.
@@ -5032,6 +5048,16 @@ impl RushHushApp {
                     }
                     self.persist_config();
                     self.plugin_ui_drafts.clear_plugin(&plugin_id);
+                    self.plugin_textures
+                        .retain(|(pid, _), _| pid != &plugin_id);
+                    if plugin_id == SCREENSHARE_PLUGIN_ID {
+                        self.plugin_host.set_media_video_sink(None);
+                        self.plugin_host.set_media_audio_sink(None);
+                        if let Some(sfu) = &self.sfu {
+                            sfu.unpublish_screen_video();
+                            sfu.unpublish_screen_audio();
+                        }
+                    }
                     self.plugin_host.disable_plugin(&plugin_id);
                     self.notice = Some(format!("已停用插件 {plugin_id}"));
                 }
@@ -5046,6 +5072,16 @@ impl RushHushApp {
             }
             Message::ReloadPlugin(plugin_id) => {
                 self.plugin_ui_drafts.clear_plugin(&plugin_id);
+                self.plugin_textures
+                    .retain(|(pid, _), _| pid != &plugin_id);
+                if plugin_id == SCREENSHARE_PLUGIN_ID {
+                    self.plugin_host.set_media_video_sink(None);
+                    self.plugin_host.set_media_audio_sink(None);
+                    if let Some(sfu) = &self.sfu {
+                        sfu.unpublish_screen_video();
+                        sfu.unpublish_screen_audio();
+                    }
+                }
                 self.plugin_host.reload_plugin(&plugin_id);
                 self.plugin_snapshots = self.plugin_host.snapshots();
                 self.easytier_status = self.plugin_host.easytier_cached_status();
@@ -13424,7 +13460,7 @@ impl RushHushApp {
                 let key = (plugin_id.to_string(), id.clone());
                 let max_h = if compact { 64.0 } else { 240.0 };
                 let display_h = (*height as f32).clamp(48.0, max_h);
-                if let Some((_, handle)) = self.plugin_textures.get(&key) {
+                if let Some((_, _, handle)) = self.plugin_textures.get(&key) {
                     container(
                         image::Image::new(handle.clone())
                             .width(Length::Fill)

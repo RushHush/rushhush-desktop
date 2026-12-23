@@ -570,6 +570,7 @@ impl SfuClientHandle {
                 None;
             let mut screen_audio_pub: Option<(Arc<TrackLocalStaticSample>, Arc<RTCRtpSender>)> =
                 None;
+            let mut renegotiate_pending = false;
 
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -578,6 +579,15 @@ impl SfuClientHandle {
                             Ok(()) => {
                                 remote_set.store(true, Ordering::Relaxed);
                                 flush_candidates(&pc, &pending_cands).await;
+                                if renegotiate_pending {
+                                    send_renegotiate_offer(
+                                        &pc,
+                                        &ws_tx,
+                                        &ch_id,
+                                        &mut renegotiate_pending,
+                                    )
+                                    .await;
+                                }
                             }
                             Err(e) => {
                                 eprintln!("[sfu_client] set_remote_description(answer) failed: {e}");
@@ -612,6 +622,15 @@ impl SfuClientHandle {
                                                         "sdp": ans.sdp,
                                                     }),
                                                 );
+                                                if renegotiate_pending {
+                                                    send_renegotiate_offer(
+                                                        &pc,
+                                                        &ws_tx,
+                                                        &ch_id,
+                                                        &mut renegotiate_pending,
+                                                    )
+                                                    .await;
+                                                }
                                             }
                                             Err(e) => {
                                                 eprintln!("[sfu_client] set_local_description(reneg answer) failed: {e}");
@@ -691,7 +710,13 @@ impl SfuClientHandle {
                                         "trackId": track_id,
                                     }),
                                 );
-                                send_renegotiate_offer(&pc, &ws_tx, &ch_id).await;
+                                send_renegotiate_offer(
+                                    &pc,
+                                    &ws_tx,
+                                    &ch_id,
+                                    &mut renegotiate_pending,
+                                )
+                                .await;
                             }
                             Err(e) => {
                                 eprintln!("[sfu_client] publish screen_video add_track failed: {e}");
@@ -719,7 +744,13 @@ impl SfuClientHandle {
                                 }),
                             );
                             let _ = pc.remove_track(&sender).await;
-                            send_renegotiate_offer(&pc, &ws_tx, &ch_id).await;
+                            send_renegotiate_offer(
+                                &pc,
+                                &ws_tx,
+                                &ch_id,
+                                &mut renegotiate_pending,
+                            )
+                            .await;
                         }
                     }
                     SfuCommand::PublishScreenAudio {
@@ -758,7 +789,13 @@ impl SfuClientHandle {
                                         "trackId": track_id,
                                     }),
                                 );
-                                send_renegotiate_offer(&pc, &ws_tx, &ch_id).await;
+                                send_renegotiate_offer(
+                                    &pc,
+                                    &ws_tx,
+                                    &ch_id,
+                                    &mut renegotiate_pending,
+                                )
+                                .await;
                             }
                             Err(e) => {
                                 eprintln!("[sfu_client] publish screen_audio add_track failed: {e}");
@@ -786,7 +823,13 @@ impl SfuClientHandle {
                                 }),
                             );
                             let _ = pc.remove_track(&sender).await;
-                            send_renegotiate_offer(&pc, &ws_tx, &ch_id).await;
+                            send_renegotiate_offer(
+                                &pc,
+                                &ws_tx,
+                                &ch_id,
+                                &mut renegotiate_pending,
+                            )
+                            .await;
                         }
                     }
                     SfuCommand::Close => {
@@ -952,10 +995,13 @@ async fn send_renegotiate_offer(
     pc: &Arc<RTCPeerConnection>,
     ws_tx: &mpsc::UnboundedSender<String>,
     ch_id: &str,
+    renegotiate_pending: &mut bool,
 ) {
     if pc.signaling_state() != RTCSignalingState::Stable {
+        *renegotiate_pending = true;
         return;
     }
+    *renegotiate_pending = false;
     if let Ok(offer) = pc.create_offer(None).await {
         if pc.set_local_description(offer.clone()).await.is_ok() {
             send_ws_signal(
