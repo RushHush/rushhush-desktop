@@ -1,0 +1,29 @@
+{
+  "rhb": 1,
+  "type": "event",
+  "event": "voice.stateChanged",
+  "seq": 12,
+  "data": {
+    "inVoice": true,
+    "channelId": "ch_01J0000000000000000000000C",
+    "activeTransport": "sfu",
+    "self": {
+      "userId": "u_01J0000000000000000000000A",
+      "displayName": "Alice",
+      "muted": false,
+      "deafened": false,
+      "serverMuted": false,
+      "speaking": true
+    },
+    "members": [
+      {
+        "userId": "u_01J0000000000000000000000A",
+        "displayName": "Alice",
+        "muted": false,
+        "deafened": false,
+        "serverMuted": false,
+        "speaking": true
+      }
+    ]
+  }
+}

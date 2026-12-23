@@ -1,0 +1,9 @@
+{
+  "rhb": 1,
+  "type": "event",
+  "event": "bridge.closing",
+  "seq": 1,
+  "data": {
+    "reason": "crashed"
+  }
+}

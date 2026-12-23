@@ -1,0 +1,9 @@
+{
+  "rhb": 1,
+  "type": "request",
+  "id": "c_1",
+  "method": "bridge.cancel",
+  "params": {
+    "id": "f_7"
+  }
+}

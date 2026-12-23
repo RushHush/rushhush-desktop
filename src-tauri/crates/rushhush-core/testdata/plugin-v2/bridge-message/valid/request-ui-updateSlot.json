@@ -1,0 +1,11 @@
+{
+  "rhb": 1,
+  "type": "request",
+  "id": "req-1",
+  "method": "ui.updateSlot",
+  "params": {
+    "slot": "VoiceDockAction",
+    "badge": "3",
+    "tooltip": "3 queued"
+  }
+}

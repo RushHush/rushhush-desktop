@@ -1,0 +1,9 @@
+{
+  "rhb": 1,
+  "type": "event",
+  "event": "channel.currentChanged",
+  "seq": 4,
+  "data": {
+    "channel": null
+  }
+}

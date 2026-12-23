@@ -1,0 +1,6 @@
+{
+  "rhb": 1,
+  "type": "request",
+  "id": "has space",
+  "method": "host.getContext"
+}

@@ -1,0 +1,15 @@
+{
+  "rhb": 1,
+  "type": "response",
+  "id": "req-3",
+  "ok": false,
+  "error": {
+    "code": "PLUGIN_BRIDGE_PERMISSION_DENIED",
+    "message": "permission 'message.send' was not granted",
+    "retryable": false,
+    "details": {
+      "method": "message.send",
+      "permission": "message.send"
+    }
+  }
+}

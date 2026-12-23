@@ -1,0 +1,10 @@
+{
+  "rhb": 1,
+  "type": "response",
+  "id": "r",
+  "ok": false,
+  "error": {
+    "code": "permission_denied",
+    "message": "x"
+  }
+}

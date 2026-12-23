@@ -1,0 +1,8 @@
+{
+  "rhb": 1,
+  "type": "event",
+  "event": "bridge.closing",
+  "data": {
+    "reason": "user_closed"
+  }
+}

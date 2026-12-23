@@ -29,6 +29,7 @@ pub mod native_audio;
 pub mod overlay;
 pub mod p2p_bridge;
 pub mod p2p_engine;
+pub mod plugin_bridge;
 pub mod plugin_host;
 pub mod plugin_ipc;
 pub mod plugin_json;

@@ -1,0 +1,17 @@
+{
+  "rhb": 1,
+  "type": "request",
+  "id": "f_7",
+  "method": "net.fetch",
+  "params": {
+    "url": "https://api.example.com/v1/tracks?q=lofi",
+    "method": "POST",
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Api-Key": "k-123"
+    },
+    "body": "{\"limit\":10}",
+    "bodyEncoding": "utf8",
+    "timeoutMs": 15000
+  }
+}

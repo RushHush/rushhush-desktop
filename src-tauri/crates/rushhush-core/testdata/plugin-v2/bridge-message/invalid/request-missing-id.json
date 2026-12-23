@@ -1,0 +1,5 @@
+{
+  "rhb": 1,
+  "type": "request",
+  "method": "host.getContext"
+}

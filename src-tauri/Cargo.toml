@@ -28,6 +28,7 @@ flate2 = "1"
 futures-util = "0.3"
 getrandom = "0.2"
 hex = "0.4"
+http = "1"
 iced = { version = "0.14", features = ["tokio", "advanced-shaping", "image"] }
 mousiki = "0.2"
 ndarray = "0.17"
@@ -37,6 +38,7 @@ rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tao = "0.38"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 unicase = "2"
@@ -44,6 +46,7 @@ url = "2"
 wasmtime = { version = "52", default-features = false, features = ["std", "runtime", "cranelift"] }
 wat = { version = "1", default-features = false }
 webrtc = "0.17"
+wry = { version = "0.58", features = ["devtools"] }
 
 # ---------------------------------------------------------------------------
 # `rushhush-desktop`: pure Rust iced 0.14 GPU UI shell (main window, overlay,
@@ -63,15 +66,20 @@ name = "rushhush-desktop"
 path = "src/main.rs"
 
 [features]
-default = ["deepfilternet"]
+default = ["deepfilternet", "web-extension-window"]
 deepfilternet = ["rushhush-core/deepfilternet"]
+web-extension-window = ["dep:wry", "dep:tao", "dep:http"]
 
 [dependencies]
 rushhush-core = { workspace = true }
+http = { workspace = true, optional = true }
 iced = { workspace = true }
 rfd = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+tao = { workspace = true, optional = true }
 tokio = { workspace = true }
+wry = { workspace = true, optional = true }
 
 [build-dependencies]
 embed-resource = { workspace = true }

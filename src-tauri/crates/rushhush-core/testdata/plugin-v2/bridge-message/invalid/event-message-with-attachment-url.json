@@ -1,0 +1,28 @@
+{
+  "rhb": 1,
+  "type": "event",
+  "event": "message.created",
+  "seq": 1,
+  "data": {
+    "message": {
+      "id": "msg_01J0000000000000000000000B",
+      "channelId": "ch_01J0000000000000000000000C",
+      "authorId": "u_01J0000000000000000000000A",
+      "authorDisplayName": "Alice",
+      "content": "!song next",
+      "pinned": false,
+      "attachments": [
+        {
+          "id": "att_01J0000000000000000000000D",
+          "filename": "cover.png",
+          "contentType": "image/png",
+          "size": 48213,
+          "isImage": true,
+          "url": "https://cdn.example.com/a?sig=secret"
+        }
+      ],
+      "createdAt": "2026-12-23T12:00:00Z",
+      "editedAt": null
+    }
+  }
+}

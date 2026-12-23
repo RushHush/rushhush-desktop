@@ -1,0 +1,11 @@
+{
+  "rhb": 1,
+  "type": "response",
+  "id": "req-4",
+  "ok": false,
+  "error": {
+    "code": "RATE_LIMITED",
+    "message": "Too many requests",
+    "retryable": true
+  }
+}
