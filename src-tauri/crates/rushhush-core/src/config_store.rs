@@ -70,6 +70,10 @@ pub struct AppConfig {
     pub overlay_lock_hotkey: String,
 
     pub disabled_plugins: Vec<String>,
+    /// Explicit Plugin V2 Developer Mode toggle (default `false`).
+    /// Relaxes ONLY missing signature (`unsigned`) and untrusted key (`untrusted`);
+    /// never relaxes invalid signatures, hash mismatches, zip-slip, or revoked keys.
+    pub plugin_developer_mode: bool,
 }
 
 impl Default for AppConfig {
@@ -113,6 +117,7 @@ impl Default for AppConfig {
             overlay_toggle_hotkey: "Alt+F9".to_string(),
             overlay_lock_hotkey: "Alt+F10".to_string(),
             disabled_plugins: Vec::new(),
+            plugin_developer_mode: false,
         }
     }
 }
@@ -331,6 +336,8 @@ mod tests {
         cfg.overlay_lock_hotkey = "Alt+L".to_string();
         cfg.send_bitrate_pref = UserBitratePref::Low;
         cfg.adaptive_bitrate = true;
+        assert!(!cfg.plugin_developer_mode);
+        cfg.plugin_developer_mode = true;
         cfg.disabled_plugins = vec![
             " rushhush.easytier ".to_string(),
             "".to_string(),
@@ -368,6 +375,7 @@ mod tests {
             loaded.disabled_plugins,
             vec!["rushhush.easytier".to_string(), "com.example.demo".to_string()]
         );
+        assert!(loaded.plugin_developer_mode);
         assert!(loaded.servers.iter().any(|s| s.name == "My Squad"));
 
         if let Some(p) = path.parent() {

@@ -1,0 +1,11 @@
+{
+  "id": "a",
+  "name": "Minimal",
+  "version": "1.0.0-rc.1+build.5",
+  "apiVersion": 2,
+  "kind": "wasm",
+  "platforms": [
+    "server"
+  ],
+  "entrypoint": "m.wasm"
+}

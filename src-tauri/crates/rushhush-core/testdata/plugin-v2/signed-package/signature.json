@@ -1,0 +1,8 @@
+{
+  "algorithm": "ed25519",
+  "keyId": "sha256:b8fb78af3ff9f41a5e9cf6c4ade3f2ea4bb5ec7e1d8df3cd59571c6781a13227",
+  "publicKey": "qB2YlhBo9XWWCqgIEwtG6uYdi8IYpquwwC8nh+i/lH0=",
+  "schemaVersion": 1,
+  "signature": "i7uSRaKp74IVPjrixt1AgbWstmTU3PDGF3YcYZnZDPapxEWncPzxYi9xPet+YIPNnanNVFCWWgDkGMn5NijFDQ==",
+  "signedAt": "2026-12-23T12:00:00Z"
+}

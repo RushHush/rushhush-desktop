@@ -1,0 +1,32 @@
+{
+  "id": "rushhush.easytier",
+  "name": "EasyTier P2P 与局域网联机",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "kind": "wasm",
+  "entrypoints": {
+    "windows-x86_64": "rushhush-plugin-easytier.exe",
+    "windows-aarch64": "rushhush-plugin-easytier.exe",
+    "linux-x86_64": "rushhush-plugin-easytier",
+    "macos-aarch64": "rushhush-plugin-easytier",
+    "macos-x86_64": "rushhush-plugin-easytier"
+  },
+  "sha256": {
+    "windows-x86_64": "82b69e113afa799babdaa3dc11c0b7bb3be89b55cc9fb02df98d1ef32dcdce95"
+  },
+  "capabilities": [
+    "mesh.easytier",
+    "game.lan"
+  ],
+  "permissions": [
+    "ipc.control",
+    "net.local_loopback",
+    "ui.slots"
+  ],
+  "uiSlots": [
+    "SettingsPluginPanel",
+    "VoiceDockAction",
+    "OverlayBadge"
+  ],
+  "autoStart": true
+}

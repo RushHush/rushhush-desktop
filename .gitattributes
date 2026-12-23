@@ -1,0 +1,2 @@
+# Preserve exact byte sequences in signed plugin test fixtures (SHA-256 / Ed25519).
+src-tauri/crates/rushhush-core/testdata/** -text

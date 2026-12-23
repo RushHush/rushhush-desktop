@@ -1,0 +1,32 @@
+{
+  "id": "rushhush.easytier",
+  "name": "EasyTier P2P 与局域网联机",
+  "version": "0.2.0",
+  "apiVersion": 2,
+  "kind": "sidecar",
+  "platforms": [
+    "desktop"
+  ],
+  "capabilities": [
+    "mesh.easytier",
+    "game.lan"
+  ],
+  "fallback": {
+    "missingBehavior": "degrade",
+    "degradeTo": "sfu"
+  },
+  "ui": {
+    "mode": "declarative",
+    "slots": [
+      "SettingsPluginPanel",
+      "VoiceDockAction",
+      "OverlayBadge"
+    ]
+  },
+  "permissions": [
+    "ipc.control",
+    "net.local_loopback",
+    "ui.slots"
+  ],
+  "autoStart": true
+}

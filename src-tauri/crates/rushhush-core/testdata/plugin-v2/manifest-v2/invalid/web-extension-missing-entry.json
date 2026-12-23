@@ -1,0 +1,19 @@
+{
+  "id": "community.soundboard",
+  "name": "Soundboard 音效台",
+  "version": "0.1.0",
+  "apiVersion": 2,
+  "kind": "web-extension",
+  "platforms": [
+    "desktop"
+  ],
+  "ui": {
+    "mode": "webview"
+  },
+  "permissions": [
+    "voice.state",
+    "channel.read",
+    "storage.kv",
+    "ui.slots"
+  ]
+}

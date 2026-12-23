@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "registryName": "RushHush Official Plugins",
+  "updatedAt": "2026-12-23T12:00:00Z",
+  "homepage": "https://rushhush.github.io/rushhush-plugins/",
+  "signingKeys": [],
+  "plugins": [
+    {
+      "id": "community.room-bot",
+      "name": "房间指令机器人",
+      "version": "0.1.0",
+      "apiVersion": 2,
+      "kind": "wasm",
+      "platforms": [
+        "server",
+        "desktop"
+      ],
+      "summary": "在频道内响应聊天指令",
+      "license": "MIT",
+      "permissions": [
+        "message.read",
+        "message.send",
+        "storage.kv",
+        "ui.slots"
+      ],
+      "downloadUrl": "https://rushhush.github.io/rushhush-plugins/plugins/community.room-bot/0.1.0/community.room-bot-0.1.0.rhplugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 0,
+      "keyId": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "publishedAt": "2026-12-23T12:00:00Z",
+      "minDesktopVersion": "0.2.0",
+      "minServerVersion": "0.2.0"
+    }
+  ]
+}

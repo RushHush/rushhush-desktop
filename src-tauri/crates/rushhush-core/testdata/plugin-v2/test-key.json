@@ -1,0 +1,7 @@
+{
+  "_warning": "TEST ONLY. This key signs spec fixtures. Release builds MUST NOT trust it.",
+  "keyId": "sha256:b8fb78af3ff9f41a5e9cf6c4ade3f2ea4bb5ec7e1d8df3cd59571c6781a13227",
+  "publicKey": "qB2YlhBo9XWWCqgIEwtG6uYdi8IYpquwwC8nh+i/lH0=",
+  "seedHex": "94a0f9ba37459f7696835d67079085b625de5e850750a54373d4b418a92ed689",
+  "seedPhrase": "rushhush-plugin-spec-test-key-DO-NOT-TRUST"
+}

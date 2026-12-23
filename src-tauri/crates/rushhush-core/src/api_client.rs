@@ -30,6 +30,14 @@ pub struct ServerInfo {
     pub game_lan_enabled: bool,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Effective plugin registry `index.json` URL advertised by the server
+    /// (empty / omitted falls back to the built-in official registry).
+    #[serde(default)]
+    pub plugin_registry_url: Option<String>,
+    /// Custom Ed25519 public keys (bare padded standard Base64 of 32 bytes)
+    /// advertised by the server. Requires explicit user confirmation on first use.
+    #[serde(default)]
+    pub plugin_trusted_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
