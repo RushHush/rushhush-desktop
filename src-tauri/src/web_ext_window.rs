@@ -245,6 +245,7 @@ pub struct WebExtWindowManager {
 }
 
 impl WebExtWindowManager {
+    #[cfg(test)]
     pub fn new(kv_store: PluginKvStore) -> Self {
         Self::new_with_clip_mixer(kv_store, Arc::new(AudioClipMixer::new()))
     }
