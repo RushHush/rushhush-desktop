@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod plugin_canvas;
+mod ui;
 mod ui_theme;
 mod web_ext_window;
 
@@ -17,10 +18,10 @@ use iced::keyboard;
 use iced::mouse;
 use iced::widget::{
     button, checkbox, column, container, image, mouse_area, operation, pick_list, row, scrollable,
-    slider, stack, text, text_input, Id,
+    slider, stack, text, text_input, tooltip, Id,
 };
 use iced::window;
-use iced::{Alignment, Element, Font, Length, Padding, Point, Size, Subscription, Task, Theme};
+use iced::{Alignment, Element, Length, Padding, Point, Size, Subscription, Task, Theme};
 use tokio::sync::mpsc;
 
 use rushhush_core::api_client::{
@@ -77,6 +78,12 @@ use rushhush_core::ptt;
 use rushhush_core::sfu_client::{SfuClientHandle, SfuClientOptions};
 use rushhush_core::sidecar::PortForward;
 use ui_theme as th;
+use ui::canvas_widgets::{self, TopoPeerNode};
+use ui::icons::{icon, Icon};
+use ui::widgets::{
+    deterministic_avatar, frameless_titlebar, frameless_window_frame, slim_scrollable,
+    toggle_switch, with_tooltip,
+};
 use web_ext_window::{
     HostBridgeSnapshot, OpenWebExtRequest, WebExtHostNotice, WebExtWindowManager,
 };
@@ -157,6 +164,7 @@ enum ChannelSettingsTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
+    Appearance,
     Audio,
     PttWindow,
     Overlay,
@@ -505,6 +513,20 @@ struct RushHushApp {
     join_pwd_channel: Option<String>,
     join_pwd_input: String,
     join_pwd_error: Option<String>,
+
+    // Modern UI shell, pluggable skins & Canvas telemetry buffers
+    skin_registry: th::SkinRegistry,
+    active_skin_id: String,
+    ui_density_compact: bool,
+    inspector_open: bool,
+    voice_stage_collapsed: bool,
+    window_maximized: bool,
+    last_titlebar_click: Option<Instant>,
+    rms_history: VecDeque<f32>,
+    rtt_history: VecDeque<u32>,
+    last_rtt_sample_at: Instant,
+    topo_anim_phase: f32,
+    skin_notice: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -513,6 +535,21 @@ enum Message {
     WindowOpened(Option<window::Id>),
     WindowCloseRequested(window::Id),
     QuitApp,
+    SelectSkin(String),
+    CycleSkin,
+    ReloadSkins,
+    ExportSkinTemplate,
+    OpenSkinsFolder,
+    UiDensityChanged(bool),
+    ToggleInspector,
+    ToggleVoiceStage,
+    OpenAppearanceSettings,
+    TitlebarPress,
+    TitlebarMinimize,
+    TitlebarToggleMaximize,
+    WindowMaximizedChecked(bool),
+    WindowDragResize(window::Direction),
+    TitlebarClose,
 
     ServerUrlChanged(String),
     ProbeServer,
@@ -846,6 +883,11 @@ enum Message {
 impl RushHushApp {
     fn boot() -> (Self, Task<Message>) {
         let cfg = config_store::load_config();
+        let skin_registry = th::SkinRegistry::load_all(&config_store::skins_dir());
+        let resolved_skin = skin_registry.resolve(&cfg.ui_skin_id);
+        let active_skin_id = resolved_skin.id().to_string();
+        th::set_active_skin(resolved_skin.tokens());
+        th::set_compact(cfg.ui_density_compact);
         let runtime = AppRuntime::new(resolve_sidecar_binary());
         runtime.native_audio_set_input_gain(cfg.input_volume.round() as u32);
         runtime.native_audio_set_output_volume(cfg.output_volume.round() as u32);
@@ -915,7 +957,9 @@ impl RushHushApp {
         let (main_id, open_main_task) = window::open(window::Settings {
             icon,
             size: FULL_WINDOW_SIZE,
+            min_size: Some(Size::new(960.0, 620.0)),
             position: window::Position::Centered,
+            decorations: false,
             exit_on_close_request: false,
             ..Default::default()
         });
@@ -1139,6 +1183,18 @@ impl RushHushApp {
             join_pwd_channel: None,
             join_pwd_input: String::new(),
             join_pwd_error: None,
+            skin_registry,
+            active_skin_id,
+            ui_density_compact: cfg.ui_density_compact,
+            inspector_open: cfg.inspector_open,
+            voice_stage_collapsed: cfg.voice_stage_collapsed,
+            window_maximized: false,
+            last_titlebar_click: None,
+            rms_history: VecDeque::with_capacity(48),
+            rtt_history: VecDeque::with_capacity(60),
+            last_rtt_sample_at: Instant::now() - Duration::from_secs(2),
+            topo_anim_phase: 0.0,
+            skin_notice: None,
             config: cfg,
         };
 
@@ -1258,6 +1314,10 @@ impl RushHushApp {
         self.config.plugin_developer_mode = self.plugin_developer_mode;
         self.config.allow_plugin_audio_inject = self.allow_plugin_audio_inject;
         self.config.plugin_audio_gain = self.plugin_audio_gain;
+        self.config.ui_skin_id = self.active_skin_id.clone();
+        self.config.ui_density_compact = self.ui_density_compact;
+        self.config.inspector_open = self.inspector_open;
+        self.config.voice_stage_collapsed = self.voice_stage_collapsed;
         if let Some(u) = &self.user {
             self.config.last_username = u.username.clone();
             self.config.last_display_name = u.display_name.clone();
@@ -2031,7 +2091,7 @@ impl RushHushApp {
                              checked: bool,
                              on_toggle: fn(bool) -> Message|
          -> Element<'_, Message> {
-            let mut title_row = row![text(title).size(12).color(th::TEXT_PRIMARY)]
+            let mut title_row = row![text(title).size(12).color(th::c().text_primary)]
                 .spacing(6)
                 .align_y(Alignment::Center);
             if let Some((b_label, b_bg, b_fg)) = badge {
@@ -2039,7 +2099,7 @@ impl RushHushApp {
             }
             container(
                 row![
-                    column![title_row, text(desc).size(10).color(th::TEXT_MUTED)]
+                    column![title_row, text(desc).size(10).color(th::c().text_muted)]
                         .spacing(2)
                         .width(Length::Fill),
                     button(text(if checked { "开" } else { "关" }).size(10).color(iced::Color::WHITE))
@@ -2052,7 +2112,7 @@ impl RushHushApp {
             )
             .padding([8, 12])
             .width(Length::Fill)
-            .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 6.0))
+            .style(th::box_style(th::c().bg_recessed, th::c().border_subtle, 6.0))
             .into()
         };
 
@@ -2113,9 +2173,9 @@ impl RushHushApp {
             row![
                 text("1. 基础联机设置（房间名与密钥跟随当前频道）")
                     .size(14)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                 container("").width(Length::Fill),
-                pill("默认展开 · 只读房间隔离", th::BG_RECESSED, th::TEXT_MUTED),
+                pill("默认展开 · 只读房间隔离", th::c().bg_recessed, th::c().text_muted),
             ]
             .align_y(Alignment::Center),
             container(
@@ -2123,26 +2183,26 @@ impl RushHushApp {
                     text(format!("网络：{ro_net}"))
                         .size(11)
                         .font(th::MONO_FONT)
-                        .color(th::TEXT_SECONDARY),
+                        .color(th::c().text_secondary),
                     text(format!("票据 IP：{ro_ip}"))
                         .size(11)
                         .font(th::MONO_FONT)
-                        .color(th::STATUS_P2P),
+                        .color(th::c().status_p2p),
                     text(format!("引导节点：{ro_peers}"))
                         .size(11)
                         .font(th::MONO_FONT)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                 ]
                 .spacing(16),
             )
             .padding([8, 12])
             .width(Length::Fill)
-            .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 6.0)),
+            .style(th::box_style(th::c().bg_input, th::c().border_subtle, 6.0)),
             row![
                 column![
                     text("成员名 / 主机名 (--hostname)")
                         .size(11)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                     text_input("留空默认使用当前昵称", &self.et_draft_cfg.hostname)
                         .on_input(Message::EtHostnameChanged)
                         .padding([7, 10])
@@ -2152,7 +2212,7 @@ impl RushHushApp {
                 .spacing(4)
                 .width(Length::FillPortion(2)),
                 column![
-                    text("虚拟 IP 分配方式").size(11).color(th::TEXT_MUTED),
+                    text("虚拟 IP 分配方式").size(11).color(th::c().text_muted),
                     ip_seg,
                 ]
                 .spacing(4)
@@ -2167,7 +2227,7 @@ impl RushHushApp {
                 column![
                     text("静态 IPv4 地址（CIDR 格式）")
                         .size(11)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                     text_input("10.144.20.5/24", &self.et_draft_cfg.static_ipv4)
                         .on_input(Message::EtStaticIpv4Changed)
                         .padding([7, 10])
@@ -2183,7 +2243,7 @@ impl RushHushApp {
             column![
                 text("追加公共 / 中继节点 (peers)")
                     .size(11)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
                 row![
                     text_input("tcp://relay.example.com:11010", &self.et_new_peer)
                         .on_input(Message::EtNewPeerChanged)
@@ -2209,7 +2269,7 @@ impl RushHushApp {
             container(g1_body)
                 .padding(16)
                 .width(Length::Fill)
-                .style(th::card_style(th::BORDER_SUBTLE)),
+                .style(th::card_style(th::c().border_subtle)),
         );
 
         // Group 2: Game acceleration & LAN broadcast
@@ -2220,9 +2280,9 @@ impl RushHushApp {
                 row![
                     text("2. 游戏加速与局域网广播")
                         .size(14)
-                        .color(th::TEXT_PRIMARY),
+                        .color(th::c().text_primary),
                     container("").width(Length::Fill),
-                    pill("默认展开 · 联机高频项", th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                    pill("默认展开 · 联机高频项", th::c().status_p2p_soft, th::c().status_p2p),
                 ]
                 .align_y(Alignment::Center),
                 row![
@@ -2230,7 +2290,7 @@ impl RushHushApp {
                         et_switch_row(
                             "UDP 广播中继".to_string(),
                             "Minecraft 等局域网自动搜房必备 (--enable-udp-broadcast-relay)".to_string(),
-                            Some(("需管理员权限", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)),
+                            Some(("需管理员权限", th::c().status_relay_soft, th::c().status_relay)),
                             self.et_draft_cfg.enable_udp_broadcast_relay,
                             Message::EtUdpBroadcastToggled,
                         ),
@@ -2282,7 +2342,7 @@ impl RushHushApp {
                     column![
                         text("首选传输协议 (--default-protocol)")
                             .size(11)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                         pick_list(
                             proto_opts,
                             Some(self.et_draft_cfg.default_protocol.clone()),
@@ -2297,7 +2357,7 @@ impl RushHushApp {
                     column![
                         text("数据压缩算法 (--compression)")
                             .size(11)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                         pick_list(
                             comp_opts,
                             Some(self.et_draft_cfg.compression.clone()),
@@ -2316,7 +2376,7 @@ impl RushHushApp {
         )
         .padding(16)
         .width(Length::Fill)
-        .style(th::card_style(th::BORDER_SUBTLE));
+        .style(th::card_style(th::c().border_subtle));
         col = col.push(g2_card);
 
         // Group 3: NAT traversal, privacy & encryption (collapsible)
@@ -2324,15 +2384,15 @@ impl RushHushApp {
             row![
                 text(if self.et_sec_nat_open { "▾" } else { "▸" })
                     .size(13)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
                 text("3. NAT 穿透、隐私与加密")
                     .size(13)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                 text("仅中继/仅 P2P 互斥 · 打洞控制 · UPnP · IPv6 · 加密算法")
                     .size(11)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
                 container("").width(Length::Fill),
-                pill("9 项", th::BG_RECESSED, th::TEXT_SECONDARY),
+                pill("9 项", th::c().bg_recessed, th::c().text_secondary),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -2407,7 +2467,7 @@ impl RushHushApp {
                         et_switch_row(
                             "禁用通信加密".to_string(),
                             "仅限可信局域网，同频道全部成员必须一致 (--disable-encryption)".to_string(),
-                            Some(("高风险", th::STATUS_DANGER_SOFT, th::STATUS_DANGER)),
+                            Some(("高风险", th::c().status_danger_soft, th::c().status_danger)),
                             self.et_draft_cfg.disable_encryption,
                             Message::EtDisableEncryptionToggled,
                         ),
@@ -2422,7 +2482,7 @@ impl RushHushApp {
                     column![
                         text("加密算法 (--encryption-algorithm)")
                             .size(11)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                         pick_list(
                             alg_opts,
                             Some(self.et_draft_cfg.encryption_algorithm.clone()),
@@ -2440,7 +2500,7 @@ impl RushHushApp {
             container(g3_col)
                 .padding(14)
                 .width(Length::Fill)
-                .style(th::card_style(th::BORDER_SUBTLE)),
+                .style(th::card_style(th::c().border_subtle)),
         );
 
         // Group 4: NIC, subnet proxy & port forward (collapsible)
@@ -2448,18 +2508,18 @@ impl RushHushApp {
             row![
                 text(if self.et_sec_nic_open { "▾" } else { "▸" })
                     .size(13)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
                 text("4. 虚拟网卡、子网代理与端口转发")
                     .size(13)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                 text(format!(
                     "no_tun · MTU {} · 多线程 · smoltcp · 监听器 · 转发 · SOCKS5 · DNS",
                     self.et_draft_cfg.mtu
                 ))
                 .size(11)
-                .color(th::TEXT_MUTED),
+                .color(th::c().text_muted),
                 container("").width(Length::Fill),
-                pill("11 项", th::BG_RECESSED, th::TEXT_SECONDARY),
+                pill("11 项", th::c().bg_recessed, th::c().text_secondary),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -2502,11 +2562,11 @@ impl RushHushApp {
             for (i, pf) in self.et_draft_cfg.extra_port_forwards.iter().enumerate() {
                 pf_list_col = pf_list_col.push(
                     row![
-                        pill(pf.proto.to_uppercase(), th::BG_SURFACE, th::TEXT_SECONDARY),
+                        pill(pf.proto.to_uppercase(), th::c().bg_surface, th::c().text_secondary),
                         text(format!("{} -> {}", pf.local_addr, pf.remote_addr))
                             .size(11)
                             .font(th::MONO_FONT)
-                            .color(th::TEXT_PRIMARY),
+                            .color(th::c().text_primary),
                         container("").width(Length::Fill),
                         button(text("删除").size(10))
                             .padding([2, 8])
@@ -2564,7 +2624,7 @@ impl RushHushApp {
                             et_switch_row(
                                 "启用魔法 DNS (--accept-dns)".to_string(),
                                 "可用主机名互访，会修改系统 DNS 设置".to_string(),
-                                Some(("系统 DNS", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)),
+                                Some(("系统 DNS", th::c().status_relay_soft, th::c().status_relay)),
                                 self.et_draft_cfg.accept_dns,
                                 Message::EtAcceptDnsToggled,
                             ),
@@ -2577,7 +2637,7 @@ impl RushHushApp {
                         column![
                             text("自定义虚拟网卡名 (--dev-name)")
                                 .size(11)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                             text_input("留空自动生成", &self.et_draft_cfg.dev_name)
                                 .on_input(Message::EtDevNameChanged)
                                 .padding([6, 10])
@@ -2589,7 +2649,7 @@ impl RushHushApp {
                         column![
                             text(format!("MTU 大小：{}", self.et_draft_cfg.mtu))
                                 .size(11)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                             slider(1200..=1500, self.et_draft_cfg.mtu, Message::EtMtuChanged),
                         ]
                         .spacing(4)
@@ -2597,7 +2657,7 @@ impl RushHushApp {
                         column![
                             text("SOCKS5 本地端口 (--socks5)")
                                 .size(11)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                             text_input("留空关闭，如 1080", &socks_text)
                                 .on_input(Message::EtSocks5PortChanged)
                                 .padding([6, 10])
@@ -2621,7 +2681,7 @@ impl RushHushApp {
                             self.et_draft_cfg.multi_thread_count
                         ))
                         .size(11)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                         slider(
                             2..=16,
                             self.et_draft_cfg.multi_thread_count,
@@ -2636,7 +2696,7 @@ impl RushHushApp {
             if !self.et_draft_cfg.no_listener {
                 g4_col = g4_col.push(
                     column![
-                        text("自定义监听器 (-l)").size(11).color(th::TEXT_MUTED),
+                        text("自定义监听器 (-l)").size(11).color(th::c().text_muted),
                         row![
                             text_input("tcp://0.0.0.0:11010", &self.et_new_listener)
                                 .on_input(Message::EtNewListenerChanged)
@@ -2661,7 +2721,7 @@ impl RushHushApp {
                 column![
                     text("追加子网代理 (-n，支持 src->dst)")
                         .size(11)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                     row![
                         text_input("192.168.1.0/24", &self.et_new_subnet)
                             .on_input(Message::EtNewSubnetChanged)
@@ -2685,7 +2745,7 @@ impl RushHushApp {
                 column![
                     text("追加端口转发规则 (--port-forward)")
                         .size(11)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                     row![
                         pick_list(
                             pf_proto_opts,
@@ -2723,7 +2783,7 @@ impl RushHushApp {
             container(g4_col)
                 .padding(14)
                 .width(Length::Fill)
-                .style(th::card_style(th::BORDER_SUBTLE)),
+                .style(th::card_style(th::c().border_subtle)),
         );
 
         // Group 5: Core binary, logging & tools (collapsible)
@@ -2731,18 +2791,18 @@ impl RushHushApp {
             row![
                 text(if self.et_sec_tools_open { "▾" } else { "▸" })
                     .size(13)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
                 text("5. 内核路径、日志与工具")
                     .size(13)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                 text(format!(
                     "自定义 easytier-core · 日志 {} · 预览 TOML / 脱敏参数 · 恢复默认",
                     self.et_draft_cfg.console_log_level
                 ))
                 .size(11)
-                .color(th::TEXT_MUTED),
+                .color(th::c().text_muted),
                 container("").width(Length::Fill),
-                pill("工具区", th::BG_RECESSED, th::TEXT_SECONDARY),
+                pill("工具区", th::c().bg_recessed, th::c().text_secondary),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -2759,7 +2819,7 @@ impl RushHushApp {
                 column![
                     text("自定义 easytier-core 路径（留空自动探测，便于自行替换 LGPL-3.0 内核）")
                         .size(11)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                     row![
                         text_input("自动探测随包/插件目录内核", &self.et_draft_cfg.custom_binary_path)
                             .on_input(Message::EtCustomBinaryChanged)
@@ -2780,7 +2840,7 @@ impl RushHushApp {
                     column![
                         text("控制台日志级别 (--console-log-level)")
                             .size(11)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                         pick_list(
                             log_opts,
                             Some(self.et_draft_cfg.console_log_level.clone()),
@@ -2815,11 +2875,11 @@ impl RushHushApp {
                         text(&self.et_cli_preview)
                             .size(11)
                             .font(th::MONO_FONT)
-                            .color(th::STATUS_P2P),
+                            .color(th::c().status_p2p),
                     )
                     .padding(10)
                     .width(Length::Fill)
-                    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0)),
+                    .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 6.0)),
                 );
             }
             if !self.game_toml.is_empty() {
@@ -2828,11 +2888,11 @@ impl RushHushApp {
                         text(&self.game_toml)
                             .size(11)
                             .font(th::MONO_FONT)
-                            .color(th::TEXT_PRIMARY),
+                            .color(th::c().text_primary),
                     )
                     .padding(10)
                     .width(Length::Fill)
-                    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0)),
+                    .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 6.0)),
                 );
             }
         }
@@ -2840,16 +2900,16 @@ impl RushHushApp {
             container(g5_col)
                 .padding(14)
                 .width(Length::Fill)
-                .style(th::card_style(th::BORDER_SUBTLE)),
+                .style(th::card_style(th::c().border_subtle)),
         );
 
         // Validation errors / warnings
         if let Some(err) = &self.et_cfg_error {
             col = col.push(
-                container(text(format!("校验错误：{err}")).size(12).color(th::STATUS_DANGER))
+                container(text(format!("校验错误：{err}")).size(12).color(th::c().status_danger))
                     .padding(10)
                     .width(Length::Fill)
-                    .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 8.0)),
+                    .style(th::box_style(th::c().status_danger_soft, th::c().status_danger, 8.0)),
             );
         }
         if !self.et_cfg_warnings.is_empty() {
@@ -2857,11 +2917,11 @@ impl RushHushApp {
                 container(
                     text(self.et_cfg_warnings.join(" · "))
                         .size(11)
-                        .color(th::STATUS_RELAY),
+                        .color(th::c().status_relay),
                 )
                 .padding(10)
                 .width(Length::Fill)
-                .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 8.0)),
+                .style(th::box_style(th::c().status_relay_soft, th::c().status_relay, 8.0)),
             );
         }
 
@@ -2891,7 +2951,7 @@ impl RushHushApp {
                     row![
                         text("有未保存的 EasyTier 配置更改（保存后不影响语音 P2P 的 TUN/加密锁定）")
                             .size(12)
-                            .color(th::TEXT_SECONDARY),
+                            .color(th::c().text_secondary),
                         container("").width(Length::Fill),
                         bar_btns,
                     ]
@@ -3246,7 +3306,7 @@ impl RushHushApp {
         initial_transport: String,
         mesh_ticket: Option<MeshTicketInput>,
     ) -> Task<Message> {
-        let mut tasks = vec![self.teardown_voice_media()];
+        let tasks = vec![self.teardown_voice_media()];
         self.native_test_on = false;
         if self.joined_voice_id.as_deref() != Some(channel_id.as_str())
             && !self.easytier_status.game_lan.running
@@ -3419,9 +3479,9 @@ impl RushHushApp {
 
     fn transport_label(&self) -> (&str, iced::Color, iced::Color) {
         match self.active_transport.as_str() {
-            "p2p_direct" | "p2p" => ("P2P 直连", th::STATUS_P2P, th::STATUS_P2P_SOFT),
-            "p2p_relayed" => ("EasyTier 中继", th::STATUS_RELAY, th::STATUS_RELAY_SOFT),
-            _ => ("Server SFU", th::ACCENT_SFU, th::ACCENT_SFU_SOFT),
+            "p2p_direct" | "p2p" => ("P2P 直连", th::c().status_p2p, th::c().status_p2p_soft),
+            "p2p_relayed" => ("EasyTier 中继", th::c().status_relay, th::c().status_relay_soft),
+            _ => ("Server SFU", th::c().accent_sfu, th::c().accent_sfu_soft),
         }
     }
 
@@ -3668,6 +3728,39 @@ impl RushHushApp {
                 }
                 if self.native_test_on || self.joined_voice_id.is_some() {
                     self.native_metrics = self.runtime.native_audio_metrics();
+                }
+
+                // Sample RMS level history for live Canvas audio spectrum meter.
+                if self.native_metrics.active {
+                    self.rms_history
+                        .push_back(self.native_metrics.rms_level.clamp(0.0, 1.0));
+                } else {
+                    let prev = self.rms_history.back().copied().unwrap_or(0.0);
+                    let decayed = if prev > 0.015 { prev * 0.72 } else { 0.0 };
+                    self.rms_history.push_back(decayed);
+                }
+                while self.rms_history.len() > 48 {
+                    self.rms_history.pop_front();
+                }
+
+                // Sample RTT history for topology sparkline.
+                if self.joined_voice_id.is_some() {
+                    if let Some(rtt) = self.active_rtt_ms {
+                        if self.last_rtt_sample_at.elapsed() >= Duration::from_millis(900) {
+                            self.rtt_history.push_back(rtt);
+                            while self.rtt_history.len() > 60 {
+                                self.rtt_history.pop_front();
+                            }
+                            self.last_rtt_sample_at = Instant::now();
+                        }
+                    }
+                } else if !self.rtt_history.is_empty() {
+                    self.rtt_history.clear();
+                }
+
+                // Animate Bezier packet dots on the Topology canvas.
+                if self.center_tab == CenterTab::Topo {
+                    self.topo_anim_phase = (self.topo_anim_phase + 0.032) % 1.0;
                 }
 
                 // Global PTT hotkey polling (works fullscreen without focus on Windows).
@@ -7757,6 +7850,142 @@ impl RushHushApp {
                 )
             }
             Message::Noop => Task::none(),
+            Message::SelectSkin(id) => {
+                let resolved = self.skin_registry.resolve(&id);
+                self.active_skin_id = resolved.id().to_string();
+                th::set_active_skin(resolved.tokens());
+                self.skin_notice = Some(format!("已切换皮肤：{}", resolved.name()));
+                self.persist_config();
+                Task::none()
+            }
+            Message::CycleSkin => {
+                let next = self.skin_registry.next_id(&self.active_skin_id);
+                let resolved = self.skin_registry.resolve(&next);
+                self.active_skin_id = resolved.id().to_string();
+                th::set_active_skin(resolved.tokens());
+                self.persist_config();
+                Task::none()
+            }
+            Message::ReloadSkins => {
+                self.skin_registry = th::SkinRegistry::load_all(&config_store::skins_dir());
+                let resolved = self.skin_registry.resolve(&self.active_skin_id);
+                self.active_skin_id = resolved.id().to_string();
+                th::set_active_skin(resolved.tokens());
+                self.skin_notice = Some(format!(
+                    "已重新扫描皮肤（共 {} 套，含 {} 套自定义）",
+                    self.skin_registry.list().len(),
+                    self.skin_registry.custom_count()
+                ));
+                Task::none()
+            }
+            Message::ExportSkinTemplate => {
+                let dest = config_store::skins_dir().join("custom-skin-template.json");
+                let skin = self.skin_registry.resolve(&self.active_skin_id);
+                match th::SkinRegistry::export_template(skin, &dest) {
+                    Ok(()) => {
+                        self.skin_notice = Some(format!("已导出模板：{}", dest.display()));
+                    }
+                    Err(e) => {
+                        self.skin_notice = Some(format!("导出失败：{e}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenSkinsFolder => {
+                let dir = config_store::skins_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                #[cfg(windows)]
+                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                #[cfg(target_os = "macos")]
+                let _ = std::process::Command::new("open").arg(&dir).spawn();
+                #[cfg(all(not(windows), not(target_os = "macos")))]
+                let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                Task::none()
+            }
+            Message::UiDensityChanged(compact) => {
+                self.ui_density_compact = compact;
+                th::set_compact(compact);
+                self.persist_config();
+                Task::none()
+            }
+            Message::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+                self.persist_config();
+                Task::none()
+            }
+            Message::ToggleVoiceStage => {
+                self.voice_stage_collapsed = !self.voice_stage_collapsed;
+                self.persist_config();
+                Task::none()
+            }
+            Message::OpenAppearanceSettings => {
+                if self.user.is_none() {
+                    return self.update(Message::CycleSkin);
+                } else {
+                    self.center_tab = CenterTab::Settings;
+                    self.settings_tab = SettingsTab::Appearance;
+                }
+                Task::none()
+            }
+            Message::TitlebarPress => {
+                let Some(id) = self.main_window_id else {
+                    return Task::none();
+                };
+                let now = Instant::now();
+                let is_dbl = self
+                    .last_titlebar_click
+                    .map(|prev| now.duration_since(prev) <= Duration::from_millis(350))
+                    .unwrap_or(false);
+                if is_dbl {
+                    self.last_titlebar_click = None;
+                    return window::toggle_maximize(id).chain(
+                        window::is_maximized(id).map(Message::WindowMaximizedChecked),
+                    );
+                }
+                self.last_titlebar_click = Some(now);
+                window::drag(id)
+            }
+            Message::TitlebarMinimize => {
+                if let Some(id) = self.main_window_id {
+                    window::minimize(id, true)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::TitlebarToggleMaximize => {
+                if let Some(id) = self.main_window_id {
+                    window::toggle_maximize(id).chain(
+                        window::is_maximized(id).map(Message::WindowMaximizedChecked),
+                    )
+                } else {
+                    Task::none()
+                }
+            }
+            Message::WindowMaximizedChecked(m) => {
+                self.window_maximized = m;
+                Task::none()
+            }
+            Message::WindowDragResize(dir) => {
+                if let Some(id) = self.main_window_id {
+                    window::drag_resize(id, dir)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::TitlebarClose => {
+                if let Some(id) = self.main_window_id {
+                    if self.close_to_tray && self.joined_voice_id.is_some() {
+                        return window::minimize(id, true);
+                    }
+                }
+                self.persist_config();
+                let _ = self.teardown_voice_media();
+                let _ = self.runtime.native_audio_stop();
+                self.web_ext_mgr.close_all(ClosingReason::HostShutdown);
+                self.open_web_ext_ids.clear();
+                self.plugin_host.stop_all();
+                iced::exit()
+            }
             Message::ChannelDeleted(res) => {
                 self.edit_ch_saving = false;
                 match res {
@@ -7830,11 +8059,57 @@ impl RushHushApp {
         if self.overlay_window_id == Some(win) {
             return self.view_game_overlay();
         }
-        if self.user.is_none() {
+        let skin = self.skin_registry.resolve(&self.active_skin_id);
+        let (title, subtitle, connected, skin_tip) = if self.user.is_none() {
+            (
+                "RushHush".to_string(),
+                format!("{} · 登录", skin.name()),
+                self.server_info.is_some(),
+                "点击切换皮肤",
+            )
+        } else {
+            let srv = self
+                .server_info
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .unwrap_or("RushHush");
+            (
+                srv.to_string(),
+                if self.ws_connected {
+                    "已连接".to_string()
+                } else {
+                    "重连中...".to_string()
+                },
+                self.ws_connected,
+                "外观与皮肤设置",
+            )
+        };
+        let bar = frameless_titlebar(
+            self.logo_handle.clone(),
+            title,
+            subtitle,
+            connected,
+            self.window_maximized,
+            skin_tip,
+            Message::TitlebarPress,
+            Message::OpenAppearanceSettings,
+            Message::TitlebarMinimize,
+            Message::TitlebarToggleMaximize,
+            Message::TitlebarClose,
+        );
+        let body = if self.user.is_none() {
             self.view_login()
         } else {
             self.view_workspace()
-        }
+        };
+        frameless_window_frame(
+            column![bar, body]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            self.window_maximized,
+            Message::WindowDragResize,
+        )
     }
 
     fn view_game_overlay(&self) -> Element<'_, Message> {
@@ -7857,7 +8132,7 @@ impl RushHushApp {
                         container(
                             text("⋮⋮ 拖动调整位置")
                                 .size(11)
-                                .color(th::TEXT_PRIMARY),
+                                .color(th::c().text_primary),
                         )
                         .width(Length::Fill)
                         .padding([4, 6]),
@@ -7868,7 +8143,7 @@ impl RushHushApp {
                         .padding([3, 8])
                         .style(th::btn_p2p)
                         .on_press(Message::OverlayLockedToggled(true)),
-                    button(text("×").size(11).color(th::TEXT_SECONDARY))
+                    button(text("×").size(11).color(th::c().text_secondary))
                         .width(20)
                         .height(20)
                         .padding(0)
@@ -7894,9 +8169,9 @@ impl RushHushApp {
                 .map(|c| c.name.as_str())
                 .unwrap_or("未加入语音频道");
             let (tr_short, tr_color) = match self.active_transport.as_str() {
-                "p2p_direct" | "p2p" => ("P2P", th::STATUS_P2P),
-                "p2p_relayed" => ("Relay", th::STATUS_RELAY),
-                _ => ("SFU", th::ACCENT_SFU),
+                "p2p_direct" | "p2p" => ("P2P", th::c().status_p2p),
+                "p2p_relayed" => ("Relay", th::c().status_relay),
+                _ => ("SFU", th::c().accent_sfu),
             };
             let meta = if self.joined_voice_id.is_some() {
                 if let Some(rtt) = self.active_rtt_ms {
@@ -7915,23 +8190,23 @@ impl RushHushApp {
                     .style(th::circle_fill(if self.joined_voice_id.is_some() {
                         tr_color
                     } else {
-                        th::TEXT_MUTED
+                        th::c().text_muted
                     })),
-                text(ch_name).size(11).color(th::TEXT_PRIMARY),
+                text(ch_name).size(11).color(th::c().text_primary),
                 container("").width(Length::Fill),
                 text(meta).size(10).font(th::MONO_FONT).color(if self.joined_voice_id.is_some() {
                     tr_color
                 } else {
-                    th::TEXT_MUTED
+                    th::c().text_muted
                 }),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
 
             if self.deafened {
-                header_row = header_row.push(text("耳麦关").size(10).color(th::STATUS_DANGER));
+                header_row = header_row.push(text("耳麦关").size(10).color(th::c().status_danger));
             } else if self.muted {
-                header_row = header_row.push(text("闭麦").size(10).color(th::STATUS_DANGER));
+                header_row = header_row.push(text("闭麦").size(10).color(th::c().status_danger));
             }
 
             root_col = root_col.push(
@@ -7994,7 +8269,7 @@ impl RushHushApp {
                 // Show 2 lightweight preview capsules while positioning outside a voice channel.
                 for (sample_name, sample_speaking) in [("说话中示例", true), ("待机成员示例", false)] {
                     let ring_color = if sample_speaking {
-                        th::STATUS_P2P
+                        th::c().status_p2p
                     } else {
                         iced::Color::TRANSPARENT
                     };
@@ -8009,12 +8284,12 @@ impl RushHushApp {
                         },
                     );
                     let border = if sample_speaking {
-                        th::STATUS_P2P
+                        th::c().status_p2p
                     } else {
                         iced::Color::from_rgba(1.0, 1.0, 1.0, 0.05 * opacity)
                     };
                     let name_color = if sample_speaking {
-                        th::TEXT_PRIMARY
+                        th::c().text_primary
                     } else {
                         iced::Color::from_rgba(0.824, 0.827, 0.843, 0.55)
                     };
@@ -8024,9 +8299,9 @@ impl RushHushApp {
                             ring_color,
                             iced::Color::from_rgba(0.0, 0.0, 0.0, 0.65 * opacity),
                             if sample_speaking {
-                                th::BG_ELEVATED
+                                th::c().bg_elevated
                             } else {
-                                th::BG_RECESSED
+                                th::c().bg_recessed
                             },
                         ),
                         text(sample_name).size(12).color(name_color),
@@ -8035,7 +8310,7 @@ impl RushHushApp {
                     .spacing(8)
                     .align_y(Alignment::Center);
                     if sample_speaking {
-                        r = r.push(text("说话中").size(10).color(th::STATUS_P2P));
+                        r = r.push(text("说话中").size(10).color(th::c().status_p2p));
                     }
                     root_col = root_col.push(
                         container(r)
@@ -8058,7 +8333,7 @@ impl RushHushApp {
                     "当前无人说话"
                 };
                 root_col = root_col.push(
-                    container(text(placeholder).size(11).color(th::TEXT_MUTED))
+                    container(text(placeholder).size(11).color(th::c().text_muted))
                         .height(overlay::OVERLAY_ROW_H)
                         .padding([0, 12])
                         .align_y(Alignment::Center)
@@ -8075,9 +8350,9 @@ impl RushHushApp {
                 let speaking = self.is_member_speaking(&m.user_id);
                 let is_muted = m.muted || m.server_muted || m.deafened;
                 let ring_color = if is_muted {
-                    th::STATUS_DANGER
+                    th::c().status_danger
                 } else if speaking {
-                    th::STATUS_P2P
+                    th::c().status_p2p
                 } else {
                     iced::Color::TRANSPARENT
                 };
@@ -8092,14 +8367,14 @@ impl RushHushApp {
                     },
                 );
                 let border_color = if speaking {
-                    th::STATUS_P2P
+                    th::c().status_p2p
                 } else if is_muted {
                     iced::Color::from_rgba(0.965, 0.306, 0.329, 0.55 * opacity)
                 } else {
                     iced::Color::from_rgba(1.0, 1.0, 1.0, 0.05 * opacity)
                 };
                 let name_color = if speaking {
-                    th::TEXT_PRIMARY
+                    th::c().text_primary
                 } else if is_muted {
                     iced::Color::from_rgba(0.824, 0.827, 0.843, 0.72)
                 } else {
@@ -8122,9 +8397,9 @@ impl RushHushApp {
                         ring_color,
                         iced::Color::from_rgba(0.0, 0.0, 0.0, 0.65 * opacity),
                         if speaking {
-                            th::BG_ELEVATED
+                            th::c().bg_elevated
                         } else {
-                            th::BG_RECESSED
+                            th::c().bg_recessed
                         },
                     ),
                     text(&m.display_name).size(12).color(name_color),
@@ -8134,9 +8409,9 @@ impl RushHushApp {
                 .align_y(Alignment::Center);
                 if !state_text.is_empty() {
                     row_content = row_content.push(text(state_text).size(10).color(if is_muted {
-                        th::STATUS_DANGER
+                        th::c().status_danger
                     } else {
-                        th::STATUS_P2P
+                        th::c().status_p2p
                     }));
                 }
                 root_col = root_col.push(
@@ -8200,8 +8475,8 @@ impl RushHushApp {
                                 .unwrap_or("RushHush Server")
                         )
                         .size(16)
-                        .color(th::TEXT_PRIMARY),
-                        text(&self.server_url).size(12).color(th::TEXT_MUTED),
+                        .color(th::c().text_primary),
+                        text(&self.server_url).size(12).color(th::c().text_muted),
                     ]
                     .spacing(3),
                     container("").width(Length::Fill),
@@ -8214,14 +8489,14 @@ impl RushHushApp {
                             "未连接"
                         },
                         if online {
-                            th::STATUS_P2P_SOFT
+                            th::c().status_p2p_soft
                         } else {
-                            th::STATUS_RELAY_SOFT
+                            th::c().status_relay_soft
                         },
                         if online {
-                            th::STATUS_P2P
+                            th::c().status_p2p
                         } else {
-                            th::STATUS_RELAY
+                            th::c().status_relay
                         },
                     ),
                 ]
@@ -8239,7 +8514,7 @@ impl RushHushApp {
                         } else {
                             "—"
                         },
-                        th::ACCENT_SFU,
+                        th::c().accent_sfu,
                     ),
                     meta_box(
                         "原生 P2P",
@@ -8253,17 +8528,17 @@ impl RushHushApp {
                         } else {
                             "—"
                         },
-                        th::STATUS_P2P,
+                        th::c().status_p2p,
                     ),
-                    meta_box("降噪引擎", "DFNet3 / RNNoise", th::STATUS_P2P),
+                    meta_box("降噪引擎", "DFNet3 / RNNoise", th::c().status_p2p),
                 ]
                 .spacing(10),
                 container("")
                     .width(Length::Fill)
                     .height(1)
-                    .style(th::panel(th::LINE_DIVIDER)),
+                    .style(th::panel(th::c().line_divider)),
                 column![
-                    text("服务器地址").size(11).color(th::TEXT_MUTED),
+                    text("服务器地址").size(11).color(th::c().text_muted),
                     row![
                         text_input("http://8.156.68.40:8080", &self.server_url)
                             .on_input(Message::ServerUrlChanged)
@@ -8284,17 +8559,17 @@ impl RushHushApp {
         )
         .padding(18)
         .width(Length::Fill)
-        .style(th::card_style(th::BORDER_SUBTLE));
+        .style(th::card_style(th::c().border_subtle));
 
         let left_col = container(
             column![
                 row![
                     brand_mark,
                     column![
-                        text("RushHush").size(22).color(th::TEXT_PRIMARY),
+                        text("RushHush").size(22).color(th::c().text_primary),
                         text("纯 Rust 原生桌面端 · iced GPU 渲染 · 零 WebView")
                             .size(12)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     ]
                     .spacing(2),
                 ]
@@ -8303,13 +8578,13 @@ impl RushHushApp {
                 container("").height(Length::Fill),
                 text("低延迟自托管语聊，\n开箱原生 AI 降噪。")
                     .size(34)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                 text("摆脱浏览器权限弹窗与 WebView 内存占用，直连 Windows 原生 WASAPI 采集，内嵌 DeepFilterNet3 与 RNNoise。")
                     .size(13)
-                    .color(th::TEXT_SECONDARY),
+                    .color(th::c().text_secondary),
                 left_card,
                 column![
-                    text("已保存的服务器实例").size(11).color(th::TEXT_MUTED),
+                    text("已保存的服务器实例").size(11).color(th::c().text_muted),
                     scrollable(saved_row)
                         .direction(scrollable::Direction::Horizontal(th::thin_h_scrollbar()))
                         .style(th::dark_scrollable),
@@ -8318,14 +8593,18 @@ impl RushHushApp {
                 container("").height(Length::Fill),
                 text("Pure Rust iced 0.14 + cpal + DeepFilterNet3 + EasyTier Plugin (LGPL-3.0)")
                     .size(11)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             ]
             .spacing(16),
         )
         .padding(44)
         .width(Length::FillPortion(11))
         .height(Length::Fill)
-        .style(th::panel(th::BG_SIDEBAR));
+        .style(|_| iced::widget::container::Style {
+            background: Some(iced::Background::Gradient(th::hero_gradient())),
+            text_color: Some(th::c().text_primary),
+            ..Default::default()
+        });
 
         let mut tabs = row![
             button(text("账号登录").size(13))
@@ -8362,17 +8641,17 @@ impl RushHushApp {
                             .unwrap_or("RushHush")
                     ))
                     .size(22)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                     text("选择登录方式即可连接，凭据自动安全保存在本地。")
                         .size(12)
-                        .color(th::TEXT_SECONDARY),
+                        .color(th::c().text_secondary),
                 ]
                 .spacing(4),
                 container("").width(Length::Fill),
                 if allow_guest {
-                    pill("允许访客", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+                    pill("允许访客", th::c().status_p2p_soft, th::c().status_p2p)
                 } else {
-                    pill("仅成员", th::ACCENT_SFU_SOFT, th::ACCENT_SFU)
+                    pill("仅成员", th::c().accent_sfu_soft, th::c().accent_sfu)
                 }
             ]
             .align_y(Alignment::Center),
@@ -8383,7 +8662,7 @@ impl RushHushApp {
         if self.auth_tab == AuthTab::Login || self.auth_tab == AuthTab::Register {
             form_fields = form_fields.push(
                 column![
-                    text("用户名").size(12).color(th::TEXT_SECONDARY),
+                    text("用户名").size(12).color(th::c().text_secondary),
                     text_input("admin / linche", &self.username)
                         .on_input(Message::UsernameChanged)
                         .on_submit(Message::SubmitAuth)
@@ -8404,7 +8683,7 @@ impl RushHushApp {
                         "显示昵称"
                     })
                     .size(12)
-                    .color(th::TEXT_SECONDARY),
+                    .color(th::c().text_secondary),
                     text_input("你的昵称", &self.display_name)
                         .on_input(Message::DisplayNameChanged)
                         .on_submit(Message::SubmitAuth)
@@ -8419,7 +8698,7 @@ impl RushHushApp {
         if self.auth_tab == AuthTab::Login || self.auth_tab == AuthTab::Register {
             form_fields = form_fields.push(
                 column![
-                    text("密码").size(12).color(th::TEXT_SECONDARY),
+                    text("密码").size(12).color(th::c().text_secondary),
                     text_input("至少 8 位密码", &self.password)
                         .secure(true)
                         .on_input(Message::PasswordChanged)
@@ -8441,7 +8720,7 @@ impl RushHushApp {
                         "邀请码"
                     })
                     .size(12)
-                    .color(th::TEXT_SECONDARY),
+                    .color(th::c().text_secondary),
                     text_input("RH-XXXX-XX", &self.invite_code)
                         .on_input(Message::InviteCodeChanged)
                         .on_submit(Message::SubmitAuth)
@@ -8455,10 +8734,10 @@ impl RushHushApp {
 
         if let Some(err) = &self.auth_error {
             form_fields = form_fields.push(
-                container(text(err).size(12).color(th::STATUS_DANGER))
+                container(text(err).size(12).color(th::c().status_danger))
                     .padding(10)
                     .width(Length::Fill)
-                    .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 8.0)),
+                    .style(th::box_style(th::c().status_danger_soft, th::c().status_danger, 8.0)),
             );
         }
 
@@ -8485,16 +8764,16 @@ impl RushHushApp {
         );
 
         let auth_card = container(form_fields)
-            .padding(26)
+            .padding(28)
             .width(448)
-            .style(th::card_style(th::BORDER_SUBTLE));
+            .style(th::modal_style);
 
         let right_col = container(auth_card)
             .width(Length::FillPortion(10))
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .style(th::panel(th::BG_MAIN));
+            .style(th::panel(th::c().bg_main));
 
         row![left_col, right_col]
             .width(Length::Fill)
@@ -8521,7 +8800,7 @@ impl RushHushApp {
             let indicator = container("")
                 .width(3)
                 .height(if active { 20 } else { 0 })
-                .style(th::box_style(th::STATUS_P2P, th::STATUS_P2P, 2.0));
+                .style(th::box_style(th::c().status_p2p, th::c().status_p2p, 2.0));
             let srv_btn = button(
                 container(text(abbr.to_uppercase()).size(12))
                     .center_x(Length::Fill)
@@ -8539,11 +8818,11 @@ impl RushHushApp {
                     .height(12)
                     .style(th::circle_border(
                         if self.ws_connected {
-                            th::STATUS_P2P
+                            th::c().status_p2p
                         } else {
-                            th::STATUS_RELAY
+                            th::c().status_relay
                         },
-                        th::BG_RAIL,
+                        th::c().bg_rail,
                         2.0,
                     ));
                 stack![
@@ -8561,9 +8840,12 @@ impl RushHushApp {
 
             rail_col = rail_col.push(
                 container(
-                    row![indicator, icon_widget]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
+                    row![
+                        indicator,
+                        with_tooltip(icon_widget, s.name.clone(), tooltip::Position::Right),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
                 )
                 .width(Length::Fill)
                 .align_x(Alignment::Start)
@@ -8581,11 +8863,11 @@ impl RushHushApp {
                 container("")
                     .width(42)
                     .height(1)
-                    .style(th::panel(th::LINE_DIVIDER)),
+                    .style(th::panel(th::c().line_divider)),
             )
-            .push(
+            .push(with_tooltip(
                 button(
-                    container(text("+").size(18))
+                    container(icon(Icon::Plus, 18.0, th::c().text_secondary))
                         .center_x(Length::Fill)
                         .center_y(Length::Fill),
                 )
@@ -8594,7 +8876,27 @@ impl RushHushApp {
                 .padding(0)
                 .style(th::btn_rail_server(false))
                 .on_press(Message::CenterTabChanged(CenterTab::Settings)),
-            );
+                "管理服务器与设置",
+                tooltip::Position::Right,
+            ))
+            .push(container("").height(Length::Fill))
+            .push(with_tooltip(
+                button(
+                    container(icon(Icon::Palette, 16.0, th::c().text_secondary))
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill),
+                )
+                .width(38)
+                .height(38)
+                .padding(0)
+                .style(th::btn_channel(
+                    self.center_tab == CenterTab::Settings
+                        && self.settings_tab == SettingsTab::Appearance,
+                ))
+                .on_press(Message::OpenAppearanceSettings),
+                "外观与皮肤",
+                tooltip::Position::Right,
+            ));
 
         let rail = container(rail_col)
             .padding(Padding {
@@ -8606,23 +8908,25 @@ impl RushHushApp {
             .width(64)
             .height(Length::Fill)
             .align_x(Alignment::Center)
-            .style(th::panel(th::BG_RAIL));
+            .style(th::panel(th::c().bg_rail));
 
         let is_admin = self.is_admin();
 
         // 2. Channel Sidebar (248px)
         let mut voice_cat = row![
-            text("语音频道").size(11).color(th::TEXT_MUTED),
+            text("语音频道").size(11).color(th::c().text_muted),
             container("").width(Length::Fill),
         ]
         .align_y(Alignment::Center);
         if is_admin {
-            voice_cat = voice_cat.push(
-                button(text("+").size(13))
-                    .padding([1, 6])
+            voice_cat = voice_cat.push(with_tooltip(
+                button(icon(Icon::Plus, 13.0, th::c().text_muted))
+                    .padding([3, 5])
                     .style(th::btn_channel(false))
                     .on_press(Message::OpenCreateChannel("voice".to_string())),
-            );
+                "新建语音频道",
+                tooltip::Position::Top,
+            ));
         }
         let mut ch_col = column![voice_cat].spacing(6);
 
@@ -8638,47 +8942,74 @@ impl RushHushApp {
             } else {
                 format!("{count}")
             };
-            let lock_prefix = if ch.has_password { "🔒 " } else { "" };
 
             let rp_count = effective_room_plugins(ch).len();
-            let mut row_inner = row![
-                text(format!("🔊 {lock_prefix}{}", ch.name)).size(13),
-                container("").width(Length::Fill),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
+            let ch_icon_color = if active {
+                th::c().status_p2p
+            } else {
+                th::c().text_muted
+            };
+            let mut row_inner = row![icon(Icon::Volume, 14.0, ch_icon_color)]
+                .spacing(7)
+                .align_y(Alignment::Center);
+            if ch.has_password {
+                row_inner = row_inner.push(icon(Icon::Lock, 12.0, th::c().status_relay));
+            }
+            row_inner = row_inner
+                .push(
+                    text(&ch.name)
+                        .size(13)
+                        .font(if active {
+                            th::UI_FONT_MEDIUM
+                        } else {
+                            th::UI_FONT
+                        }),
+                )
+                .push(container("").width(Length::Fill));
             if rp_count > 0 {
-                row_inner = row_inner.push(pill_mono(
-                    format!("🧩{rp_count}"),
-                    th::ACCENT_SFU_SOFT,
-                    th::ACCENT_SFU,
-                ));
+                row_inner = row_inner.push(
+                    container(
+                        row![
+                            icon(Icon::Puzzle, 10.0, th::c().accent_sfu),
+                            text(format!("{rp_count}"))
+                                .size(10)
+                                .font(th::NUMERIC_FONT)
+                                .color(th::c().accent_sfu),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([2, 6])
+                    .style(th::pill_style(th::c().accent_sfu_soft, th::c().accent_sfu)),
+                );
             }
             row_inner = row_inner.push(
                 text(badge)
                     .size(11)
-                    .font(th::MONO_FONT)
+                    .font(th::NUMERIC_FONT)
                     .color(if ch.transport_mode == "p2p" {
-                        th::STATUS_P2P
+                        th::c().status_p2p
                     } else {
-                        th::TEXT_MUTED
+                        th::c().text_muted
                     }),
             );
 
             let main_btn = button(row_inner)
-                .padding([8, 10])
+                .padding([7, 9])
                 .width(Length::Fill)
                 .style(th::btn_channel(active))
                 .on_press(Message::VoiceChannelClicked(ch.id.clone()));
 
             let mut ch_row_box = row![main_btn].align_y(Alignment::Center).spacing(2);
             if is_admin && hovered {
-                ch_row_box = ch_row_box.push(
-                    button(text("⚙").size(12))
+                ch_row_box = ch_row_box.push(with_tooltip(
+                    button(icon(Icon::Settings, 13.0, th::c().text_secondary))
                         .padding([6, 6])
                         .style(th::btn_secondary(false))
                         .on_press(Message::OpenEditChannel(ch.id.clone())),
-                );
+                    "频道设置",
+                    tooltip::Position::Top,
+                ));
             }
 
             ch_col = ch_col.push(
@@ -8701,35 +9032,26 @@ impl RushHushApp {
                                     && st.user_id == m.user_id
                             })
                             .unwrap_or(false);
-                    let ring_color = if m.muted || m.server_muted {
-                        th::STATUS_DANGER
-                    } else if speaking {
-                        th::STATUS_P2P
-                    } else {
-                        iced::Color::TRANSPARENT
-                    };
+                    let is_m_muted = m.muted || m.server_muted;
                     ch_col = ch_col.push(
                         mouse_area(
                             container(
                                 row![
-                                    dual_ring_avatar(
+                                    deterministic_avatar(
+                                        &m.user_id,
                                         &m.display_name,
-                                        ring_color,
-                                        th::BG_SIDEBAR,
-                                        if speaking {
-                                            th::BG_ELEVATED
-                                        } else {
-                                            th::BG_SURFACE
-                                        },
+                                        24.0,
+                                        speaking,
+                                        is_m_muted,
                                     ),
                                     text(&m.display_name)
                                         .size(12)
                                         .color(if speaking {
-                                            th::STATUS_P2P
+                                            th::c().status_p2p
                                         } else if mem_hovered {
-                                            th::TEXT_PRIMARY
+                                            th::c().text_primary
                                         } else {
-                                            th::TEXT_SECONDARY
+                                            th::c().text_secondary
                                         }),
                                     container("").width(Length::Fill),
                                     text(if m.server_muted {
@@ -8741,11 +9063,11 @@ impl RushHushApp {
                                     })
                                     .size(10)
                                     .color(if m.muted || m.server_muted {
-                                        th::STATUS_DANGER
+                                        th::c().status_danger
                                     } else if mem_hovered {
-                                        th::TEXT_SECONDARY
+                                        th::c().text_secondary
                                     } else {
-                                        th::TEXT_MUTED
+                                        th::c().text_muted
                                     }),
                                 ]
                                 .spacing(8)
@@ -8760,9 +9082,9 @@ impl RushHushApp {
                             })
                             .style(th::box_style(
                                 if mem_hovered {
-                                    th::OPACITY_ACTIVE
+                                    th::c().opacity_active
                                 } else if speaking {
-                                    th::STATUS_P2P_SOFT
+                                    th::c().status_p2p_soft
                                 } else {
                                     iced::Color::TRANSPARENT
                                 },
@@ -8790,17 +9112,19 @@ impl RushHushApp {
 
         ch_col = ch_col.push(container("").height(8));
         let mut text_cat = row![
-            text("文字频道").size(11).color(th::TEXT_MUTED),
+            text("文字频道").size(11).color(th::c().text_muted),
             container("").width(Length::Fill),
         ]
         .align_y(Alignment::Center);
         if is_admin {
-            text_cat = text_cat.push(
-                button(text("+").size(13))
-                    .padding([1, 6])
+            text_cat = text_cat.push(with_tooltip(
+                button(icon(Icon::Plus, 13.0, th::c().text_muted))
+                    .padding([3, 5])
                     .style(th::btn_channel(false))
                     .on_press(Message::OpenCreateChannel("text".to_string())),
-            );
+                "新建文字频道",
+                tooltip::Position::Top,
+            ));
         }
         ch_col = ch_col.push(text_cat);
         for ch in self.channels.iter().filter(|c| c.kind == "text") {
@@ -8808,32 +9132,59 @@ impl RushHushApp {
             let hovered = self.hovered_channel_id.as_deref() == Some(ch.id.as_str());
             let rp_count = effective_room_plugins(ch).len();
             let mut text_row_inner = row![
-                text(format!("# {}", ch.name)).size(13),
+                icon(
+                    Icon::Hash,
+                    14.0,
+                    if active {
+                        th::c().text_primary
+                    } else {
+                        th::c().text_muted
+                    },
+                ),
+                text(&ch.name)
+                    .size(13)
+                    .font(if active {
+                        th::UI_FONT_MEDIUM
+                    } else {
+                        th::UI_FONT
+                    }),
                 container("").width(Length::Fill),
             ]
-            .spacing(6)
+            .spacing(7)
             .align_y(Alignment::Center);
             if rp_count > 0 {
-                text_row_inner = text_row_inner.push(pill_mono(
-                    format!("🧩{rp_count}"),
-                    th::ACCENT_SFU_SOFT,
-                    th::ACCENT_SFU,
-                ));
+                text_row_inner = text_row_inner.push(
+                    container(
+                        row![
+                            icon(Icon::Puzzle, 10.0, th::c().accent_sfu),
+                            text(format!("{rp_count}"))
+                                .size(10)
+                                .font(th::NUMERIC_FONT)
+                                .color(th::c().accent_sfu),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([2, 6])
+                    .style(th::pill_style(th::c().accent_sfu_soft, th::c().accent_sfu)),
+                );
             }
             let main_btn = button(text_row_inner)
-                .padding([8, 10])
+                .padding([7, 9])
                 .width(Length::Fill)
                 .style(th::btn_channel(active))
                 .on_press(Message::SelectChannel(ch.id.clone()));
 
             let mut ch_row_box = row![main_btn].align_y(Alignment::Center).spacing(2);
             if is_admin && hovered {
-                ch_row_box = ch_row_box.push(
-                    button(text("⚙").size(12))
+                ch_row_box = ch_row_box.push(with_tooltip(
+                    button(icon(Icon::Settings, 13.0, th::c().text_secondary))
                         .padding([6, 6])
                         .style(th::btn_secondary(false))
                         .on_press(Message::OpenEditChannel(ch.id.clone())),
-                );
+                    "频道设置",
+                    tooltip::Position::Top,
+                ));
             }
             ch_col = ch_col.push(
                 mouse_area(ch_row_box)
@@ -8896,31 +9247,26 @@ impl RushHushApp {
             })
             .unwrap_or_else(|| "双击左侧语音频道加入".to_string());
 
-        let my_initial: String = user_label.chars().take(1).collect();
+        let my_seed = self
+            .user
+            .as_ref()
+            .map(|u| u.id.as_str())
+            .unwrap_or(user_label);
         let my_avatar = stack![
-            container(
-                text(my_initial.to_uppercase())
-                    .size(12)
-                    .color(th::TEXT_PRIMARY),
-            )
-            .width(30)
-            .height(30)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(th::circle_fill(th::BG_ELEVATED)),
+            deterministic_avatar(my_seed, user_label, 30.0, false, false),
             container(
                 container("")
                     .width(10)
                     .height(10)
                     .style(th::circle_border(
                         if self.muted || self.deafened {
-                            th::STATUS_DANGER
+                            th::c().status_danger
                         } else if self.ws_connected {
-                            th::STATUS_P2P
+                            th::c().status_p2p
                         } else {
-                            th::STATUS_RELAY
+                            th::c().status_relay
                         },
-                        th::BG_INPUT,
+                        th::c().bg_input,
                         2.0,
                     )),
             )
@@ -8930,7 +9276,12 @@ impl RushHushApp {
             .align_y(Alignment::End),
         ];
 
-        let dock = container(
+        let voice_status_card_border = if joined_name.is_some() {
+            iced::Color { a: 0.35, ..tr_color }
+        } else {
+            th::c().border_subtle
+        };
+        let voice_status_card = container(
             column![
                 row![
                     signal_meter(
@@ -8945,38 +9296,55 @@ impl RushHushApp {
                             "未加入语音频道".to_string()
                         })
                         .size(12)
+                        .font(th::UI_FONT_MEDIUM)
                         .color(if joined_name.is_some() {
                             tr_color
                         } else {
-                            th::TEXT_SECONDARY
+                            th::c().text_secondary
                         }),
                         text(dock_status_sub)
-                            .size(11)
+                            .size(10)
                             .font(th::MONO_FONT)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     ]
                     .spacing(2),
                     container("").width(Length::Fill),
-                    button(
-                        container(text("⧉").size(12).color(th::TEXT_SECONDARY))
+                    with_tooltip(
+                        button(
+                            container(icon(
+                                Icon::Layers,
+                                13.0,
+                                if self.overlay_enabled {
+                                    th::c().status_p2p
+                                } else {
+                                    th::c().text_secondary
+                                },
+                            ))
                             .center_x(Length::Fill)
                             .center_y(Length::Fill),
-                    )
-                    .width(26)
-                    .height(26)
-                    .padding(0)
-                    .style(th::btn_dock_icon(self.overlay_enabled, false, false))
-                    .on_press(Message::OverlayEnabledToggled(!self.overlay_enabled)),
-                    button(
-                        container(text("×").size(14))
-                            .center_x(Length::Fill)
-                            .center_y(Length::Fill),
-                    )
-                    .width(26)
-                    .height(26)
-                    .padding(0)
-                    .style(th::btn_hangup)
-                    .on_press_maybe(self.joined_voice_id.as_ref().map(|_| Message::LeaveVoice)),
+                        )
+                        .width(26)
+                        .height(26)
+                        .padding(0)
+                        .style(th::btn_dock_icon(self.overlay_enabled, false, false))
+                        .on_press(Message::OverlayEnabledToggled(!self.overlay_enabled)),
+                        "开关游戏悬浮窗",
+                        tooltip::Position::Top,
+                    ),
+                    with_tooltip(
+                        button(
+                            container(icon(Icon::PhoneOff, 13.0, iced::Color::WHITE))
+                                .center_x(Length::Fill)
+                                .center_y(Length::Fill),
+                        )
+                        .width(26)
+                        .height(26)
+                        .padding(0)
+                        .style(th::btn_hangup)
+                        .on_press_maybe(self.joined_voice_id.as_ref().map(|_| Message::LeaveVoice)),
+                        "退出语音频道",
+                        tooltip::Position::Top,
+                    ),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
@@ -9023,20 +9391,33 @@ impl RushHushApp {
                     dock_row
                 },
                 self.view_dock_room_plugins_strip(),
-                container("")
-                    .width(Length::Fill)
-                    .height(1)
-                    .style(th::panel(th::LINE_DIVIDER)),
+            ]
+            .spacing(8),
+        )
+        .padding(9)
+        .width(Length::Fill)
+        .style(if th::c().dock_card_elevated {
+            th::box_style(th::c().bg_surface, voice_status_card_border, th::c().radius_md)
+        } else {
+            th::box_style(th::c().bg_input, iced::Color::TRANSPARENT, 0.0)
+        });
+
+        let dock = container(
+            column![
+                voice_status_card,
                 row![
                     button(
                         row![
                             my_avatar,
                             column![
-                                text(user_label).size(12).color(th::TEXT_PRIMARY),
+                                text(user_label)
+                                    .size(12)
+                                    .font(th::UI_FONT_MEDIUM)
+                                    .color(th::c().text_primary),
                                 text(sub_state).size(10).color(if self.muted || self.deafened {
-                                    th::STATUS_DANGER
+                                    th::c().status_danger
                                 } else {
-                                    th::TEXT_MUTED
+                                    th::c().text_muted
                                 }),
                             ]
                             .spacing(1),
@@ -9048,64 +9429,114 @@ impl RushHushApp {
                     .style(th::btn_channel(false))
                     .on_press(Message::CenterTabChanged(CenterTab::Settings)),
                     container("").width(Length::Fill),
-                    mouse_area(
-                        button(denoise_wave_icon(noise_on))
-                            .width(26)
-                            .height(26)
-                            .padding(0)
-                            .style(th::btn_dock_icon(
-                                noise_on,
-                                false,
-                                self.active_popover == Some(DockPopover::Denoise),
+                    mouse_area(with_tooltip(
+                        button(
+                            container(icon(
+                                Icon::Sparkles,
+                                14.0,
+                                if noise_on {
+                                    th::c().status_p2p
+                                } else {
+                                    th::c().text_muted
+                                },
                             ))
-                            .on_press(Message::ToggleDenoise),
-                    )
+                            .center_x(Length::Fill)
+                            .center_y(Length::Fill),
+                        )
+                        .width(28)
+                        .height(28)
+                        .padding(0)
+                        .style(th::btn_dock_icon(
+                            noise_on,
+                            false,
+                            self.active_popover == Some(DockPopover::Denoise),
+                        ))
+                        .on_press(Message::ToggleDenoise),
+                        "AI 降噪设置",
+                        tooltip::Position::Top,
+                    ))
                     .on_enter(Message::DockTriggerEnter(DockPopover::Denoise))
                     .on_exit(Message::DockTriggerExit(DockPopover::Denoise)),
-                    mouse_area(
-                        button(mic_glyph_icon(!self.muted, self.muted))
-                            .width(26)
-                            .height(26)
-                            .padding(0)
-                            .style(th::btn_dock_icon(
-                                !self.muted,
-                                self.muted,
-                                self.active_popover == Some(DockPopover::Input),
+                    mouse_area(with_tooltip(
+                        button(
+                            container(icon(
+                                if self.muted {
+                                    Icon::MicOff
+                                } else {
+                                    Icon::Mic
+                                },
+                                14.0,
+                                if self.muted {
+                                    th::c().status_danger
+                                } else {
+                                    th::c().status_p2p
+                                },
                             ))
-                            .on_press(Message::ToggleMute),
-                    )
+                            .center_x(Length::Fill)
+                            .center_y(Length::Fill),
+                        )
+                        .width(28)
+                        .height(28)
+                        .padding(0)
+                        .style(th::btn_dock_icon(
+                            !self.muted,
+                            self.muted,
+                            self.active_popover == Some(DockPopover::Input),
+                        ))
+                        .on_press(Message::ToggleMute),
+                        if self.muted { "取消静音" } else { "麦克风静音" },
+                        tooltip::Position::Top,
+                    ))
                     .on_enter(Message::DockTriggerEnter(DockPopover::Input))
                     .on_exit(Message::DockTriggerExit(DockPopover::Input)),
-                    mouse_area(
-                        button(speaker_glyph_icon(self.deafened))
-                            .width(26)
-                            .height(26)
-                            .padding(0)
-                            .style(th::btn_dock_icon(
-                                false,
-                                self.deafened,
-                                self.active_popover == Some(DockPopover::Output),
+                    mouse_area(with_tooltip(
+                        button(
+                            container(icon(
+                                if self.deafened {
+                                    Icon::HeadphoneOff
+                                } else {
+                                    Icon::Headphones
+                                },
+                                14.0,
+                                if self.deafened {
+                                    th::c().status_danger
+                                } else {
+                                    th::c().text_secondary
+                                },
                             ))
-                            .on_press(Message::ToggleDeafen),
-                    )
+                            .center_x(Length::Fill)
+                            .center_y(Length::Fill),
+                        )
+                        .width(28)
+                        .height(28)
+                        .padding(0)
+                        .style(th::btn_dock_icon(
+                            false,
+                            self.deafened,
+                            self.active_popover == Some(DockPopover::Output),
+                        ))
+                        .on_press(Message::ToggleDeafen),
+                        if self.deafened { "开启扬声器" } else { "关闭扬声器" },
+                        tooltip::Position::Top,
+                    ))
                     .on_enter(Message::DockTriggerEnter(DockPopover::Output))
                     .on_exit(Message::DockTriggerExit(DockPopover::Output)),
                 ]
-                .spacing(6)
+                .spacing(4)
                 .align_y(Alignment::Center),
             ]
             .spacing(8),
         )
-        .padding(10)
+        .padding(8)
         .width(Length::Fill)
-        .style(th::panel(th::BG_INPUT));
+        .style(th::panel(th::c().bg_input));
 
         let sidebar = container(
             column![
                 container(
                     row![
                         column![
-                            text(srv_name).size(14).color(th::TEXT_PRIMARY),
+                            text(srv_name).size(14).color(th::c().text_primary),
                             text(if self.ws_connected {
                                 "信令已连接"
                             } else {
@@ -9113,23 +9544,27 @@ impl RushHushApp {
                             })
                             .size(11)
                             .color(if self.ws_connected {
-                                th::STATUS_P2P
+                                th::c().status_p2p
                             } else {
-                                th::STATUS_RELAY
+                                th::c().status_relay
                             }),
                         ]
                         .spacing(2),
                         container("").width(Length::Fill),
-                        button(
-                            container(text("⚙").size(13).color(th::TEXT_SECONDARY))
-                                .center_x(Length::Fill)
-                                .center_y(Length::Fill),
-                        )
-                        .width(26)
-                        .height(26)
-                        .padding(0)
-                        .style(th::btn_channel(self.center_tab == CenterTab::Settings))
-                        .on_press(Message::CenterTabChanged(CenterTab::Settings)),
+                        with_tooltip(
+                            button(
+                                container(icon(Icon::Settings, 14.0, th::c().text_secondary))
+                                    .center_x(Length::Fill)
+                                    .center_y(Length::Fill),
+                            )
+                            .width(28)
+                            .height(28)
+                            .padding(0)
+                            .style(th::btn_channel(self.center_tab == CenterTab::Settings))
+                            .on_press(Message::CenterTabChanged(CenterTab::Settings)),
+                            "客户端设置",
+                            tooltip::Position::Bottom,
+                        ),
                     ]
                     .align_y(Alignment::Center),
                 )
@@ -9138,50 +9573,97 @@ impl RushHushApp {
                 container("")
                     .width(Length::Fill)
                     .height(1)
-                    .style(th::panel(th::LINE_DIVIDER)),
-                scrollable(container(ch_col).padding(10))
-                    .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
-                    .style(th::dark_scrollable)
-                    .height(Length::Fill),
+                    .style(th::panel(th::c().line_divider)),
+                slim_scrollable(container(ch_col).padding(10)).height(Length::Fill),
                 container("")
                     .width(Length::Fill)
                     .height(1)
-                    .style(th::panel(th::LINE_DIVIDER)),
+                    .style(th::panel(th::c().line_divider)),
                 dock,
             ]
             .height(Length::Fill),
         )
         .width(248)
         .height(Length::Fill)
-        .style(th::panel_top_left_rounded(th::BG_SIDEBAR, 8.0));
+        .style(th::panel_top_left_rounded(
+            th::c().bg_sidebar,
+            if th::c().floating_island {
+                th::c().radius_island
+            } else {
+                0.0
+            },
+        ));
 
-        let center = self.view_center();
-        let inspector = self.view_inspector();
-
-        let base = row![rail, sidebar, center, inspector]
+        let raw_center = self.view_center();
+        let center: Element<'_, Message> = if th::c().floating_island {
+            container(
+                container(raw_center)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .clip(true)
+                    .style(|_| iced::widget::container::Style {
+                        background: Some(iced::Background::Color(th::c().bg_main)),
+                        border: iced::Border {
+                            color: th::c().border_subtle,
+                            width: 1.0,
+                            radius: th::c().radius_island.into(),
+                        },
+                        shadow: th::c().subtle_shadow(),
+                        ..Default::default()
+                    }),
+            )
             .width(Length::Fill)
-            .height(Length::Fill);
+            .height(Length::Fill)
+            .padding(th::c().island_gap)
+            .style(th::panel(th::c().bg_rail))
+            .into()
+        } else {
+            raw_center
+        };
+
+        let base = if self.inspector_open {
+            row![rail, sidebar, center, self.view_inspector()]
+                .width(Length::Fill)
+                .height(Length::Fill)
+        } else {
+            row![rail, sidebar, center]
+                .width(Length::Fill)
+                .height(Length::Fill)
+        };
 
         let mut root: Element<'_, Message> = if let Some(pop_kind) = self.active_popover {
             let pop_card: Element<'_, Message> = match pop_kind {
                 DockPopover::Denoise => {
                     let mut col = column![
                         row![
-                            text("AI 降噪").size(13).color(th::TEXT_PRIMARY),
+                            text("AI 降噪")
+                                .size(13)
+                                .font(th::UI_FONT_SEMIBOLD)
+                                .color(th::c().text_primary),
                             container("").width(Length::Fill),
-                            checkbox(noise_on).on_toggle(|_| Message::ToggleDenoise),
+                            toggle_switch(noise_on, Message::ToggleDenoise),
                         ]
                         .align_y(Alignment::Center),
                         text("消除键盘与环境底噪，仅保留清晰人声")
                             .size(10)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
+                        canvas_widgets::view_audio_meter(
+                            &self.rms_history.iter().copied().collect::<Vec<_>>(),
+                            self.native_metrics.rms_level,
+                            self.native_metrics.vad_prob,
+                            self.gate_enabled,
+                            self.vad_threshold,
+                            self.native_metrics.gate_open,
+                            self.native_metrics.active,
+                            true,
+                        ),
                         container("")
                             .width(Length::Fill)
                             .height(1)
-                            .style(th::panel(th::BORDER_SUBTLE)),
-                        text("降噪引擎").size(11).color(th::TEXT_MUTED),
+                            .style(th::panel(th::c().border_subtle)),
+                        text("降噪引擎").size(11).color(th::c().text_muted),
                     ]
-                    .spacing(5);
+                    .spacing(6);
 
                     for opt in [UiNoiseOption::Rnnoise, UiNoiseOption::DeepFilterNet] {
                         let active = self.noise_mode == opt;
@@ -9197,9 +9679,9 @@ impl RushHushApp {
                                     text(label).size(12),
                                     container("").width(Length::Fill),
                                     text(mark).size(11).color(if active {
-                                        th::STATUS_P2P
+                                        th::c().status_p2p
                                     } else {
-                                        th::TEXT_MUTED
+                                        th::c().text_muted
                                     }),
                                 ]
                                 .align_y(Alignment::Center),
@@ -9216,21 +9698,27 @@ impl RushHushApp {
                             container("")
                                 .width(Length::Fill)
                                 .height(1)
-                                .style(th::panel(th::BORDER_SUBTLE)),
+                                .style(th::panel(th::c().border_subtle)),
                         )
                         .push(
                             row![
-                                text("低切高通 (80Hz)").size(12).color(th::TEXT_SECONDARY),
+                                text("低切高通 (80Hz)").size(12).color(th::c().text_secondary),
                                 container("").width(Length::Fill),
-                                checkbox(self.high_pass_on).on_toggle(Message::HighPassToggled),
+                                toggle_switch(
+                                    self.high_pass_on,
+                                    Message::HighPassToggled(!self.high_pass_on),
+                                ),
                             ]
                             .align_y(Alignment::Center),
                         )
                         .push(
                             row![
-                                text("噪声门 (防漏麦)").size(12).color(th::TEXT_SECONDARY),
+                                text("噪声门 (防漏麦)").size(12).color(th::c().text_secondary),
                                 container("").width(Length::Fill),
-                                checkbox(self.gate_enabled).on_toggle(Message::GateToggled),
+                                toggle_switch(
+                                    self.gate_enabled,
+                                    Message::GateToggled(!self.gate_enabled),
+                                ),
                             ]
                             .align_y(Alignment::Center),
                         )
@@ -9253,14 +9741,14 @@ impl RushHushApp {
                         container(
                             text("麦克风已禁用（单击恢复）")
                                 .size(11)
-                                .color(th::STATUS_DANGER),
+                                .color(th::c().status_danger),
                         )
                         .padding([7, 11])
-                        .style(th::box_style(th::BG_POPOVER, th::STATUS_DANGER, 6.0))
+                        .style(th::box_style(th::c().bg_popover, th::c().status_danger, 6.0))
                         .into()
                     } else {
                         let mut col =
-                            column![text("输入设备").size(11).color(th::TEXT_MUTED)].spacing(3);
+                            column![text("输入设备").size(11).color(th::c().text_muted)].spacing(3);
                         for dev in self.input_devices.iter().take(5) {
                             let active = self.selected_input.id == dev.id;
                             let mark = if active { "●" } else { "○" };
@@ -9270,9 +9758,9 @@ impl RushHushApp {
                                         text(&dev.label).size(12),
                                         container("").width(Length::Fill),
                                         text(mark).size(11).color(if active {
-                                            th::STATUS_P2P
+                                            th::c().status_p2p
                                         } else {
-                                            th::TEXT_MUTED
+                                            th::c().text_muted
                                         }),
                                     ]
                                     .align_y(Alignment::Center),
@@ -9288,12 +9776,12 @@ impl RushHushApp {
                                 container("")
                                     .width(Length::Fill)
                                     .height(1)
-                                    .style(th::panel(th::BORDER_SUBTLE)),
+                                    .style(th::panel(th::c().border_subtle)),
                             )
                             .push(
                                 text("发送音质（多码率共存）")
                                     .size(11)
-                                    .color(th::TEXT_MUTED),
+                                    .color(th::c().text_muted),
                             )
                             .push({
                                 let mut tier_row = row![].spacing(4);
@@ -9309,8 +9797,8 @@ impl RushHushApp {
                                         .padding([4, 2])
                                         .style(th::btn_card_select(
                                             active,
-                                            th::STATUS_P2P,
-                                            th::STATUS_P2P_SOFT,
+                                            th::c().status_p2p,
+                                            th::c().status_p2p_soft,
                                         ))
                                         .on_press(Message::SendBitratePrefChanged(pref)),
                                     );
@@ -9321,7 +9809,7 @@ impl RushHushApp {
                                 row![
                                     text("弱网自动降码率")
                                         .size(12)
-                                        .color(th::TEXT_SECONDARY),
+                                        .color(th::c().text_secondary),
                                     container("").width(Length::Fill),
                                     checkbox(self.adaptive_bitrate)
                                         .on_toggle(Message::AdaptiveBitrateToggled),
@@ -9332,7 +9820,7 @@ impl RushHushApp {
                                 row![
                                     text(format!("按键说话 ({})", self.ptt_key))
                                         .size(12)
-                                        .color(th::TEXT_SECONDARY),
+                                        .color(th::c().text_secondary),
                                     container("").width(Length::Fill),
                                     checkbox(self.ptt_enabled).on_toggle(Message::PttToggled),
                                 ]
@@ -9342,7 +9830,7 @@ impl RushHushApp {
                                 row![
                                     text(format!("输入音量  {}%", self.input_volume.round() as u32))
                                         .size(12)
-                                        .color(th::TEXT_SECONDARY),
+                                        .color(th::c().text_secondary),
                                     container("").width(Length::Fill),
                                     button(text("静音").size(10))
                                         .padding([2, 6])
@@ -9359,7 +9847,7 @@ impl RushHushApp {
                             .push(
                                 text("0–150%，超过 100% 可能增大底噪")
                                     .size(10)
-                                    .color(th::TEXT_MUTED),
+                                    .color(th::c().text_muted),
                             )
                             .push(
                                 button(text("更多声音设置 ›").size(11))
@@ -9380,14 +9868,14 @@ impl RushHushApp {
                         container(
                             text("扬声器已禁用（单击恢复）")
                                 .size(11)
-                                .color(th::STATUS_DANGER),
+                                .color(th::c().status_danger),
                         )
                         .padding([7, 11])
-                        .style(th::box_style(th::BG_POPOVER, th::STATUS_DANGER, 6.0))
+                        .style(th::box_style(th::c().bg_popover, th::c().status_danger, 6.0))
                         .into()
                     } else {
                         let mut col =
-                            column![text("输出设备").size(11).color(th::TEXT_MUTED)].spacing(3);
+                            column![text("输出设备").size(11).color(th::c().text_muted)].spacing(3);
                         for dev in self.output_devices.iter().take(5) {
                             let active = self.selected_output.id == dev.id;
                             let mark = if active { "●" } else { "○" };
@@ -9397,9 +9885,9 @@ impl RushHushApp {
                                         text(&dev.label).size(12),
                                         container("").width(Length::Fill),
                                         text(mark).size(11).color(if active {
-                                            th::STATUS_P2P
+                                            th::c().status_p2p
                                         } else {
-                                            th::TEXT_MUTED
+                                            th::c().text_muted
                                         }),
                                     ]
                                     .align_y(Alignment::Center),
@@ -9415,13 +9903,13 @@ impl RushHushApp {
                                 container("")
                                     .width(Length::Fill)
                                     .height(1)
-                                    .style(th::panel(th::BORDER_SUBTLE)),
+                                    .style(th::panel(th::c().border_subtle)),
                             )
                             .push(
                                 row![
                                     text(format!("输出音量  {}%", self.output_volume.round() as u32))
                                         .size(12)
-                                        .color(th::TEXT_SECONDARY),
+                                        .color(th::c().text_secondary),
                                     container("").width(Length::Fill),
                                     button(text("静音").size(10))
                                         .padding([2, 6])
@@ -9438,7 +9926,7 @@ impl RushHushApp {
                             .push(
                                 text("单击「输出」按钮切换禁用扬声器")
                                     .size(10)
-                                    .color(th::TEXT_MUTED),
+                                    .color(th::c().text_muted),
                             );
                         container(col)
                             .width(236)
@@ -9486,7 +9974,7 @@ impl RushHushApp {
                     column![
                         text(format!("频道操作 · {}", ch.name))
                             .size(10)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                         button(text("编辑频道").size(12))
                             .width(Length::Fill)
                             .padding([6, 10])
@@ -9500,8 +9988,8 @@ impl RushHushApp {
                         container("")
                             .width(Length::Fill)
                             .height(1)
-                            .style(th::panel(th::LINE_DIVIDER)),
-                        button(text("删除频道").size(12).color(th::STATUS_DANGER))
+                            .style(th::panel(th::c().line_divider)),
+                        button(text("删除频道").size(12).color(th::c().status_danger))
                             .width(Length::Fill)
                             .padding([6, 10])
                             .style(th::btn_pop_row(false))
@@ -9591,7 +10079,7 @@ impl RushHushApp {
 
         let mut col = column![
             row![
-                text(&st.display_name).size(13).color(th::TEXT_PRIMARY),
+                text(&st.display_name).size(13).color(th::c().text_primary),
                 container("").width(Length::Fill),
                 text(if st.role.is_empty() {
                     "USER".to_string()
@@ -9599,7 +10087,7 @@ impl RushHushApp {
                     st.role.to_uppercase()
                 })
                 .size(9)
-                .color(th::TEXT_MUTED),
+                .color(th::c().text_muted),
             ]
             .align_y(Alignment::Center),
         ]
@@ -9611,7 +10099,7 @@ impl RushHushApp {
                     container("")
                         .width(Length::Fill)
                         .height(1)
-                        .style(th::panel(th::LINE_DIVIDER)),
+                        .style(th::panel(th::c().line_divider)),
                 )
                 .push(
                     button(text("@TA（插入聊天框）").size(12))
@@ -9629,7 +10117,7 @@ impl RushHushApp {
                     container("")
                         .width(Length::Fill)
                         .height(1)
-                        .style(th::panel(th::LINE_DIVIDER)),
+                        .style(th::panel(th::c().line_divider)),
                 )
                 .push(
                     container(
@@ -9643,9 +10131,9 @@ impl RushHushApp {
                                     })
                                     .size(11)
                                     .color(if is_local_muted {
-                                        th::STATUS_DANGER
+                                        th::c().status_danger
                                     } else {
-                                        th::TEXT_PRIMARY
+                                        th::c().text_primary
                                     }),
                                 )
                                 .padding(0)
@@ -9656,9 +10144,9 @@ impl RushHushApp {
                                     .size(11)
                                     .font(th::MONO_FONT)
                                     .color(if is_local_muted {
-                                        th::STATUS_DANGER
+                                        th::c().status_danger
                                     } else {
-                                        th::STATUS_P2P
+                                        th::c().status_p2p
                                     }),
                             ]
                             .align_y(Alignment::Center),
@@ -9667,12 +10155,12 @@ impl RushHushApp {
                             }),
                             text("0–150%，点击文字快速静音/恢复")
                                 .size(9)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                         ]
                         .spacing(5),
                     )
                     .padding([8, 10])
-                    .style(th::panel(th::BG_RECESSED)),
+                    .style(th::panel(th::c().bg_recessed)),
                 );
         }
 
@@ -9687,7 +10175,7 @@ impl RushHushApp {
                         container("")
                             .width(Length::Fill)
                             .height(1)
-                            .style(th::panel(th::LINE_DIVIDER)),
+                            .style(th::panel(th::c().line_divider)),
                     )
                     .push(
                         button(
@@ -9699,7 +10187,7 @@ impl RushHushApp {
                                 })
                                 .size(12),
                                 container("").width(Length::Fill),
-                                text("MOD+").size(9).color(th::TEXT_MUTED),
+                                text("MOD+").size(9).color(th::c().text_muted),
                             ]
                             .align_y(Alignment::Center),
                         )
@@ -9735,7 +10223,7 @@ impl RushHushApp {
                         row![
                             text("移出频道").size(12),
                             container("").width(Length::Fill),
-                            text("MOD+").size(9).color(th::TEXT_MUTED),
+                            text("MOD+").size(9).color(th::c().text_muted),
                         ]
                         .align_y(Alignment::Center),
                     )
@@ -9753,7 +10241,7 @@ impl RushHushApp {
                     container("")
                         .width(Length::Fill)
                         .height(1)
-                        .style(th::panel(th::LINE_DIVIDER)),
+                        .style(th::panel(th::c().line_divider)),
                 )
                 .push(
                     button(
@@ -9774,7 +10262,7 @@ impl RushHushApp {
                         row![
                             text("修改成员昵称").size(12),
                             container("").width(Length::Fill),
-                            text("ADMIN").size(9).color(th::ACCENT_SFU),
+                            text("ADMIN").size(9).color(th::c().accent_sfu),
                         ]
                         .align_y(Alignment::Center),
                     )
@@ -9791,9 +10279,9 @@ impl RushHushApp {
                 col = col.push(
                     button(
                         row![
-                            text("封禁并移出").size(12).color(th::STATUS_DANGER),
+                            text("封禁并移出").size(12).color(th::c().status_danger),
                             container("").width(Length::Fill),
-                            text("ADMIN").size(9).color(th::STATUS_DANGER),
+                            text("ADMIN").size(9).color(th::c().status_danger),
                         ]
                         .align_y(Alignment::Center),
                     )
@@ -9808,7 +10296,7 @@ impl RushHushApp {
                         column![
                             text(format!("确定封禁「{}」？", st.display_name))
                                 .size(11)
-                                .color(th::STATUS_DANGER),
+                                .color(th::c().status_danger),
                             row![
                                 button(text("取消").size(10))
                                     .width(Length::Fill)
@@ -9826,7 +10314,7 @@ impl RushHushApp {
                         .spacing(6),
                     )
                     .padding(8)
-                    .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+                    .style(th::box_style(th::c().status_danger_soft, th::c().status_danger, 6.0)),
                 );
             }
         }
@@ -9836,7 +10324,7 @@ impl RushHushApp {
         let mut panel_row = row![menu_card].spacing(8).align_y(Alignment::Start);
         if st.submenu == MemberCtxSubmenu::Move {
             if let Some(ch_id) = &st.channel_id {
-                let mut sub = column![text("选择目标语音频道").size(10).color(th::TEXT_MUTED)].spacing(3);
+                let mut sub = column![text("选择目标语音频道").size(10).color(th::c().text_muted)].spacing(3);
                 for ch in self.channels.iter().filter(|c| c.kind == "voice" && c.id != *ch_id) {
                     sub = sub.push(
                         button(text(format!("🔊 {}", ch.name)).size(12))
@@ -9858,7 +10346,7 @@ impl RushHushApp {
                 );
             }
         } else if st.submenu == MemberCtxSubmenu::Role {
-            let mut sub = column![text("切换成员权限").size(10).color(th::TEXT_MUTED)].spacing(3);
+            let mut sub = column![text("切换成员权限").size(10).color(th::c().text_muted)].spacing(3);
             for (r, label) in [
                 ("admin", "admin · 管理员"),
                 ("moderator", "moderator · 版主"),
@@ -9872,7 +10360,7 @@ impl RushHushApp {
                             container("").width(Length::Fill),
                             text(if active { "●" } else { "○" })
                                 .size(11)
-                                .color(if active { th::STATUS_P2P } else { th::TEXT_MUTED }),
+                                .color(if active { th::c().status_p2p } else { th::c().text_muted }),
                         ]
                         .align_y(Alignment::Center),
                     )
@@ -10060,7 +10548,7 @@ impl RushHushApp {
                 .max_width(220.0)
                 .max_height(220.0)
                 .padding(2)
-                .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 6.0));
+                .style(th::box_style(th::c().bg_input, th::c().border_subtle, 6.0));
                 mouse_area(thumb)
                     .on_press(Message::OpenImagePreview(att.clone()))
                     .into()
@@ -10074,16 +10562,16 @@ impl RushHushApp {
                     column![
                         text(truncate_label(&att.filename, 28))
                             .size(12)
-                            .color(th::TEXT_PRIMARY),
+                            .color(th::c().text_primary),
                         text(format!("{size_label} · {hint}"))
                             .size(10)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     ]
                     .spacing(3),
                 )
                 .padding([10, 12])
                 .max_width(220.0)
-                .style(th::box_style(th::BG_SURFACE, th::BORDER_SUBTLE, 6.0));
+                .style(th::box_style(th::c().bg_surface, th::c().border_subtle, 6.0));
                 mouse_area(card)
                     .on_press(Message::OpenImagePreview(att.clone()))
                     .into()
@@ -10094,8 +10582,8 @@ impl RushHushApp {
                     column![
                         text(truncate_label(&att.filename, 32))
                             .size(12)
-                            .color(th::TEXT_PRIMARY),
-                        text(size_label).size(10).color(th::TEXT_MUTED),
+                            .color(th::c().text_primary),
+                        text(size_label).size(10).color(th::c().text_muted),
                     ]
                     .spacing(2),
                     container("").width(Length::Fill),
@@ -10109,7 +10597,7 @@ impl RushHushApp {
             )
             .width(300)
             .padding([8, 12])
-            .style(th::box_style(th::BG_SURFACE, th::BORDER_SUBTLE, 6.0))
+            .style(th::box_style(th::c().bg_surface, th::c().border_subtle, 6.0))
             .into()
         }
     }
@@ -10124,10 +10612,10 @@ impl RushHushApp {
             column![
                 text(truncate_label(&preview.attachment.filename, 48))
                     .size(14)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                 text(api_client::format_file_size(preview.attachment.size))
                     .size(11)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             ]
             .spacing(2),
             container("").width(Length::Fill),
@@ -10154,12 +10642,12 @@ impl RushHushApp {
             container(
                 text(format!("加载原图失败：{err}"))
                     .size(13)
-                    .color(th::STATUS_DANGER),
+                    .color(th::c().status_danger),
             )
             .padding([36, 48])
             .into()
         } else {
-            container(text("正在加载原图...").size(13).color(th::TEXT_MUTED))
+            container(text("正在加载原图...").size(13).color(th::c().text_muted))
                 .padding([36, 48])
                 .into()
         };
@@ -10168,7 +10656,7 @@ impl RushHushApp {
             container(column![header, body].spacing(12).align_x(Alignment::Center))
                 .padding(16)
                 .max_width(max_w + 32.0)
-                .style(th::box_style(th::BG_SIDEBAR, th::BORDER_STRONG, 10.0)),
+                .style(th::box_style(th::c().bg_sidebar, th::c().border_strong, 10.0)),
         )
         .on_press(Message::Noop);
 
@@ -10199,11 +10687,11 @@ impl RushHushApp {
             .unwrap_or(target_uid);
         let mut col = column![
             column![
-                text("修改成员昵称").size(15).color(th::TEXT_PRIMARY),
+                text("修改成员昵称").size(15).color(th::c().text_primary),
                 text(format!("@{target_username}"))
                     .size(11)
                     .font(th::MONO_FONT)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             ]
             .spacing(2),
             text_input("新显示名称（1–48 字符）", input_val)
@@ -10213,11 +10701,11 @@ impl RushHushApp {
                 .style(th::input_style),
             text("保存后将通过 WebSocket 实时同步刷新。")
                 .size(11)
-                .color(th::TEXT_MUTED),
+                .color(th::c().text_muted),
         ]
         .spacing(12);
         if let Some(err) = &self.edit_nick_error {
-            col = col.push(text(err).size(12).color(th::STATUS_DANGER));
+            col = col.push(text(err).size(12).color(th::c().status_danger));
         }
         col = col.push(
             row![
@@ -10237,7 +10725,7 @@ impl RushHushApp {
             container(col)
                 .width(360)
                 .padding(20)
-                .style(th::box_style(th::BG_SIDEBAR, th::BORDER_STRONG, 10.0)),
+                .style(th::box_style(th::c().bg_sidebar, th::c().border_strong, 10.0)),
         )
         .on_press(Message::Noop);
         mouse_area(
@@ -10258,22 +10746,22 @@ impl RushHushApp {
             row![
                 column![
                     text("🔊 语音频道").size(13).color(if is_voice {
-                        th::TEXT_PRIMARY
+                        th::c().text_primary
                     } else {
-                        th::TEXT_SECONDARY
+                        th::c().text_secondary
                     }),
                     text("支持 Server SFU 与 EasyTier P2P 双模")
                         .size(10)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                 ]
                 .spacing(2),
                 container("").width(Length::Fill),
                 text(if is_voice { "●" } else { "○" })
                     .size(12)
                     .color(if is_voice {
-                        th::STATUS_P2P
+                        th::c().status_p2p
                     } else {
-                        th::TEXT_MUTED
+                        th::c().text_muted
                     }),
             ]
             .align_y(Alignment::Center),
@@ -10282,8 +10770,8 @@ impl RushHushApp {
         .padding([10, 12])
         .style(th::btn_card_select(
             is_voice,
-            th::STATUS_P2P,
-            th::STATUS_P2P_SOFT,
+            th::c().status_p2p,
+            th::c().status_p2p_soft,
         ))
         .on_press(Message::CreateChKindChanged("voice".to_string()));
 
@@ -10291,22 +10779,22 @@ impl RushHushApp {
             row![
                 column![
                     text("# 文字频道").size(13).color(if !is_voice {
-                        th::TEXT_PRIMARY
+                        th::c().text_primary
                     } else {
-                        th::TEXT_SECONDARY
+                        th::c().text_secondary
                     }),
                     text("Markdown 聊天、附件上传与精华置顶")
                         .size(10)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                 ]
                 .spacing(2),
                 container("").width(Length::Fill),
                 text(if !is_voice { "●" } else { "○" })
                     .size(12)
                     .color(if !is_voice {
-                        th::STATUS_P2P
+                        th::c().status_p2p
                     } else {
-                        th::TEXT_MUTED
+                        th::c().text_muted
                     }),
             ]
             .align_y(Alignment::Center),
@@ -10315,14 +10803,14 @@ impl RushHushApp {
         .padding([10, 12])
         .style(th::btn_card_select(
             !is_voice,
-            th::STATUS_P2P,
-            th::STATUS_P2P_SOFT,
+            th::c().status_p2p,
+            th::c().status_p2p_soft,
         ))
         .on_press(Message::CreateChKindChanged("text".to_string()));
 
         let mut form = column![
             row![
-                text("创建频道").size(16).color(th::TEXT_PRIMARY),
+                text("创建频道").size(16).color(th::c().text_primary),
                 container("").width(Length::Fill),
                 button(text("×").size(16))
                     .padding([2, 8])
@@ -10330,10 +10818,10 @@ impl RushHushApp {
                     .on_press(Message::CloseCreateChannel),
             ]
             .align_y(Alignment::Center),
-            text("频道类型").size(11).color(th::TEXT_MUTED),
+            text("频道类型").size(11).color(th::c().text_muted),
             voice_card,
             text_card,
-            text("频道名称（1–64 字符）").size(11).color(th::TEXT_MUTED),
+            text("频道名称（1–64 字符）").size(11).color(th::c().text_muted),
             text_input("例如：周末五排房", &self.create_ch_name)
                 .on_input(Message::CreateChNameChanged)
                 .on_submit(Message::SubmitCreateChannel)
@@ -10351,8 +10839,8 @@ impl RushHushApp {
                             .padding([6, 8])
                             .style(th::btn_card_select(
                                 self.create_ch_mode == "auto",
-                                th::STATUS_P2P,
-                                th::STATUS_P2P_SOFT
+                                th::c().status_p2p,
+                                th::c().status_p2p_soft
                             ))
                             .on_press(Message::CreateChModeChanged("auto".to_string())),
                         button(text("server SFU").size(11))
@@ -10360,8 +10848,8 @@ impl RushHushApp {
                             .padding([6, 8])
                             .style(th::btn_card_select(
                                 self.create_ch_mode == "server",
-                                th::ACCENT_SFU,
-                                th::ACCENT_SFU_SOFT
+                                th::c().accent_sfu,
+                                th::c().accent_sfu_soft
                             ))
                             .on_press(Message::CreateChModeChanged("server".to_string())),
                         button(text("p2p 直连").size(11))
@@ -10369,8 +10857,8 @@ impl RushHushApp {
                             .padding([6, 8])
                             .style(th::btn_card_select(
                                 self.create_ch_mode == "p2p",
-                                th::STATUS_P2P,
-                                th::STATUS_P2P_SOFT
+                                th::c().status_p2p,
+                                th::c().status_p2p_soft
                             ))
                             .on_press(Message::CreateChModeChanged("p2p".to_string())),
                     ]
@@ -10384,8 +10872,8 @@ impl RushHushApp {
                                 .padding([6, 8])
                                 .style(th::btn_card_select(
                                     self.create_ch_audio == "low",
-                                    th::STATUS_P2P,
-                                    th::STATUS_P2P_SOFT
+                                    th::c().status_p2p,
+                                    th::c().status_p2p_soft
                                 ))
                                 .on_press(Message::CreateChAudioChanged("low".to_string())),
                             button(text("标准 64k").size(11))
@@ -10393,8 +10881,8 @@ impl RushHushApp {
                                 .padding([6, 8])
                                 .style(th::btn_card_select(
                                     self.create_ch_audio == "voice",
-                                    th::STATUS_P2P,
-                                    th::STATUS_P2P_SOFT
+                                    th::c().status_p2p,
+                                    th::c().status_p2p_soft
                                 ))
                                 .on_press(Message::CreateChAudioChanged("voice".to_string())),
                         ]
@@ -10405,8 +10893,8 @@ impl RushHushApp {
                                 .padding([6, 8])
                                 .style(th::btn_card_select(
                                     self.create_ch_audio == "high",
-                                    th::ACCENT_SFU,
-                                    th::ACCENT_SFU_SOFT
+                                    th::c().accent_sfu,
+                                    th::c().accent_sfu_soft
                                 ))
                                 .on_press(Message::CreateChAudioChanged("high".to_string())),
                             button(text("音乐 128k").size(11))
@@ -10414,8 +10902,8 @@ impl RushHushApp {
                                 .padding([6, 8])
                                 .style(th::btn_card_select(
                                     self.create_ch_audio == "music",
-                                    th::ACCENT_SFU,
-                                    th::ACCENT_SFU_SOFT
+                                    th::c().accent_sfu,
+                                    th::c().accent_sfu_soft
                                 ))
                                 .on_press(Message::CreateChAudioChanged("music".to_string())),
                         ]
@@ -10433,7 +10921,7 @@ impl RushHushApp {
                         })
                         .size(11)
                         .font(th::MONO_FONT)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                         container("").width(Length::Fill),
                         text(if p2p_disabled {
                             format!("P2P 上限: {} 人 (已禁用)", self.create_ch_p2p_max)
@@ -10443,9 +10931,9 @@ impl RushHushApp {
                         .size(11)
                         .font(th::MONO_FONT)
                         .color(if p2p_disabled {
-                            th::TEXT_DISABLED
+                            th::c().text_disabled
                         } else {
-                            th::ACCENT_SFU
+                            th::c().accent_sfu
                         }),
                     ]
                     .align_y(Alignment::Center)
@@ -10497,7 +10985,7 @@ impl RushHushApp {
         }
 
         if let Some(err) = &self.create_ch_error {
-            form = form.push(text(err).size(12).color(th::STATUS_DANGER));
+            form = form.push(text(err).size(12).color(th::c().status_danger));
         }
 
         form = form.push(
@@ -10527,7 +11015,7 @@ impl RushHushApp {
             container(form)
                 .width(416)
                 .padding(24)
-                .style(th::box_style(th::BG_SIDEBAR, th::BORDER_SUBTLE, 12.0)),
+                .style(th::box_style(th::c().bg_sidebar, th::c().border_subtle, 12.0)),
         )
         .on_press(Message::Noop);
 
@@ -10574,8 +11062,8 @@ impl RushHushApp {
         let mut nav = column![
             text(if is_voice { "语音频道" } else { "文字频道" })
                 .size(11)
-                .color(th::TEXT_MUTED),
-            text(&ch.name).size(15).color(th::TEXT_PRIMARY),
+                .color(th::c().text_muted),
+            text(&ch.name).size(15).color(th::c().text_primary),
             container("").height(8),
             button(text("频道概况").size(13))
                 .width(Length::Fill)
@@ -10605,7 +11093,7 @@ impl RushHushApp {
             container("")
                 .width(Length::Fill)
                 .height(1)
-                .style(th::panel(th::LINE_DIVIDER)),
+                .style(th::panel(th::c().line_divider)),
         );
 
         if !self.edit_ch_confirm_delete {
@@ -10629,7 +11117,7 @@ impl RushHushApp {
                     column![
                         text(format!("确定删除「{}」？房内成员将自动断开。", ch.name))
                             .size(11)
-                            .color(th::STATUS_DANGER),
+                            .color(th::c().status_danger),
                         row![
                             button(text("取消").size(11))
                                 .width(Length::Fill)
@@ -10647,27 +11135,27 @@ impl RushHushApp {
                     .spacing(8),
                 )
                 .padding(10)
-                .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 8.0)),
+                .style(th::box_style(th::c().status_danger_soft, th::c().status_danger, 8.0)),
             );
         }
 
         nav = nav.push(container("").height(Length::Fill)).push(
             container(
                 column![
-                    text("实时同步提示").size(11).color(th::TEXT_SECONDARY),
+                    text("实时同步提示").size(11).color(th::c().text_secondary),
                     text(if is_voice {
                         "切换传输模式将重新评估全房链路并下发 transport.switch；密码变更仅影响新加入成员。"
                     } else {
                         "频道名称与排序将实时同步至所有在线客户端。"
                     })
                     .size(10)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
                 ]
                 .spacing(4),
             )
             .width(Length::Fill)
             .padding(10)
-            .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 8.0)),
+            .style(th::box_style(th::c().bg_recessed, th::c().border_subtle, 8.0)),
         );
 
         let right_head = row![
@@ -10678,10 +11166,10 @@ impl RushHushApp {
                     "传输与音质"
                 })
                 .size(17)
-                .color(th::TEXT_PRIMARY),
+                .color(th::c().text_primary),
                 text("仅管理员（owner / admin）可修改 · 实时同步至全端")
                     .size(11)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             ]
             .spacing(2),
             container("").width(Length::Fill),
@@ -10698,7 +11186,7 @@ impl RushHushApp {
                 content = content.push(
                     row![
                         column![
-                            text("频道名称（1–64 字符）").size(12).color(th::TEXT_MUTED),
+                            text("频道名称（1–64 字符）").size(12).color(th::c().text_muted),
                             text_input("频道名称", &self.edit_ch_name)
                                 .on_input(Message::EditChNameChanged)
                                 .padding(10)
@@ -10707,7 +11195,7 @@ impl RushHushApp {
                         .width(Length::Fill)
                         .spacing(6),
                         column![
-                            text("排序权重").size(12).color(th::TEXT_MUTED),
+                            text("排序权重").size(12).color(th::c().text_muted),
                             text_input("0", &self.edit_ch_pos)
                                 .on_input(Message::EditChPosChanged)
                                 .padding(10)
@@ -10744,7 +11232,7 @@ impl RushHushApp {
                 );
 
                 content = content
-                    .push(text("隐私").size(12).color(th::TEXT_MUTED))
+                    .push(text("隐私").size(12).color(th::c().text_muted))
                     .push(
                         container(
                             row![
@@ -10755,10 +11243,10 @@ impl RushHushApp {
                                         "🔓 频道密码（未开启）"
                                     })
                                     .size(13)
-                                    .color(th::TEXT_PRIMARY),
+                                    .color(th::c().text_primary),
                                     text("开启后设置密码，仅影响新加入成员，不会踢出房内成员")
                                         .size(11)
-                                        .color(th::TEXT_MUTED),
+                                        .color(th::c().text_muted),
                                 ]
                                 .spacing(2),
                                 container("").width(Length::Fill),
@@ -10768,12 +11256,12 @@ impl RushHushApp {
                         )
                         .width(Length::Fill)
                         .padding([14, 16])
-                        .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 8.0)),
+                        .style(th::box_style(th::c().bg_recessed, th::c().border_subtle, 8.0)),
                     )
                     .push(
                         text("传输模式（transportMode）")
                             .size(12)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     )
                     .push(
                         row![
@@ -10782,7 +11270,7 @@ impl RushHushApp {
                                     text("auto · 智能双模").size(12),
                                     text("原生端直连，大房回退 SFU")
                                         .size(10)
-                                        .color(th::TEXT_MUTED),
+                                        .color(th::c().text_muted),
                                 ]
                                 .spacing(3),
                             )
@@ -10790,8 +11278,8 @@ impl RushHushApp {
                             .padding([10, 12])
                             .style(th::btn_card_select(
                                 self.edit_ch_mode == "auto",
-                                th::STATUS_P2P,
-                                th::STATUS_P2P_SOFT,
+                                th::c().status_p2p,
+                                th::c().status_p2p_soft,
                             ))
                             .on_press(Message::EditChModeChanged("auto".to_string())),
                             button(
@@ -10799,7 +11287,7 @@ impl RushHushApp {
                                     text("server · 强制 SFU").size(12),
                                     text("服务器转发，隐藏公网 IP")
                                         .size(10)
-                                        .color(th::TEXT_MUTED),
+                                        .color(th::c().text_muted),
                                 ]
                                 .spacing(3),
                             )
@@ -10807,8 +11295,8 @@ impl RushHushApp {
                             .padding([10, 12])
                             .style(th::btn_card_select(
                                 self.edit_ch_mode == "server",
-                                th::ACCENT_SFU,
-                                th::ACCENT_SFU_SOFT,
+                                th::c().accent_sfu,
+                                th::c().accent_sfu_soft,
                             ))
                             .on_press(Message::EditChModeChanged("server".to_string())),
                             button(
@@ -10816,7 +11304,7 @@ impl RushHushApp {
                                     text("p2p · 优先直连").size(12),
                                     text("EasyTier P2P 最低延迟")
                                         .size(10)
-                                        .color(th::TEXT_MUTED),
+                                        .color(th::c().text_muted),
                                 ]
                                 .spacing(3),
                             )
@@ -10824,8 +11312,8 @@ impl RushHushApp {
                             .padding([10, 12])
                             .style(th::btn_card_select(
                                 self.edit_ch_mode == "p2p",
-                                th::STATUS_P2P,
-                                th::STATUS_P2P_SOFT,
+                                th::c().status_p2p,
+                                th::c().status_p2p_soft,
                             ))
                             .on_press(Message::EditChModeChanged("p2p".to_string())),
                         ]
@@ -10835,7 +11323,7 @@ impl RushHushApp {
                         row![
                             column![
                                 row![
-                                    text("频道最大人数").size(12).color(th::TEXT_MUTED),
+                                    text("频道最大人数").size(12).color(th::c().text_muted),
                                     container("").width(Length::Fill),
                                     text(if self.edit_ch_limit == 0 {
                                         "0 人（不限）".to_string()
@@ -10844,7 +11332,7 @@ impl RushHushApp {
                                     })
                                     .size(11)
                                     .font(th::MONO_FONT)
-                                    .color(th::STATUS_P2P),
+                                    .color(th::c().status_p2p),
                                 ],
                                 slider(
                                     0.0..=64.0,
@@ -10857,9 +11345,9 @@ impl RushHushApp {
                             column![
                                 row![
                                     text("P2P 直连人数上限").size(12).color(if p2p_disabled {
-                                        th::TEXT_DISABLED
+                                        th::c().text_disabled
                                     } else {
-                                        th::TEXT_MUTED
+                                        th::c().text_muted
                                     }),
                                     container("").width(Length::Fill),
                                     text(if p2p_disabled {
@@ -10870,9 +11358,9 @@ impl RushHushApp {
                                     .size(11)
                                     .font(th::MONO_FONT)
                                     .color(if p2p_disabled {
-                                        th::TEXT_DISABLED
+                                        th::c().text_disabled
                                     } else {
-                                        th::ACCENT_SFU
+                                        th::c().accent_sfu
                                     }),
                                 ],
                                 {
@@ -10896,7 +11384,7 @@ impl RushHushApp {
                     .push(
                         text("频道最高音质上限（支持同房多码率共存 · 在线热切换）")
                             .size(12)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     )
                     .push(
                         column![
@@ -10906,7 +11394,7 @@ impl RushHushApp {
                                         text("Low · 省流 32k").size(12),
                                         text("40ms 打包减半包头，热点/弱网省流")
                                             .size(10)
-                                            .color(th::TEXT_MUTED),
+                                            .color(th::c().text_muted),
                                     ]
                                     .spacing(2),
                                 )
@@ -10914,8 +11402,8 @@ impl RushHushApp {
                                 .padding([10, 12])
                                 .style(th::btn_card_select(
                                     self.edit_ch_audio == "low",
-                                    th::STATUS_P2P,
-                                    th::STATUS_P2P_SOFT,
+                                    th::c().status_p2p,
+                                    th::c().status_p2p_soft,
                                 ))
                                 .on_press(Message::EditChAudioChanged("low".to_string())),
                                 button(
@@ -10923,7 +11411,7 @@ impl RushHushApp {
                                         text("Voice · 标准人声 64k").size(12),
                                         text("默认推荐，启用降噪与噪声门")
                                             .size(10)
-                                            .color(th::TEXT_MUTED),
+                                            .color(th::c().text_muted),
                                     ]
                                     .spacing(2),
                                 )
@@ -10931,8 +11419,8 @@ impl RushHushApp {
                                 .padding([10, 12])
                                 .style(th::btn_card_select(
                                     self.edit_ch_audio == "voice",
-                                    th::STATUS_P2P,
-                                    th::STATUS_P2P_SOFT,
+                                    th::c().status_p2p,
+                                    th::c().status_p2p_soft,
                                 ))
                                 .on_press(Message::EditChAudioChanged("voice".to_string())),
                             ]
@@ -10943,7 +11431,7 @@ impl RushHushApp {
                                         text("High · 高清语音 96k").size(12),
                                         text("饱满人声细节，保留降噪与 FEC")
                                             .size(10)
-                                            .color(th::TEXT_MUTED),
+                                            .color(th::c().text_muted),
                                     ]
                                     .spacing(2),
                                 )
@@ -10951,8 +11439,8 @@ impl RushHushApp {
                                 .padding([10, 12])
                                 .style(th::btn_card_select(
                                     self.edit_ch_audio == "high",
-                                    th::ACCENT_SFU,
-                                    th::ACCENT_SFU_SOFT,
+                                    th::c().accent_sfu,
+                                    th::c().accent_sfu_soft,
                                 ))
                                 .on_press(Message::EditChAudioChanged("high".to_string())),
                                 button(
@@ -10960,7 +11448,7 @@ impl RushHushApp {
                                         text("Music · 高保真音乐 128k").size(12),
                                         text("自动旁路降噪，保留音乐细节")
                                             .size(10)
-                                            .color(th::TEXT_MUTED),
+                                            .color(th::c().text_muted),
                                     ]
                                     .spacing(2),
                                 )
@@ -10968,8 +11456,8 @@ impl RushHushApp {
                                 .padding([10, 12])
                                 .style(th::btn_card_select(
                                     self.edit_ch_audio == "music",
-                                    th::ACCENT_SFU,
-                                    th::ACCENT_SFU_SOFT,
+                                    th::c().accent_sfu,
+                                    th::c().accent_sfu_soft,
                                 ))
                                 .on_press(Message::EditChAudioChanged("music".to_string())),
                             ]
@@ -10982,7 +11470,7 @@ impl RushHushApp {
         }
 
         if let Some(err) = &self.edit_ch_error {
-            content = content.push(text(err).size(12).color(th::STATUS_DANGER));
+            content = content.push(text(err).size(12).color(th::c().status_danger));
         }
 
         let mut right_col = column![
@@ -10999,7 +11487,7 @@ impl RushHushApp {
                     row![
                         text("● 检测到未保存的频道配置更改")
                             .size(12)
-                            .color(th::STATUS_RELAY),
+                            .color(th::c().status_relay),
                         container("").width(Length::Fill),
                         button(text("放弃修改").size(12))
                             .padding([6, 12])
@@ -11024,7 +11512,7 @@ impl RushHushApp {
                 )
                 .width(Length::Fill)
                 .padding([10, 14])
-                .style(th::box_style(th::BG_POPOVER, th::BORDER_STRONG, 10.0)),
+                .style(th::box_style(th::c().bg_popover, th::c().border_strong, 10.0)),
             );
         }
 
@@ -11035,18 +11523,18 @@ impl RushHushApp {
                         .width(232)
                         .height(Length::Fill)
                         .padding([20, 14])
-                        .style(th::panel(th::BG_SIDEBAR)),
+                        .style(th::panel(th::c().bg_sidebar)),
                     container(right_col)
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .padding([22, 28])
-                        .style(th::panel(th::BG_MAIN)),
+                        .style(th::panel(th::c().bg_main)),
                 ]
                 .height(Length::Fill),
             )
             .width(920)
             .height(600)
-            .style(th::box_style(th::BG_MAIN, th::BORDER_SUBTLE, 16.0)),
+            .style(th::box_style(th::c().bg_main, th::c().border_subtle, 16.0)),
         )
         .on_press(Message::Noop);
 
@@ -11077,7 +11565,7 @@ impl RushHushApp {
                     "设置频道密码"
                 })
                 .size(15)
-                .color(th::TEXT_PRIMARY),
+                .color(th::c().text_primary),
                 container("").width(Length::Fill),
                 button(text("×").size(15))
                     .padding([2, 8])
@@ -11101,12 +11589,12 @@ impl RushHushApp {
             .align_y(Alignment::Center),
             text("保存后仅对新加入成员生效，不会踢出房内已有成员。")
                 .size(11)
-                .color(th::TEXT_MUTED),
+                .color(th::c().text_muted),
         ]
         .spacing(12);
 
         if let Some(err) = &self.edit_ch_pwd_error {
-            col = col.push(text(err).size(12).color(th::STATUS_DANGER));
+            col = col.push(text(err).size(12).color(th::c().status_danger));
         }
 
         col = col.push(
@@ -11128,7 +11616,7 @@ impl RushHushApp {
             container(col)
                 .width(380)
                 .padding(20)
-                .style(th::box_style(th::BG_SIDEBAR, th::BORDER_STRONG, 10.0)),
+                .style(th::box_style(th::c().bg_sidebar, th::c().border_strong, 10.0)),
         )
         .on_press(Message::Noop);
 
@@ -11156,7 +11644,7 @@ impl RushHushApp {
             .unwrap_or("该频道");
         let col = column![
             row![
-                text("删除频道").size(16).color(th::STATUS_DANGER),
+                text("删除频道").size(16).color(th::c().status_danger),
                 container("").width(Length::Fill),
                 button(text("×").size(15))
                     .padding([2, 8])
@@ -11168,7 +11656,7 @@ impl RushHushApp {
                 "确定要永久删除频道「{ch_name}」吗？\n删除后房内所有成员将自动断开连接，且无法恢复。"
             ))
             .size(12)
-            .color(th::TEXT_SECONDARY),
+            .color(th::c().text_secondary),
             row![
                 container("").width(Length::Fill),
                 button(text("取消").size(12))
@@ -11188,7 +11676,7 @@ impl RushHushApp {
             container(col)
                 .width(380)
                 .padding(22)
-                .style(th::box_style(th::BG_SIDEBAR, th::STATUS_DANGER, 10.0)),
+                .style(th::box_style(th::c().bg_sidebar, th::c().status_danger, 10.0)),
         )
         .on_press(Message::Noop);
 
@@ -11214,7 +11702,7 @@ impl RushHushApp {
         let mut col = column![
             text(format!("🔒 加入加密频道：{ch_name}"))
                 .size(15)
-                .color(th::TEXT_PRIMARY),
+                .color(th::c().text_primary),
             text_input("请输入频道访问密码", &self.join_pwd_input)
                 .secure(true)
                 .on_input(Message::JoinPwdInputChanged)
@@ -11224,7 +11712,7 @@ impl RushHushApp {
         ]
         .spacing(12);
         if let Some(err) = &self.join_pwd_error {
-            col = col.push(text(err).size(12).color(th::STATUS_DANGER));
+            col = col.push(text(err).size(12).color(th::c().status_danger));
         }
         col = col.push(
             row![
@@ -11244,7 +11732,7 @@ impl RushHushApp {
             container(col)
                 .width(360)
                 .padding(20)
-                .style(th::box_style(th::BG_SIDEBAR, th::BORDER_STRONG, 10.0)),
+                .style(th::box_style(th::c().bg_sidebar, th::c().border_strong, 10.0)),
         )
         .on_press(Message::Noop);
         mouse_area(
@@ -11275,17 +11763,48 @@ impl RushHushApp {
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
 
-        let mut head_left = row![text(ch_title).size(16).color(th::TEXT_PRIMARY)]
+        let mut head_left = row![]
             .spacing(10)
             .align_y(Alignment::Center);
+        match self.center_tab {
+            CenterTab::Settings => {
+                head_left = head_left.push(icon(Icon::Settings, 16.0, th::c().text_secondary));
+            }
+            CenterTab::GameLan => {
+                head_left = head_left.push(icon(Icon::Gamepad, 16.0, th::c().status_p2p));
+            }
+            _ => {
+                if let Some(ch) = active_ch {
+                    head_left = head_left.push(icon(
+                        if ch.kind == "voice" {
+                            Icon::Volume
+                        } else {
+                            Icon::Hash
+                        },
+                        16.0,
+                        if ch.kind == "voice" {
+                            th::c().status_p2p
+                        } else {
+                            th::c().text_muted
+                        },
+                    ));
+                }
+            }
+        }
+        head_left = head_left.push(
+            text(ch_title)
+                .size(16)
+                .font(th::UI_FONT_SEMIBOLD)
+                .color(th::c().text_primary),
+        );
 
         if matches!(self.center_tab, CenterTab::Voice | CenterTab::Topo) {
             if let Some(ch) = active_ch {
                 if ch.kind == "voice" {
                     head_left = head_left.push(pill_mono(
                         format!("{} 人", active_members.len()),
-                        th::STATUS_P2P_SOFT,
-                        th::STATUS_P2P,
+                        th::c().status_p2p_soft,
+                        th::c().status_p2p,
                     ));
                 }
             }
@@ -11306,10 +11825,17 @@ impl RushHushApp {
                 if self.is_admin() && self.center_tab != CenterTab::PluginWorkspace {
                     if let Some(ch) = active_ch {
                         header_actions = header_actions.push(
-                            button(text("⚙ 频道设置").size(12))
-                                .padding([6, 10])
-                                .style(th::btn_secondary(false))
-                                .on_press(Message::OpenEditChannel(ch.id.clone())),
+                            button(
+                                row![
+                                    icon(Icon::Settings, 13.0, th::c().text_secondary),
+                                    text("频道设置").size(12),
+                                ]
+                                .spacing(5)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([6, 10])
+                            .style(th::btn_secondary(false))
+                            .on_press(Message::OpenEditChannel(ch.id.clone())),
                         );
                     }
                 }
@@ -11323,32 +11849,94 @@ impl RushHushApp {
                 }
                 if is_voice_ch {
                     header_actions = header_actions.push(
-                        button(text("连接拓扑").size(12))
-                            .padding([6, 10])
-                            .style(th::btn_secondary(self.center_tab == CenterTab::Topo))
-                            .on_press(Message::CenterTabChanged(CenterTab::Topo)),
+                        button(
+                            row![
+                                icon(
+                                    Icon::Network,
+                                    13.0,
+                                    if self.center_tab == CenterTab::Topo {
+                                        th::c().text_primary
+                                    } else {
+                                        th::c().text_secondary
+                                    },
+                                ),
+                                text("连接拓扑").size(12),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 10])
+                        .style(th::btn_secondary(self.center_tab == CenterTab::Topo))
+                        .on_press(Message::CenterTabChanged(CenterTab::Topo)),
                     );
                 }
                 if has_workspace_tab {
                     header_actions = header_actions.push(
-                        button(text("插件面板").size(12))
-                            .padding([6, 10])
-                            .style(th::btn_secondary(
-                                self.center_tab == CenterTab::PluginWorkspace,
-                            ))
-                            .on_press(Message::CenterTabChanged(CenterTab::PluginWorkspace)),
+                        button(
+                            row![
+                                icon(
+                                    Icon::Puzzle,
+                                    13.0,
+                                    if self.center_tab == CenterTab::PluginWorkspace {
+                                        th::c().text_primary
+                                    } else {
+                                        th::c().text_secondary
+                                    },
+                                ),
+                                text("插件面板").size(12),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 10])
+                        .style(th::btn_secondary(
+                            self.center_tab == CenterTab::PluginWorkspace,
+                        ))
+                        .on_press(Message::CenterTabChanged(CenterTab::PluginWorkspace)),
                     );
                 }
             }
         }
+        header_actions = header_actions.push(with_tooltip(
+            button(
+                container(icon(
+                    Icon::SidebarRight,
+                    15.0,
+                    if self.inspector_open {
+                        th::c().status_p2p
+                    } else {
+                        th::c().text_muted
+                    },
+                ))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+            )
+            .width(30)
+            .height(30)
+            .padding(0)
+            .style(th::btn_channel(self.inspector_open))
+            .on_press(Message::ToggleInspector),
+            if self.inspector_open {
+                "收起右侧栏"
+            } else {
+                "展开右侧栏"
+            },
+            tooltip::Position::Bottom,
+        ));
 
-        let header = container(
-            row![head_left, container("").width(Length::Fill), header_actions]
-                .align_y(Alignment::Center),
-        )
-        .padding([12, 18])
-        .width(Length::Fill)
-        .style(th::box_style(th::BG_MAIN, th::BORDER_SUBTLE, 0.0));
+        let header = column![
+            container(
+                row![head_left, container("").width(Length::Fill), header_actions]
+                    .align_y(Alignment::Center),
+            )
+            .padding([11, 18])
+            .width(Length::Fill)
+            .style(th::panel(th::c().bg_main)),
+            container("")
+                .width(Length::Fill)
+                .height(1)
+                .style(th::panel(th::c().line_divider)),
+        ];
 
         let mut body = column![header].height(Length::Fill).width(Length::Fill);
 
@@ -11357,7 +11945,7 @@ impl RushHushApp {
                 container(
                     container(
                         row![
-                            text(n).size(12).color(th::ACCENT_SFU),
+                            text(n).size(12).color(th::c().accent_sfu),
                             container("").width(Length::Fill),
                             button(text("关闭").size(11))
                                 .padding([3, 8])
@@ -11368,7 +11956,7 @@ impl RushHushApp {
                     )
                     .padding([8, 12])
                     .width(Length::Fill)
-                    .style(th::box_style(th::ACCENT_SFU_SOFT, th::ACCENT_SFU, 8.0)),
+                    .style(th::box_style(th::c().accent_sfu_soft, th::c().accent_sfu, 8.0)),
                 )
                 .padding([10, 18]),
             );
@@ -11386,137 +11974,218 @@ impl RushHushApp {
         match self.center_tab {
             CenterTab::Voice => {
                 if active_ch.map(|c| c.kind == "voice").unwrap_or(false) {
-                    let mut tile_row = row![].spacing(10);
-                    if active_members.is_empty() {
-                        tile_row = tile_row.push(
-                            text("当前房间暂无成员，双击左侧语音频道即可加入。")
-                                .size(12)
-                                .color(th::TEXT_MUTED),
-                        );
-                    } else {
-                        for m in active_members {
-                            let speaking = self.is_member_speaking(&m.user_id);
-                            let av: String = m.display_name.chars().take(2).collect();
-                            let gain_pct = *self.peer_gains.get(&m.user_id).unwrap_or(&100.0) as u32;
-                            let bitrate_seg = m
-                                .audio_bitrate_kbps
-                                .map(|k| format!(" · {k}k"))
-                                .unwrap_or_default();
-                            let status_txt = if m.server_muted {
-                                format!("服务端禁言{bitrate_seg}")
-                            } else if m.muted {
-                                format!("已静音{bitrate_seg}")
-                            } else if speaking {
-                                format!("说话中{bitrate_seg}")
-                            } else {
-                                format!("{}{bitrate_seg} · {}%", m.platform, gain_pct)
-                            };
+                    let stage_header = row![
+                        button(
+                            row![
+                                icon(
+                                    if self.voice_stage_collapsed {
+                                        Icon::ChevronRight
+                                    } else {
+                                        Icon::ChevronDown
+                                    },
+                                    13.0,
+                                    th::c().text_muted,
+                                ),
+                                text(format!("语音舞台 · {} 人", active_members.len()))
+                                    .size(11)
+                                    .font(th::UI_FONT_MEDIUM)
+                                    .color(th::c().text_muted),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([2, 4])
+                        .style(th::btn_channel(false))
+                        .on_press(Message::ToggleVoiceStage),
+                        container("").width(Length::Fill),
+                    ]
+                    .align_y(Alignment::Center);
 
+                    let mut stage_col = column![stage_header].spacing(10);
+
+                    if !self.voice_stage_collapsed {
+                        if active_members.is_empty() {
+                            stage_col = stage_col.push(
+                                container(
+                                    row![
+                                        icon(Icon::Volume, 16.0, th::c().text_muted),
+                                        text("当前房间暂无成员，双击左侧语音频道即可加入。")
+                                            .size(12)
+                                            .color(th::c().text_muted),
+                                    ]
+                                    .spacing(8)
+                                    .align_y(Alignment::Center),
+                                )
+                                .padding([14, 16])
+                                .width(Length::Fill)
+                                .style(th::box_style(
+                                    th::c().bg_recessed,
+                                    th::c().border_subtle,
+                                    th::c().radius_md,
+                                )),
+                            );
+                        } else {
+                            let chrome_w = 64.0 + 248.0 + if self.inspector_open { 276.0 } else { 0.0 } + 48.0;
+                            let avail_w = (self.window_size.width - chrome_w).max(380.0);
+                            let cols = ((avail_w / 184.0).floor() as usize).clamp(2, 4);
                             let active_ch_id_str = self.active_channel_id.clone().unwrap_or_default();
-                            let tile_hovered = self.hovered_member_key.as_ref()
-                                == Some(&(active_ch_id_str.clone(), m.user_id.clone()))
-                                || self
-                                    .member_ctx_menu
-                                    .as_ref()
-                                    .map(|st| {
-                                        st.channel_id.as_deref() == self.active_channel_id.as_deref()
-                                            && st.user_id == m.user_id
-                                    })
-                                    .unwrap_or(false);
 
-                            tile_row = tile_row.push(
-                                mouse_area(
-                                    container(
+                            let mut grid_col = column![].spacing(10);
+                            for chunk in active_members.chunks(cols) {
+                                let mut r = row![].spacing(10);
+                                for m in chunk {
+                                    let speaking = self.is_member_speaking(&m.user_id);
+                                    let is_muted = m.muted || m.server_muted;
+                                    let gain_pct = *self.peer_gains.get(&m.user_id).unwrap_or(&100.0) as u32;
+                                    let metric_txt = match m.audio_bitrate_kbps {
+                                        Some(k) => format!("{k}k · {gain_pct}%"),
+                                        None => format!("{gain_pct}%"),
+                                    };
+                                    let tile_hovered = self.hovered_member_key.as_ref()
+                                        == Some(&(active_ch_id_str.clone(), m.user_id.clone()))
+                                        || self
+                                            .member_ctx_menu
+                                            .as_ref()
+                                            .map(|st| {
+                                                st.channel_id.as_deref() == self.active_channel_id.as_deref()
+                                                    && st.user_id == m.user_id
+                                            })
+                                            .unwrap_or(false);
+
+                                    let status_badge: Element<'_, Message> = if m.server_muted || m.muted {
+                                        container(icon(Icon::MicOff, 11.0, th::c().status_danger))
+                                            .padding(4)
+                                            .style(th::circle_fill(th::c().status_danger_soft))
+                                            .into()
+                                    } else if speaking {
+                                        container(icon(Icon::Mic, 11.0, th::c().status_p2p))
+                                            .padding(4)
+                                            .style(th::circle_fill(th::c().status_p2p_soft))
+                                            .into()
+                                    } else {
+                                        container(text("").size(1)).into()
+                                    };
+
+                                    let card_bg = if tile_hovered {
+                                        th::c().bg_surface
+                                    } else {
+                                        th::c().bg_recessed
+                                    };
+                                    let card_border = if speaking {
+                                        th::c().status_p2p
+                                    } else if is_muted {
+                                        iced::Color { a: 0.40, ..th::c().status_danger }
+                                    } else if tile_hovered {
+                                        th::c().border_strong
+                                    } else {
+                                        th::c().border_subtle
+                                    };
+
+                                    let card = container(
                                         column![
-                                            container(
-                                                text(av.to_uppercase())
-                                                    .size(16)
-                                                    .color(th::TEXT_PRIMARY)
-                                            )
-                                            .width(44)
-                                            .height(44)
-                                            .align_x(Alignment::Center)
-                                            .align_y(Alignment::Center)
-                                            .style(th::box_style(
-                                                th::BG_ELEVATED,
-                                                if speaking {
-                                                    th::STATUS_P2P
-                                                } else if tile_hovered {
-                                                    th::BORDER_STRONG
+                                            row![
+                                                text(if m.platform.is_empty() {
+                                                    "desktop"
                                                 } else {
-                                                    th::BORDER_SUBTLE
-                                                },
-                                                99.0,
-                                            )),
-                                            text(&m.display_name).size(13).color(th::TEXT_PRIMARY),
-                                            text(status_txt)
-                                                .size(11)
-                                                .font(th::MONO_FONT)
-                                                .color(
-                                                    if m.muted || m.server_muted {
-                                                        th::STATUS_DANGER
-                                                    } else if speaking {
-                                                        th::STATUS_P2P
-                                                    } else if tile_hovered {
-                                                        th::TEXT_SECONDARY
+                                                    m.platform.as_str()
+                                                })
+                                                .size(9.5)
+                                                .font(th::NUMERIC_FONT)
+                                                .color(th::c().text_muted),
+                                                container("").width(Length::Fill),
+                                                status_badge,
+                                            ]
+                                            .align_y(Alignment::Center),
+                                            deterministic_avatar(
+                                                &m.user_id,
+                                                &m.display_name,
+                                                48.0,
+                                                speaking,
+                                                is_muted,
+                                            ),
+                                            text(&m.display_name)
+                                                .size(13)
+                                                .font(th::UI_FONT_MEDIUM)
+                                                .color(th::c().text_primary),
+                                            container(
+                                                text(metric_txt)
+                                                    .size(10)
+                                                    .font(th::NUMERIC_FONT)
+                                                    .color(if speaking {
+                                                        th::c().status_p2p
+                                                    } else if is_muted {
+                                                        th::c().status_danger
                                                     } else {
-                                                        th::TEXT_MUTED
-                                                    }
-                                                ),
+                                                        th::c().text_muted
+                                                    }),
+                                            )
+                                            .padding([2, 8])
+                                            .style(th::box_style(
+                                                th::c().bg_main,
+                                                th::c().border_subtle,
+                                                999.0,
+                                            )),
                                         ]
                                         .spacing(6)
                                         .align_x(Alignment::Center),
                                     )
-                                    .padding(14)
-                                    .width(132)
-                                    .style(th::box_style(
-                                        if tile_hovered {
-                                            th::BG_SURFACE
-                                        } else {
-                                            th::BG_SIDEBAR
+                                    .padding([10, 12])
+                                    .width(Length::Fill)
+                                    .style(move |_| iced::widget::container::Style {
+                                        background: Some(iced::Background::Color(card_bg)),
+                                        text_color: Some(th::c().text_primary),
+                                        border: iced::Border {
+                                            color: card_border,
+                                            width: if speaking { 1.5 } else { 1.0 },
+                                            radius: th::c().radius_md.into(),
                                         },
-                                        if speaking {
-                                            th::STATUS_P2P
-                                        } else if tile_hovered {
-                                            th::BORDER_STRONG
+                                        shadow: if speaking {
+                                            th::c().glow_shadow(th::c().status_p2p, 0.30)
                                         } else {
-                                            th::BORDER_SUBTLE
+                                            iced::Shadow::default()
                                         },
-                                        8.0,
-                                    )),
-                                )
-                                .interaction(mouse::Interaction::Pointer)
-                                .on_enter(Message::MemberHoverEnter(
-                                    active_ch_id_str.clone(),
-                                    m.user_id.clone(),
-                                ))
-                                .on_exit(Message::MemberHoverExit(
-                                    active_ch_id_str,
-                                    m.user_id.clone(),
-                                ))
-                                .on_right_press(Message::OpenMemberCtxMenu {
-                                    channel_id: self.active_channel_id.clone(),
-                                    user_id: m.user_id.clone(),
-                                    display_name: m.display_name.clone(),
-                                    server_muted: m.server_muted,
-                                }),
-                            );
+                                        ..Default::default()
+                                    });
+
+                                    r = r.push(
+                                        mouse_area(card)
+                                            .interaction(mouse::Interaction::Pointer)
+                                            .on_enter(Message::MemberHoverEnter(
+                                                active_ch_id_str.clone(),
+                                                m.user_id.clone(),
+                                            ))
+                                            .on_exit(Message::MemberHoverExit(
+                                                active_ch_id_str.clone(),
+                                                m.user_id.clone(),
+                                            ))
+                                            .on_right_press(Message::OpenMemberCtxMenu {
+                                                channel_id: self.active_channel_id.clone(),
+                                                user_id: m.user_id.clone(),
+                                                display_name: m.display_name.clone(),
+                                                server_muted: m.server_muted,
+                                            }),
+                                    );
+                                }
+                                for _ in chunk.len()..cols {
+                                    r = r.push(container("").width(Length::Fill));
+                                }
+                                grid_col = grid_col.push(r);
+                            }
+                            stage_col = stage_col.push(grid_col);
                         }
                     }
 
                     body = body.push(
-                        container(
-                            column![
-                                text("实时语音成员").size(11).color(th::TEXT_MUTED),
-                                scrollable(tile_row)
-                                    .direction(scrollable::Direction::Horizontal(th::thin_h_scrollbar()))
-                                    .style(th::dark_scrollable),
-                            ]
-                            .spacing(10),
-                        )
-                        .padding([14, 18])
-                        .width(Length::Fill)
-                        .style(th::box_style(th::BG_MAIN, th::BORDER_SUBTLE, 0.0)),
+                        column![
+                            container(stage_col)
+                                .padding([12, 18])
+                                .width(Length::Fill)
+                                .style(th::panel(th::c().bg_main)),
+                            container("")
+                                .width(Length::Fill)
+                                .height(1)
+                                .style(th::panel(th::c().line_divider)),
+                        ],
                     );
                 }
 
@@ -11527,30 +12196,81 @@ impl RushHushApp {
                     .map(|v| v.as_slice())
                     .unwrap_or(&[]);
 
-                let mut msg_col = column![].spacing(12);
+                let mut msg_col = column![].spacing(4);
                 if msgs.is_empty() {
                     msg_col = msg_col.push(
-                        text("还没有消息，发第一条消息打个招呼吧。")
-                            .size(12)
-                            .color(th::TEXT_MUTED),
+                        container(
+                            column![
+                                icon(Icon::Hash, 24.0, th::c().text_muted),
+                                text(format!("欢迎来到 {ch_title}"))
+                                    .size(15)
+                                    .font(th::UI_FONT_SEMIBOLD)
+                                    .color(th::c().text_primary),
+                                text("还没有消息，发第一条消息打个招呼吧。")
+                                    .size(12)
+                                    .color(th::c().text_muted),
+                            ]
+                            .spacing(6)
+                            .align_x(Alignment::Center),
+                        )
+                        .padding([40, 20])
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center),
                     );
                 } else {
+                    let mut prev_msg: Option<&rushhush_core::api_client::ChatMessage> = None;
                     for m in msgs {
-                        let av: String = m.author_display_name.chars().take(2).collect();
-                        let mut msg_body = column![
-                            row![
-                                text(&m.author_display_name)
-                                    .size(13)
-                                    .color(th::TEXT_PRIMARY),
-                                text(&m.created_at).size(10).color(th::TEXT_MUTED),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                        ]
-                        .spacing(4);
+                        let date_key = message_date_key(&m.created_at);
+                        let prev_date = prev_msg.map(|p| message_date_key(&p.created_at));
+                        if prev_date != Some(date_key) && !date_key.is_empty() {
+                            msg_col = msg_col.push(
+                                container(
+                                    row![
+                                        container("")
+                                            .width(Length::Fill)
+                                            .height(1)
+                                            .style(th::panel(th::c().line_divider)),
+                                        text(date_key.to_string())
+                                            .size(10)
+                                            .font(th::NUMERIC_FONT)
+                                            .color(th::c().text_muted),
+                                        container("")
+                                            .width(Length::Fill)
+                                            .height(1)
+                                            .style(th::panel(th::c().line_divider)),
+                                    ]
+                                    .spacing(10)
+                                    .align_y(Alignment::Center),
+                                )
+                                .padding([8, 0]),
+                            );
+                        }
+
+                        let grouped = prev_msg
+                            .map(|p| should_group_messages(p, m))
+                            .unwrap_or(false);
+                        let short_time = format_short_time(&m.created_at);
+
+                        let mut msg_body = column![].spacing(3);
+                        if !grouped {
+                            msg_body = msg_body.push(
+                                row![
+                                    text(&m.author_display_name)
+                                        .size(13)
+                                        .font(th::UI_FONT_SEMIBOLD)
+                                        .color(th::c().text_primary),
+                                    text(short_time.clone())
+                                        .size(10)
+                                        .font(th::NUMERIC_FONT)
+                                        .color(th::c().text_muted),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            );
+                        }
                         if !m.content.is_empty() {
                             msg_body =
-                                msg_body.push(text(&m.content).size(13).color(th::TEXT_SECONDARY));
+                                msg_body.push(text(&m.content).size(13).color(th::c().text_secondary));
                         }
                         if !m.attachments.is_empty() {
                             let mut att_col = column![].spacing(6);
@@ -11559,26 +12279,52 @@ impl RushHushApp {
                             }
                             msg_body = msg_body.push(att_col);
                         }
-                        msg_col = msg_col.push(
+
+                        let row_content = if grouped {
                             row![
-                                container(text(av.to_uppercase()).size(12).color(th::TEXT_PRIMARY))
-                                    .width(32)
-                                    .height(32)
-                                    .align_x(Alignment::Center)
-                                    .align_y(Alignment::Center)
-                                    .style(th::box_style(th::BG_ELEVATED, th::BORDER_SUBTLE, 99.0)),
+                                container(
+                                    text(short_time)
+                                        .size(9)
+                                        .font(th::NUMERIC_FONT)
+                                        .color(th::c().text_disabled),
+                                )
+                                .width(34)
+                                .align_x(Alignment::Center),
                                 msg_body,
                             ]
-                            .spacing(10),
+                            .spacing(10)
+                            .align_y(Alignment::Start)
+                        } else {
+                            row![
+                                deterministic_avatar(
+                                    &m.author_id,
+                                    &m.author_display_name,
+                                    34.0,
+                                    false,
+                                    false,
+                                ),
+                                msg_body,
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Start)
+                        };
+
+                        msg_col = msg_col.push(
+                            container(row_content)
+                                .padding(Padding {
+                                    top: if grouped { 1.0 } else { 8.0 },
+                                    right: 4.0,
+                                    bottom: 1.0,
+                                    left: 4.0,
+                                })
+                                .width(Length::Fill),
                         );
+                        prev_msg = Some(m);
                     }
                 }
 
                 body = body.push(
-                    scrollable(container(msg_col).padding([14, 18]))
-                        .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
-                        .style(th::dark_scrollable)
-                        .height(Length::Fill),
+                    slim_scrollable(container(msg_col).padding([12, 18])).height(Length::Fill),
                 );
 
                 let mut composer_col = column![].spacing(8);
@@ -11592,11 +12338,11 @@ impl RushHushApp {
                         let mut strip_row = row![].spacing(8).align_y(Alignment::Center);
                         for item in pending_for_ch {
                             let status_txt = if item.uploading {
-                                ("上传中...", th::STATUS_RELAY)
+                                ("上传中...", th::c().status_relay)
                             } else if item.error.is_some() {
-                                ("上传失败", th::STATUS_DANGER)
+                                ("上传失败", th::c().status_danger)
                             } else {
-                                ("已就绪", th::STATUS_P2P)
+                                ("已就绪", th::c().status_p2p)
                             };
                             let display_name = truncate_label(&item.filename, 26);
                             let size_label = api_client::format_file_size(item.size);
@@ -11606,11 +12352,11 @@ impl RushHushApp {
                                         column![
                                             text(display_name)
                                                 .size(12)
-                                                .color(th::TEXT_PRIMARY),
+                                                .color(th::c().text_primary),
                                             row![
                                                 text(size_label)
                                                     .size(10)
-                                                    .color(th::TEXT_MUTED),
+                                                    .color(th::c().text_muted),
                                                 text(status_txt.0)
                                                     .size(10)
                                                     .color(status_txt.1),
@@ -11629,7 +12375,7 @@ impl RushHushApp {
                                     .align_y(Alignment::Center),
                                 )
                                 .padding([6, 10])
-                                .style(th::box_style(th::BG_SURFACE, th::BORDER_SUBTLE, 6.0)),
+                                .style(th::box_style(th::c().bg_surface, th::c().border_subtle, 6.0)),
                             );
                         }
                         composer_col = composer_col.push(
@@ -11640,33 +12386,62 @@ impl RushHushApp {
                     }
                 }
 
-                composer_col = composer_col.push(
+                let pill_composer = container(
                     row![
-                        button(text("+ 附件").size(12))
-                            .padding([10, 12])
-                            .style(th::btn_secondary(false))
+                        with_tooltip(
+                            button(
+                                container(icon(Icon::Paperclip, 15.0, th::c().text_secondary))
+                                    .center_x(Length::Fill)
+                                    .center_y(Length::Fill),
+                            )
+                            .width(34)
+                            .height(34)
+                            .padding(0)
+                            .style(th::btn_channel(false))
                             .on_press(Message::PickAttachments),
+                            "添加附件",
+                            tooltip::Position::Top,
+                        ),
                         text_input(&format!("发送消息到 {ch_title} ..."), &self.chat_draft)
                             .id(self.chat_input_id.clone())
                             .on_input(Message::ChatDraftChanged)
                             .on_submit(Message::SendMessage)
-                            .padding(10)
+                            .padding([8, 4])
                             .size(13)
-                            .style(th::input_style),
-                        button(text("发送").size(13))
-                            .padding([10, 18])
+                            .style(th::input_borderless_style),
+                        with_tooltip(
+                            button(
+                                container(icon(Icon::Send, 14.0, iced::Color::WHITE))
+                                    .center_x(Length::Fill)
+                                    .center_y(Length::Fill),
+                            )
+                            .width(34)
+                            .height(34)
+                            .padding(0)
                             .style(th::btn_primary)
                             .on_press(Message::SendMessage),
+                            "发送消息 (Enter)",
+                            tooltip::Position::Top,
+                        ),
                     ]
-                    .spacing(10)
+                    .spacing(6)
                     .align_y(Alignment::Center),
-                );
+                )
+                .padding([5, 6])
+                .width(Length::Fill)
+                .style(th::box_style(
+                    th::c().bg_input,
+                    th::c().border_strong,
+                    th::c().radius_lg,
+                ));
+
+                composer_col = composer_col.push(pill_composer);
 
                 body = body.push(
                     container(composer_col)
-                        .padding([12, 18])
+                        .padding([10, 18])
                         .width(Length::Fill)
-                        .style(th::box_style(th::BG_MAIN, th::BORDER_SUBTLE, 0.0)),
+                        .style(th::panel(th::c().bg_main)),
                 );
             }
 
@@ -11684,135 +12459,54 @@ impl RushHushApp {
                     .map(|r| format!("{r} ms"))
                     .unwrap_or_else(|| "—".to_string());
 
-                // Visual node-link topology card
-                let local_node = container(
-                    column![
-                        pill("本机节点", th::STATUS_P2P_SOFT, th::STATUS_P2P),
-                        text(my_name).size(14).color(th::TEXT_PRIMARY),
-                        text("Desktop · Native Rust").size(11).color(th::TEXT_MUTED),
-                        text(format!(
-                            "语音虚拟 IP: {}",
-                            self.easytier_status
-                                .voice
-                                .virtual_ipv4
-                                .as_deref()
-                                .unwrap_or("—")
-                        ))
-                        .size(11)
-                        .font(th::MONO_FONT)
-                        .color(th::TEXT_SECONDARY),
-                    ]
-                    .spacing(5),
-                )
-                .padding(14)
-                .width(176)
-                .style(th::box_style(th::BG_INPUT, th::STATUS_P2P, 8.0));
-
-                let mut peer_links_col = column![].spacing(8);
+                let local_ip = self
+                    .easytier_status
+                    .voice
+                    .virtual_ipv4
+                    .as_deref()
+                    .unwrap_or("127.0.0.1")
+                    .to_string();
                 let peer_members: Vec<&VoiceMemberState> = active_members
                     .iter()
                     .filter(|m| m.user_id != my_id)
                     .collect();
-
-                if peer_members.is_empty() {
-                    peer_links_col = peer_links_col.push(
-                        container(
-                            row![
-                                text("──────▶").size(12).color(tr_fg),
-                                pill_mono(format!("{tr_label} · RTT {rtt_text}"), tr_bg, tr_fg),
-                                text("当前频道暂无其他在线成员").size(12).color(th::TEXT_MUTED),
-                            ]
-                            .spacing(10)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding(12)
-                        .width(Length::Fill)
-                        .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
-                    );
-                } else {
-                    for m in peer_members {
-                        let m_tr = if !m.active_transport.is_empty() {
-                            m.active_transport.as_str()
+                let topo_peers: Vec<TopoPeerNode> = peer_members
+                    .iter()
+                    .map(|m| TopoPeerNode {
+                        name: m.display_name.clone(),
+                        transport: if !m.active_transport.is_empty() {
+                            m.active_transport.clone()
                         } else {
-                            self.active_transport.as_str()
-                        };
-                        let (m_label, m_fg, m_bg) = match m_tr {
-                            "p2p_direct" | "p2p" => {
-                                ("P2P 直连", th::STATUS_P2P, th::STATUS_P2P_SOFT)
-                            }
-                            "p2p_relayed" => {
-                                ("EasyTier 中继", th::STATUS_RELAY, th::STATUS_RELAY_SOFT)
-                            }
-                            _ => ("Server SFU", th::ACCENT_SFU, th::ACCENT_SFU_SOFT),
-                        };
-                        let m_rtt = m
-                            .rtt_ms
-                            .or(self.active_rtt_ms)
-                            .map(|r| format!("{r} ms"))
-                            .unwrap_or_else(|| "—".to_string());
-                        peer_links_col = peer_links_col.push(
-                            row![
-                                container(
-                                    column![
-                                        text("──────").size(11).color(m_fg),
-                                        pill_mono(format!("{m_label} · {m_rtt}"), m_bg, m_fg),
-                                    ]
-                                    .spacing(2)
-                                    .align_x(Alignment::Center),
-                                )
-                                .width(150)
-                                .align_x(Alignment::Center),
-                                container(
-                                    row![
-                                        column![
-                                            text(&m.display_name).size(13).color(th::TEXT_PRIMARY),
-                                            text(format!(
-                                                "平台: {} · {}{}",
-                                                if m.platform.is_empty() {
-                                                    "unknown"
-                                                } else {
-                                                    &m.platform
-                                                },
-                                                if m.muted || m.server_muted {
-                                                    "已静音"
-                                                } else {
-                                                    "在线"
-                                                },
-                                                m.audio_bitrate_kbps
-                                                    .map(|k| format!(" · {k}k"))
-                                                    .unwrap_or_default()
-                                            ))
-                                            .size(11)
-                                            .font(th::MONO_FONT)
-                                            .color(th::TEXT_MUTED),
-                                        ]
-                                        .spacing(2),
-                                        container("").width(Length::Fill),
-                                        pill_mono(m_rtt, m_bg, m_fg),
-                                    ]
-                                    .align_y(Alignment::Center),
-                                )
-                                .padding([10, 12])
-                                .width(Length::Fill)
-                                .style(th::box_style(th::BG_INPUT, m_fg, 8.0)),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                        );
-                    }
-                }
+                            self.active_transport.clone()
+                        },
+                        rtt_ms: m.rtt_ms.or(self.active_rtt_ms),
+                        muted: m.muted || m.server_muted,
+                        bitrate_kbps: m.audio_bitrate_kbps,
+                    })
+                    .collect();
 
                 let topo_card = container(
                     column![
                         row![
-                            text("实时节点与链路拓扑").size(15).color(th::TEXT_PRIMARY),
+                            text("实时节点与链路拓扑")
+                                .size(15)
+                                .font(th::UI_FONT_SEMIBOLD)
+                                .color(th::c().text_primary),
                             container("").width(Length::Fill),
                             pill_mono(format!("{tr_label} · RTT {rtt_text}"), tr_bg, tr_fg),
                         ]
                         .align_y(Alignment::Center),
-                        row![local_node, peer_links_col]
-                            .spacing(12)
-                            .align_y(Alignment::Center),
+                        canvas_widgets::view_topology_graph(
+                            my_name.to_string(),
+                            local_ip,
+                            self.active_transport.clone(),
+                            topo_peers,
+                            self.topo_anim_phase,
+                        ),
+                        canvas_widgets::view_rtt_sparkline(
+                            &self.rtt_history.iter().copied().collect::<Vec<_>>(),
+                            tr_fg,
+                        ),
                         text(format!(
                             "P2P 桥接: {} · Probe 就绪: {} · TX {} / RX {} / 丢包 {}",
                             if self.p2p_status.active {
@@ -11831,13 +12525,13 @@ impl RushHushApp {
                         ))
                         .size(11)
                         .font(th::MONO_FONT)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                     ]
                     .spacing(12),
                 )
                 .padding(18)
                 .width(Length::Fill)
-                .style(th::card_style(th::BORDER_SUBTLE));
+                .style(th::card_style(th::c().border_subtle));
 
                 let has_easytier_cap = self.plugin_host.has_capability(CAP_MESH_EASYTIER);
                 let backend_label = match self.easytier_status.backend.as_str() {
@@ -11846,16 +12540,16 @@ impl RushHushApp {
                     _ => "unavailable (不可用)",
                 };
                 let (backend_bg, backend_fg) = match self.easytier_status.backend.as_str() {
-                    "external" => (th::STATUS_P2P_SOFT, th::STATUS_P2P),
-                    "builtin" => (th::STATUS_RELAY_SOFT, th::STATUS_RELAY),
-                    _ => (th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                    "external" => (th::c().status_p2p_soft, th::c().status_p2p),
+                    "builtin" => (th::c().status_relay_soft, th::c().status_relay),
+                    _ => (th::c().status_danger_soft, th::c().status_danger),
                 };
 
                 let mut mesh_col = column![
                     row![
                         text("EasyTier 虚拟局域网 (Game LAN) 与语音 P2P 状态")
                             .size(15)
-                            .color(th::TEXT_PRIMARY),
+                            .color(th::c().text_primary),
                         container("").width(Length::Fill),
                         pill(backend_label, backend_bg, backend_fg),
                     ]
@@ -11874,7 +12568,7 @@ impl RushHushApp {
                         }
                     ))
                     .size(11)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
                 ]
                 .spacing(10);
 
@@ -11884,7 +12578,7 @@ impl RushHushApp {
                             row![
                                 text("EasyTier 插件当前未启用或不可用，语音已自动使用 SFU 中转。")
                                     .size(12)
-                                    .color(th::STATUS_RELAY),
+                                    .color(th::c().status_relay),
                                 container("").width(Length::Fill),
                                 button(text("前往插件管理").size(11))
                                     .padding([5, 10])
@@ -11896,7 +12590,7 @@ impl RushHushApp {
                         )
                         .padding(10)
                         .width(Length::Fill)
-                        .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 8.0)),
+                        .style(th::box_style(th::c().status_relay_soft, th::c().status_relay, 8.0)),
                     );
                 }
 
@@ -11907,7 +12601,7 @@ impl RushHushApp {
                     row![
                         text("语音 P2P 附加状态（复用 Game LAN）")
                             .size(13)
-                            .color(th::TEXT_PRIMARY),
+                            .color(th::c().text_primary),
                         container("").width(Length::Fill),
                         pill(
                             if self.active_transport.starts_with("p2p") {
@@ -11918,18 +12612,18 @@ impl RushHushApp {
                                 "SFU 中转"
                             },
                             if self.active_transport.starts_with("p2p") {
-                                th::STATUS_P2P_SOFT
+                                th::c().status_p2p_soft
                             } else if p2p_attached {
-                                th::STATUS_RELAY_SOFT
+                                th::c().status_relay_soft
                             } else {
-                                th::BG_ELEVATED
+                                th::c().bg_elevated
                             },
                             if self.active_transport.starts_with("p2p") {
-                                th::STATUS_P2P
+                                th::c().status_p2p
                             } else if p2p_attached {
-                                th::STATUS_RELAY
+                                th::c().status_relay
                             } else {
-                                th::TEXT_MUTED
+                                th::c().text_muted
                             },
                         ),
                     ]
@@ -11945,7 +12639,7 @@ impl RushHushApp {
                         "仅启动单个 easytier-core 进程；房内全员加入同频道 Game LAN 后自动切为 P2P 语音，否则无缝走 SFU 中转。".to_string()
                     })
                     .size(11)
-                    .color(th::TEXT_SECONDARY),
+                    .color(th::c().text_secondary),
                 ]
                 .spacing(6);
 
@@ -11954,7 +12648,7 @@ impl RushHushApp {
                     row![
                         text("游戏局域网会话 (TUN)")
                             .size(13)
-                            .color(th::TEXT_PRIMARY),
+                            .color(th::c().text_primary),
                         container("").width(Length::Fill),
                         pill(
                             if self.easytier_status.game_lan.running {
@@ -11963,14 +12657,14 @@ impl RushHushApp {
                                 "空闲"
                             },
                             if self.easytier_status.game_lan.running {
-                                th::STATUS_P2P_SOFT
+                                th::c().status_p2p_soft
                             } else {
-                                th::BG_ELEVATED
+                                th::c().bg_elevated
                             },
                             if self.easytier_status.game_lan.running {
-                                th::STATUS_P2P
+                                th::c().status_p2p
                             } else {
-                                th::TEXT_MUTED
+                                th::c().text_muted
                             },
                         ),
                     ]
@@ -11995,7 +12689,7 @@ impl RushHushApp {
                     ))
                     .size(11)
                     .font(th::MONO_FONT)
-                    .color(th::TEXT_SECONDARY),
+                    .color(th::c().text_secondary),
                     row![
                         button(text(if self.show_game_lan_logs { "隐藏日志" } else { "查看日志" }).size(11))
                             .padding([4, 10])
@@ -12040,11 +12734,11 @@ impl RushHushApp {
                             text(logs_text)
                                 .size(10)
                                 .font(th::MONO_FONT)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                         )
                         .padding(8)
                         .width(Length::Fill)
-                        .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0)),
+                        .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 6.0)),
                     );
                 }
 
@@ -12053,13 +12747,13 @@ impl RushHushApp {
                         container(voice_box_col)
                             .padding(12)
                             .width(Length::Fill)
-                            .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+                            .style(th::box_style(th::c().bg_input, th::c().border_subtle, 8.0)),
                     )
                     .push(
                         container(lan_box_col)
                             .padding(12)
                             .width(Length::Fill)
-                            .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+                            .style(th::box_style(th::c().bg_input, th::c().border_subtle, 8.0)),
                     )
                     .push(
                         row![
@@ -12074,14 +12768,14 @@ impl RushHushApp {
                 let mesh_card = container(mesh_col)
                     .padding(18)
                     .width(Length::Fill)
-                    .style(th::card_style(th::BORDER_SUBTLE));
+                    .style(th::card_style(th::c().border_subtle));
 
                 let dsp_card = container(
                     column![
                         row![
                             text("原生 Rust 降噪引擎（cpal WASAPI）")
                                 .size(15)
-                                .color(th::TEXT_PRIMARY),
+                                .color(th::c().text_primary),
                             container("").width(Length::Fill),
                             pill_mono(
                                 format!(
@@ -12089,20 +12783,20 @@ impl RushHushApp {
                                     dsp.default_backend.to_uppercase(),
                                     dsp.sample_rate_hz / 1000
                                 ),
-                                th::STATUS_P2P_SOFT,
-                                th::STATUS_P2P,
+                                th::c().status_p2p_soft,
+                                th::c().status_p2p,
                             ),
                         ]
                         .align_y(Alignment::Center),
                         text(format!("可用后端：{}", dsp.backends.join(", ")))
                             .size(12)
-                            .color(th::TEXT_SECONDARY),
+                            .color(th::c().text_secondary),
                         text(format!(
                             "处理帧长：{} samples (10ms) · 零 WebView 沙箱 · Opus LowDelay/Audio",
                             dsp.frame_samples
                         ))
                         .size(12)
-                        .color(th::TEXT_SECONDARY),
+                        .color(th::c().text_secondary),
                         text(format!(
                             "实时状态：{} · VAD {}% · 噪声门：{}",
                             if self.native_metrics.active {
@@ -12119,13 +12813,13 @@ impl RushHushApp {
                         ))
                         .size(12)
                         .font(th::MONO_FONT)
-                        .color(th::ACCENT_SFU),
+                        .color(th::c().accent_sfu),
                     ]
                     .spacing(8),
                 )
                 .padding(18)
                 .width(Length::Fill)
-                .style(th::card_style(th::BORDER_SUBTLE));
+                .style(th::card_style(th::c().border_subtle));
 
                 body = body.push(
                     scrollable(
@@ -12146,8 +12840,12 @@ impl RushHushApp {
                     };
                     panel_count += 1;
                     let header_row = row![
-                        text(&snap.name).size(14).color(th::TEXT_PRIMARY),
-                        pill_mono(snap.id.clone(), th::BG_RAIL, th::TEXT_MUTED),
+                        icon(Icon::Puzzle, 14.0, th::c().accent_sfu),
+                        text(&snap.name)
+                            .size(14)
+                            .font(th::UI_FONT_SEMIBOLD)
+                            .color(th::c().text_primary),
+                        pill_mono(snap.id.clone(), th::c().bg_rail, th::c().text_muted),
                         container("").width(Length::Fill),
                     ]
                     .spacing(8)
@@ -12167,7 +12865,7 @@ impl RushHushApp {
                         )
                         .padding(16)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE)),
+                        .style(th::card_style(th::c().border_subtle)),
                     );
                 }
                 if panel_count == 0 {
@@ -12176,7 +12874,7 @@ impl RushHushApp {
                             column![
                                 text("当前没有已启用插件提供工作区面板。")
                                     .size(13)
-                                    .color(th::TEXT_MUTED),
+                                    .color(th::c().text_muted),
                                 button(text("← 返回频道").size(12))
                                     .padding([6, 12])
                                     .style(th::btn_secondary(false))
@@ -12186,13 +12884,11 @@ impl RushHushApp {
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE)),
+                        .style(th::card_style(th::c().border_subtle)),
                     );
                 }
                 body = body.push(
-                    scrollable(container(panels_col).padding(20).width(Length::Fill))
-                        .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
-                        .style(th::dark_scrollable)
+                    slim_scrollable(container(panels_col).padding(20).width(Length::Fill))
                         .height(Length::Fill),
                 );
             }
@@ -12208,7 +12904,7 @@ impl RushHushApp {
                         .style(th::btn_secondary(self.game_lan_tab == GameLanSubTab::Config))
                         .on_press(Message::GameLanSubTabChanged(GameLanSubTab::Config)),
                     container("").width(Length::Fill),
-                    pill("房间隔离网与当前频道一致", th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                    pill("房间隔离网与当前频道一致", th::c().accent_sfu_soft, th::c().accent_sfu),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
@@ -12231,9 +12927,9 @@ impl RushHushApp {
                         _ => "unavailable",
                     };
                     let (b_bg, b_fg) = match self.easytier_status.backend.as_str() {
-                        "external" => (th::STATUS_P2P_SOFT, th::STATUS_P2P),
-                        "builtin" => (th::STATUS_RELAY_SOFT, th::STATUS_RELAY),
-                        _ => (th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                        "external" => (th::c().status_p2p_soft, th::c().status_p2p),
+                        "builtin" => (th::c().status_relay_soft, th::c().status_relay),
+                        _ => (th::c().status_danger_soft, th::c().status_danger),
                     };
 
                     let mut gl_col = column![
@@ -12242,14 +12938,14 @@ impl RushHushApp {
                                 row![
                                     text("游戏局域网联机（EasyTier TUN）")
                                         .size(15)
-                                        .color(th::TEXT_PRIMARY),
+                                        .color(th::c().text_primary),
                                     pill(format!("backend: {backend_label}"), b_bg, b_fg),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
                                 text("全局仅运行单个 EasyTier 进程；加入同频道 Game LAN 后，房内全员在网时语音自动附加为 P2P 直连。")
                                     .size(12)
-                                    .color(th::TEXT_SECONDARY),
+                                    .color(th::c().text_secondary),
                             ]
                             .spacing(3),
                             container("").width(Length::Fill),
@@ -12273,10 +12969,10 @@ impl RushHushApp {
                                     column![
                                         text("EasyTier 插件当前未启用或不可用")
                                             .size(13)
-                                            .color(th::STATUS_RELAY),
+                                            .color(th::c().status_relay),
                                         text("游戏局域网联机功能需要 rushhush.easytier 插件提供 mesh.easytier 能力。语音通话已自动回落至 SFU 中转。")
                                             .size(11)
-                                            .color(th::TEXT_SECONDARY),
+                                            .color(th::c().text_secondary),
                                     ]
                                     .spacing(3),
                                     container("").width(Length::Fill),
@@ -12290,7 +12986,7 @@ impl RushHushApp {
                             )
                             .padding(14)
                             .width(Length::Fill)
-                            .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 8.0)),
+                            .style(th::box_style(th::c().status_relay_soft, th::c().status_relay, 8.0)),
                         );
                     }
 
@@ -12314,14 +13010,14 @@ impl RushHushApp {
                                     "游戏 TUN: 空闲"
                                 },
                                 if self.easytier_status.game_lan.running {
-                                    th::STATUS_P2P_SOFT
+                                    th::c().status_p2p_soft
                                 } else {
-                                    th::BG_ELEVATED
+                                    th::c().bg_elevated
                                 },
                                 if self.easytier_status.game_lan.running {
-                                    th::STATUS_P2P
+                                    th::c().status_p2p
                                 } else {
-                                    th::TEXT_MUTED
+                                    th::c().text_muted
                                 },
                             ),
                             text(format!(
@@ -12340,19 +13036,19 @@ impl RushHushApp {
                             ))
                             .size(11)
                             .font(th::MONO_FONT)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                             container("").width(Length::Fill),
                             pill(
                                 voice_p2p_label,
                                 if self.active_transport.starts_with("p2p") {
-                                    th::STATUS_P2P_SOFT
+                                    th::c().status_p2p_soft
                                 } else {
-                                    th::BG_ELEVATED
+                                    th::c().bg_elevated
                                 },
                                 if self.active_transport.starts_with("p2p") {
-                                    th::STATUS_P2P
+                                    th::c().status_p2p
                                 } else {
-                                    th::TEXT_MUTED
+                                    th::c().text_muted
                                 },
                             ),
                         ]
@@ -12413,11 +13109,11 @@ impl RushHushApp {
                                 text(logs_text)
                                     .size(10)
                                     .font(th::MONO_FONT)
-                                    .color(th::TEXT_MUTED),
+                                    .color(th::c().text_muted),
                             )
                             .padding(8)
                             .width(Length::Fill)
-                            .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0)),
+                            .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 6.0)),
                         );
                     }
 
@@ -12425,15 +13121,15 @@ impl RushHushApp {
                         container(status_row_col)
                             .padding(12)
                             .width(Length::Fill)
-                            .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+                            .style(th::box_style(th::c().bg_input, th::c().border_subtle, 8.0)),
                     );
 
                     if !self.game_msg.is_empty() {
                         gl_col = gl_col.push(
-                            container(text(&self.game_msg).size(12).color(th::ACCENT_SFU))
+                            container(text(&self.game_msg).size(12).color(th::c().accent_sfu))
                                 .padding(10)
                                 .width(Length::Fill)
-                                .style(th::box_style(th::ACCENT_SFU_SOFT, th::ACCENT_SFU, 8.0)),
+                                .style(th::box_style(th::c().accent_sfu_soft, th::c().accent_sfu, 8.0)),
                         );
                     }
 
@@ -12444,15 +13140,15 @@ impl RushHushApp {
                                     text(format!("networkName: {}", t.network_name))
                                         .size(12)
                                         .font(th::MONO_FONT)
-                                        .color(th::TEXT_SECONDARY),
+                                        .color(th::c().text_secondary),
                                     text(format!("virtualIpv4: {}", t.virtual_ipv4))
                                         .size(12)
                                         .font(th::MONO_FONT)
-                                        .color(th::TEXT_SECONDARY),
+                                        .color(th::c().text_secondary),
                                     text(format!("kcpProxy: {} | mtu: {}", t.kcp_proxy, t.mtu))
                                         .size(12)
                                         .font(th::MONO_FONT)
-                                        .color(th::TEXT_SECONDARY),
+                                        .color(th::c().text_secondary),
                                     row![
                                         button(text(if self.game_lan_busy { "处理中..." } else { "启动联机 TUN" }).size(12))
                                             .padding([7, 14])
@@ -12494,7 +13190,7 @@ impl RushHushApp {
                             )
                             .padding(14)
                             .width(Length::Fill)
-                            .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 8.0)),
+                            .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 8.0)),
                         );
                     }
 
@@ -12504,11 +13200,11 @@ impl RushHushApp {
                                 text(&self.game_toml)
                                     .size(11)
                                     .font(th::MONO_FONT)
-                                    .color(th::TEXT_PRIMARY),
+                                    .color(th::c().text_primary),
                             )
                             .padding(12)
                             .width(Length::Fill)
-                            .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 8.0)),
+                            .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 8.0)),
                         );
                     }
 
@@ -12519,7 +13215,7 @@ impl RushHushApp {
                                     sub_bar,
                                     container(gl_col)
                                         .padding(18)
-                                        .style(th::card_style(th::BORDER_SUBTLE)),
+                                        .style(th::card_style(th::c().border_subtle)),
                                 ]
                                 .spacing(14),
                             )
@@ -12534,80 +13230,134 @@ impl RushHushApp {
 
             CenterTab::Settings => {
                 let sub_tabs = row![
-                    button(text("语音与音频").size(12))
-                        .padding([7, 12])
-                        .style(th::btn_nav_tab(self.settings_tab == SettingsTab::Audio, false))
-                        .on_press(Message::SettingsTabChanged(SettingsTab::Audio)),
-                    button(text("按键说话与窗口").size(12))
-                        .padding([7, 12])
-                        .style(th::btn_nav_tab(
-                            self.settings_tab == SettingsTab::PttWindow,
-                            false
-                        ))
-                        .on_press(Message::SettingsTabChanged(SettingsTab::PttWindow)),
-                    button(text("游戏悬浮窗").size(12))
-                        .padding([7, 12])
-                        .style(th::btn_nav_tab(
-                            self.settings_tab == SettingsTab::Overlay,
-                            false
-                        ))
-                        .on_press(Message::SettingsTabChanged(SettingsTab::Overlay)),
-                    button(text("插件管理").size(12))
-                        .padding([7, 12])
-                        .style(th::btn_nav_tab(
-                            self.settings_tab == SettingsTab::Plugins,
-                            false
-                        ))
-                        .on_press(Message::SettingsTabChanged(SettingsTab::Plugins)),
-                    button(text("服务器实例").size(12))
-                        .padding([7, 12])
-                        .style(th::btn_nav_tab(
-                            self.settings_tab == SettingsTab::Servers,
-                            false
-                        ))
-                        .on_press(Message::SettingsTabChanged(SettingsTab::Servers)),
-                    button(text("关于与 LGPL-3.0").size(12))
-                        .padding([7, 12])
-                        .style(th::btn_nav_tab(self.settings_tab == SettingsTab::About, false))
-                        .on_press(Message::SettingsTabChanged(SettingsTab::About)),
+                    button(
+                        row![
+                            icon(Icon::Palette, 13.0, if self.settings_tab == SettingsTab::Appearance { th::c().text_primary } else { th::c().text_muted }),
+                            text("外观与皮肤").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 11])
+                    .style(th::btn_nav_tab(
+                        self.settings_tab == SettingsTab::Appearance,
+                        false
+                    ))
+                    .on_press(Message::SettingsTabChanged(SettingsTab::Appearance)),
+                    button(
+                        row![
+                            icon(Icon::Mic, 13.0, if self.settings_tab == SettingsTab::Audio { th::c().text_primary } else { th::c().text_muted }),
+                            text("语音与音频").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 11])
+                    .style(th::btn_nav_tab(self.settings_tab == SettingsTab::Audio, false))
+                    .on_press(Message::SettingsTabChanged(SettingsTab::Audio)),
+                    button(
+                        row![
+                            icon(Icon::Keyboard, 13.0, if self.settings_tab == SettingsTab::PttWindow { th::c().text_primary } else { th::c().text_muted }),
+                            text("按键与窗口").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 11])
+                    .style(th::btn_nav_tab(
+                        self.settings_tab == SettingsTab::PttWindow,
+                        false
+                    ))
+                    .on_press(Message::SettingsTabChanged(SettingsTab::PttWindow)),
+                    button(
+                        row![
+                            icon(Icon::Layers, 13.0, if self.settings_tab == SettingsTab::Overlay { th::c().text_primary } else { th::c().text_muted }),
+                            text("悬浮窗").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 11])
+                    .style(th::btn_nav_tab(
+                        self.settings_tab == SettingsTab::Overlay,
+                        false
+                    ))
+                    .on_press(Message::SettingsTabChanged(SettingsTab::Overlay)),
+                    button(
+                        row![
+                            icon(Icon::Puzzle, 13.0, if self.settings_tab == SettingsTab::Plugins { th::c().text_primary } else { th::c().text_muted }),
+                            text("插件管理").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 11])
+                    .style(th::btn_nav_tab(
+                        self.settings_tab == SettingsTab::Plugins,
+                        false
+                    ))
+                    .on_press(Message::SettingsTabChanged(SettingsTab::Plugins)),
+                    button(
+                        row![
+                            icon(Icon::Server, 13.0, if self.settings_tab == SettingsTab::Servers { th::c().text_primary } else { th::c().text_muted }),
+                            text("服务器").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 11])
+                    .style(th::btn_nav_tab(
+                        self.settings_tab == SettingsTab::Servers,
+                        false
+                    ))
+                    .on_press(Message::SettingsTabChanged(SettingsTab::Servers)),
+                    button(
+                        row![
+                            icon(Icon::Info, 13.0, if self.settings_tab == SettingsTab::About { th::c().text_primary } else { th::c().text_muted }),
+                            text("关于").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 11])
+                    .style(th::btn_nav_tab(self.settings_tab == SettingsTab::About, false))
+                    .on_press(Message::SettingsTabChanged(SettingsTab::About)),
                     container("").width(Length::Fill),
-                    button(text("退出登录").size(12))
-                        .padding([6, 14])
-                        .style(th::btn_danger)
-                        .on_press(Message::Logout),
+                    button(
+                        row![
+                            icon(Icon::LogOut, 13.0, th::c().status_danger),
+                            text("退出登录").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(th::btn_danger)
+                    .on_press(Message::Logout),
                 ]
-                .spacing(6)
+                .spacing(5)
                 .align_y(Alignment::Center);
 
                 let tab_content: Element<'_, Message> = match self.settings_tab {
+                    SettingsTab::Appearance => self.view_settings_appearance(),
                     SettingsTab::Audio => {
-                        let mut meter = row![].spacing(3);
-                        let lvl = self.native_metrics.rms_level;
-                        for i in 0..18 {
-                            let active = lvl * 18.0 > i as f32;
-                            let bar_color = if active {
-                                if i > 13 {
-                                    th::STATUS_RELAY
-                                } else {
-                                    th::STATUS_P2P
-                                }
-                            } else {
-                                th::BG_SURFACE
-                            };
-                            meter = meter.push(
-                                container("")
-                                    .width(Length::Fill)
-                                    .height(10)
-                                    .style(th::box_style(bar_color, bar_color, 2.0)),
-                            );
-                        }
+                        let meter = canvas_widgets::view_audio_meter(
+                            &self.rms_history.iter().copied().collect::<Vec<_>>(),
+                            self.native_metrics.rms_level,
+                            self.native_metrics.vad_prob,
+                            self.gate_enabled,
+                            self.vad_threshold,
+                            self.native_metrics.gate_open,
+                            self.native_metrics.active,
+                            false,
+                        );
 
                         let devices_card = container(
                             column![
                                 row![
                                     text("原生音频设备（WASAPI）")
                                         .size(15)
-                                        .color(th::TEXT_PRIMARY),
+                                        .color(th::c().text_primary),
                                     container("").width(Length::Fill),
                                     button(text("刷新设备").size(11))
                                         .padding([4, 10])
@@ -12617,33 +13367,37 @@ impl RushHushApp {
                                 .align_y(Alignment::Center),
                                 row![
                                     column![
-                                        text("输入设备（麦克风）").size(11).color(th::TEXT_MUTED),
+                                        text("输入设备（麦克风）").size(11).color(th::c().text_muted),
                                         pick_list(
                                             self.input_devices.as_slice(),
                                             Some(&self.selected_input),
                                             Message::InputDeviceSelected,
                                         )
                                         .text_size(12)
-                                        .width(Length::Fill),
+                                        .width(Length::Fill)
+                                        .style(th::pick_list_style)
+                                        .menu_style(th::menu_style),
                                     ]
                                     .width(Length::Fill)
                                     .spacing(4),
                                     column![
-                                        text("输出设备（扬声器）").size(11).color(th::TEXT_MUTED),
+                                        text("输出设备（扬声器）").size(11).color(th::c().text_muted),
                                         pick_list(
                                             self.output_devices.as_slice(),
                                             Some(&self.selected_output),
                                             Message::OutputDeviceSelected,
                                         )
                                         .text_size(12)
-                                        .width(Length::Fill),
+                                        .width(Length::Fill)
+                                        .style(th::pick_list_style)
+                                        .menu_style(th::menu_style),
                                     ]
                                     .width(Length::Fill)
                                     .spacing(4),
                                 ]
                                 .spacing(14),
                                 row![
-                                    text("原生降噪回环试听").size(12).color(th::TEXT_SECONDARY),
+                                    text("原生降噪回环试听").size(12).color(th::c().text_secondary),
                                     container("").width(Length::Fill),
                                     button(
                                         text(if self.native_test_on {
@@ -12679,35 +13433,39 @@ impl RushHushApp {
                                 ))
                                 .size(11)
                                 .font(th::MONO_FONT)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                             ]
                             .spacing(10),
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE));
+                        .style(th::card_style(th::c().border_subtle));
 
                         let mut dsp_col = column![
-                            text("AI 降噪与音频处理").size(15).color(th::TEXT_PRIMARY),
+                            text("AI 降噪与音频处理").size(15).color(th::c().text_primary),
                             column![
-                                text("降噪模式（实时热切）").size(11).color(th::TEXT_MUTED),
+                                text("降噪模式（实时热切）").size(11).color(th::c().text_muted),
                                 pick_list(
                                     UiNoiseOption::ALL.as_slice(),
                                     Some(self.noise_mode),
                                     Message::NoiseModeChanged,
                                 )
                                 .text_size(12)
-                                .width(Length::Fill),
+                                .width(Length::Fill)
+                                .style(th::pick_list_style)
+                                .menu_style(th::menu_style),
                             ]
                             .spacing(4),
                             checkbox(self.high_pass_on)
                                 .label("80Hz 低切高通（抗喷麦）")
                                 .on_toggle(Message::HighPassToggled)
-                                .text_size(12),
+                                .text_size(12)
+                                .style(th::checkbox_style),
                             checkbox(self.gate_enabled)
                                 .label("VAD 噪声门（防键盘漏麦）")
                                 .on_toggle(Message::GateToggled)
-                                .text_size(12),
+                                .text_size(12)
+                                .style(th::checkbox_style),
                         ]
                         .spacing(10);
 
@@ -12715,7 +13473,7 @@ impl RushHushApp {
                             dsp_col = dsp_col.push(
                                 column![
                                     row![
-                                        text("VAD 门限阈值").size(11).color(th::TEXT_MUTED),
+                                        text("VAD 门限阈值").size(11).color(th::c().text_muted),
                                         container("").width(Length::Fill),
                                         text(format!(
                                             "{}%",
@@ -12723,14 +13481,15 @@ impl RushHushApp {
                                         ))
                                         .size(11)
                                         .font(th::MONO_FONT)
-                                        .color(th::ACCENT_SFU),
+                                        .color(th::c().accent_sfu),
                                     ],
                                     slider(
                                         0.05..=0.85,
                                         self.vad_threshold,
                                         Message::VadThresholdChanged
                                     )
-                                    .step(0.05_f32),
+                                    .step(0.05_f32)
+                                    .style(th::slider_style),
                                 ]
                                 .spacing(4),
                             );
@@ -12739,19 +13498,21 @@ impl RushHushApp {
                         let dsp_card = container(dsp_col)
                             .padding(18)
                             .width(Length::Fill)
-                            .style(th::card_style(th::BORDER_SUBTLE));
+                            .style(th::card_style(th::c().border_subtle));
 
                         let mut plugin_audio_col = column![
                             text("插件音效注入（Soundboard）")
                                 .size(15)
-                                .color(th::TEXT_PRIMARY),
+                                .font(th::UI_FONT_SEMIBOLD)
+                                .color(th::c().text_primary),
                             checkbox(self.allow_plugin_audio_inject)
                                 .label("允许已授权插件向语音频道注入短音效（voice.playClip）")
                                 .on_toggle(Message::AllowPluginAudioInjectToggled)
-                                .text_size(12),
+                                .text_size(12)
+                                .style(th::checkbox_style),
                             text("默认关闭；在降噪 / VAD 门限之后独立混入上行音频，不开启 WebView 麦克风权限。")
                                 .size(11)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                         ]
                         .spacing(10);
 
@@ -12759,22 +13520,23 @@ impl RushHushApp {
                             plugin_audio_col = plugin_audio_col.push(
                                 column![
                                     row![
-                                        text("插件音频增益").size(11).color(th::TEXT_MUTED),
+                                        text("插件音频增益").size(11).color(th::c().text_muted),
                                         container("").width(Length::Fill),
                                         text(format!(
                                             "{}%",
                                             (self.plugin_audio_gain * 100.0).round() as u32
                                         ))
                                         .size(11)
-                                        .font(th::MONO_FONT)
-                                        .color(th::ACCENT_SFU),
+                                        .font(th::NUMERIC_FONT)
+                                        .color(th::c().accent_sfu),
                                     ],
                                     slider(
                                         0.0..=1.0,
                                         self.plugin_audio_gain,
                                         Message::PluginAudioGainChanged,
                                     )
-                                    .step(0.05_f32),
+                                    .step(0.05_f32)
+                                    .style(th::slider_style),
                                 ]
                                 .spacing(4),
                             );
@@ -12783,20 +13545,22 @@ impl RushHushApp {
                         let plugin_audio_card = container(plugin_audio_col)
                             .padding(18)
                             .width(Length::Fill)
-                            .style(th::card_style(th::BORDER_SUBTLE));
+                            .style(th::card_style(th::c().border_subtle));
 
                         let bitrate_card = container(
                             column![
                                 text("发送音质与自适应码率")
                                     .size(15)
-                                    .color(th::TEXT_PRIMARY),
+                                    .color(th::c().text_primary),
                                 pick_list(
                                     UserBitratePref::ALL.as_slice(),
                                     Some(self.send_bitrate_pref),
                                     Message::SendBitratePrefChanged,
                                 )
                                 .text_size(12)
-                                .width(Length::Fill),
+                                .width(Length::Fill)
+                                .style(th::pick_list_style)
+                                .menu_style(th::menu_style),
                                 text({
                                     let eff = self.effective_audio_tier();
                                     let cap = self.channel_audio_cap();
@@ -12818,20 +13582,21 @@ impl RushHushApp {
                                 .font(th::MONO_FONT)
                                 .color(if self.adaptive_bitrate && self.adaptive_tier_cap.is_some()
                                 {
-                                    th::STATUS_RELAY
+                                    th::c().status_relay
                                 } else {
-                                    th::TEXT_MUTED
+                                    th::c().text_muted
                                 }),
                                 checkbox(self.adaptive_bitrate)
                                     .label("弱网自动降码率（高 RTT / 丢包）")
                                     .on_toggle(Message::AdaptiveBitrateToggled)
-                                    .text_size(12),
+                                    .text_size(12)
+                                    .style(th::checkbox_style),
                             ]
                             .spacing(10),
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE));
+                        .style(th::card_style(th::c().border_subtle));
 
                         column![devices_card, dsp_card, plugin_audio_card, bitrate_card]
                             .spacing(14)
@@ -12843,7 +13608,7 @@ impl RushHushApp {
                                 row![
                                     text("全局按键说话（Global PTT）")
                                         .size(15)
-                                        .color(th::TEXT_PRIMARY),
+                                        .color(th::c().text_primary),
                                     container("").width(Length::Fill),
                                     pill(
                                         if self.ptt_enabled {
@@ -12856,14 +13621,14 @@ impl RushHushApp {
                                             "已关闭"
                                         },
                                         if self.ptt_held {
-                                            th::STATUS_P2P_SOFT
+                                            th::c().status_p2p_soft
                                         } else {
-                                            th::BG_ELEVATED
+                                            th::c().bg_elevated
                                         },
                                         if self.ptt_held {
-                                            th::STATUS_P2P
+                                            th::c().status_p2p
                                         } else {
-                                            th::TEXT_MUTED
+                                            th::c().text_muted
                                         },
                                     ),
                                 ]
@@ -12873,7 +13638,7 @@ impl RushHushApp {
                                     .on_toggle(Message::PttToggled)
                                     .text_size(12),
                                 row![
-                                    text("热键").size(12).color(th::TEXT_SECONDARY),
+                                    text("热键").size(12).color(th::c().text_secondary),
                                     pick_list(
                                         self.ptt_keys.as_slice(),
                                         Some(&self.ptt_key),
@@ -12889,13 +13654,13 @@ impl RushHushApp {
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE));
+                        .style(th::card_style(th::c().border_subtle));
 
                         let ux_card = container(
                             column![
                                 text("提示音、悬浮窗与窗口行为")
                                     .size(15)
-                                    .color(th::TEXT_PRIMARY),
+                                    .color(th::c().text_primary),
                                 checkbox(self.cues_enabled)
                                     .label("启用事件提示音（加入/离开/静音/解除静音/关闭扬声器）")
                                     .on_toggle(Message::CuesToggled)
@@ -12928,7 +13693,7 @@ impl RushHushApp {
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE));
+                        .style(th::card_style(th::c().border_subtle));
 
                         column![ptt_card, ux_card].spacing(14).into()
                     }
@@ -12946,14 +13711,14 @@ impl RushHushApp {
                         };
                         let status_color = if self.overlay_window_id.is_some() {
                             if self.overlay_locked {
-                                th::STATUS_P2P
+                                th::c().status_p2p
                             } else {
-                                th::STATUS_RELAY
+                                th::c().status_relay
                             }
                         } else if self.overlay_enabled {
-                            th::ACCENT_SFU
+                            th::c().accent_sfu
                         } else {
-                            th::TEXT_MUTED
+                            th::c().text_muted
                         };
 
                         let control_card = container(
@@ -12961,12 +13726,12 @@ impl RushHushApp {
                                 row![
                                     text("游戏内透明悬浮窗（Overlay）")
                                         .size(15)
-                                        .color(th::TEXT_PRIMARY),
+                                        .color(th::c().text_primary),
                                     container("").width(Length::Fill),
                                     container(text(status_label).size(11).color(status_color))
                                         .padding([3, 8])
                                         .style(th::box_style(
-                                            th::BG_INPUT,
+                                            th::c().bg_input,
                                             status_color,
                                             999.0,
                                         )),
@@ -12974,7 +13739,7 @@ impl RushHushApp {
                                 .align_y(Alignment::Center),
                                 text("独立无边框全透明置顶窗口，不占任务栏与 Alt+Tab，支持鼠标穿透防误触与游戏内全局快捷键。")
                                     .size(12)
-                                    .color(th::TEXT_SECONDARY),
+                                    .color(th::c().text_secondary),
                                 checkbox(self.overlay_enabled)
                                     .label("启用游戏内悬浮窗")
                                     .on_toggle(Message::OverlayEnabledToggled)
@@ -13010,7 +13775,7 @@ impl RushHushApp {
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE));
+                        .style(th::card_style(th::c().border_subtle));
 
                         let mut anchor_row = row![].spacing(6);
                         for &anchor in OverlayAnchor::PRESETS {
@@ -13034,9 +13799,9 @@ impl RushHushApp {
 
                         let appearance_card = container(
                             column![
-                                text("位置与显示外观").size(15).color(th::TEXT_PRIMARY),
+                                text("位置与显示外观").size(15).color(th::c().text_primary),
                                 row![
-                                    text("屏幕停靠角落").size(12).color(th::TEXT_SECONDARY),
+                                    text("屏幕停靠角落").size(12).color(th::c().text_secondary),
                                     container("").width(Length::Fill),
                                     text(format!(
                                         "当前：{} ({:.0}, {:.0})",
@@ -13046,7 +13811,7 @@ impl RushHushApp {
                                     ))
                                     .size(11)
                                     .font(th::MONO_FONT)
-                                    .color(th::TEXT_MUTED),
+                                    .color(th::c().text_muted),
                                 ]
                                 .align_y(Alignment::Center),
                                 anchor_row,
@@ -13060,7 +13825,7 @@ impl RushHushApp {
                                     .text_size(12),
                                 column![
                                     row![
-                                        text("最大显示成员数").size(12).color(th::TEXT_SECONDARY),
+                                        text("最大显示成员数").size(12).color(th::c().text_secondary),
                                         container("").width(Length::Fill),
                                     ],
                                     max_row,
@@ -13068,7 +13833,7 @@ impl RushHushApp {
                                 .spacing(6),
                                 column![
                                     row![
-                                        text("胶囊不透明度").size(12).color(th::TEXT_SECONDARY),
+                                        text("胶囊不透明度").size(12).color(th::c().text_secondary),
                                         container("").width(Length::Fill),
                                         text(format!(
                                             "{}%",
@@ -13076,7 +13841,7 @@ impl RushHushApp {
                                         ))
                                         .size(11)
                                         .font(th::MONO_FONT)
-                                        .color(th::ACCENT_SFU),
+                                        .color(th::c().accent_sfu),
                                     ],
                                     slider(
                                         0.40..=1.0,
@@ -13091,7 +13856,7 @@ impl RushHushApp {
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE));
+                        .style(th::card_style(th::c().border_subtle));
 
                         let toggle_keys: Vec<String> = overlay::SUPPORTED_TOGGLE_HOTKEYS
                             .iter()
@@ -13106,12 +13871,12 @@ impl RushHushApp {
                             column![
                                 text("全局快捷键与兼容性说明")
                                     .size(15)
-                                    .color(th::TEXT_PRIMARY),
+                                    .color(th::c().text_primary),
                                 row![
                                     column![
                                         text("显示 / 隐藏悬浮窗")
                                             .size(11)
-                                            .color(th::TEXT_MUTED),
+                                            .color(th::c().text_muted),
                                         pick_list(
                                             toggle_keys,
                                             Some(self.overlay_toggle_hotkey.clone()),
@@ -13125,7 +13890,7 @@ impl RushHushApp {
                                     column![
                                         text("锁定 / 解锁拖动")
                                             .size(11)
-                                            .color(th::TEXT_MUTED),
+                                            .color(th::c().text_muted),
                                         pick_list(
                                             lock_keys,
                                             Some(self.overlay_lock_hotkey.clone()),
@@ -13141,17 +13906,17 @@ impl RushHushApp {
                                 container(
                                     text("提示：原生透明置顶窗口完美支持无边框全屏（Borderless Fullscreen）与窗口化游戏，且不注入任何游戏进程、无反作弊封号风险。独占全屏（Exclusive Fullscreen）下请将游戏切换为无边框窗口模式。")
                                         .size(11)
-                                        .color(th::TEXT_MUTED),
+                                        .color(th::c().text_muted),
                                 )
                                 .padding([8, 12])
                                 .width(Length::Fill)
-                                .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 6.0)),
+                                .style(th::box_style(th::c().bg_input, th::c().border_subtle, 6.0)),
                             ]
                             .spacing(10),
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE));
+                        .style(th::card_style(th::c().border_subtle));
 
                         column![control_card, appearance_card, hotkey_card]
                             .spacing(14)
@@ -13167,11 +13932,11 @@ impl RushHushApp {
                                 container(
                                     row![
                                         column![
-                                            text(&s.name).size(13).color(th::TEXT_PRIMARY),
+                                            text(&s.name).size(13).color(th::c().text_primary),
                                             text(&s.url)
                                                 .size(11)
                                                 .font(th::MONO_FONT)
-                                                .color(th::TEXT_MUTED),
+                                                .color(th::c().text_muted),
                                         ]
                                         .spacing(2),
                                         container("").width(Length::Fill),
@@ -13189,20 +13954,20 @@ impl RushHushApp {
                                 )
                                 .padding([8, 12])
                                 .width(Length::Fill)
-                                .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 6.0)),
+                                .style(th::box_style(th::c().bg_input, th::c().border_subtle, 6.0)),
                             );
                         }
 
                         container(
                             column![
-                                text("多服务器实例管理").size(15).color(th::TEXT_PRIMARY),
+                                text("多服务器实例管理").size(15).color(th::c().text_primary),
                                 text(format!(
                                     "配置文件路径：{}",
                                     config_store::config_path().display()
                                 ))
                                 .size(11)
                                 .font(th::MONO_FONT)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                                 srv_list,
                                 row![
                                     text_input("实例名称（可选）", &self.new_server_name)
@@ -13228,7 +13993,7 @@ impl RushHushApp {
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE))
+                        .style(th::card_style(th::c().border_subtle))
                         .into()
                     }
                     SettingsTab::About => {
@@ -13237,10 +14002,10 @@ impl RushHushApp {
                                 row![
                                     image(self.logo_handle.clone()).width(42).height(42),
                                     column![
-                                        text("RushHush Desktop").size(18).color(th::TEXT_PRIMARY),
+                                        text("RushHush Desktop").size(18).color(th::c().text_primary),
                                         text("版本 v0.1.0 · 纯 Rust 原生客户端 (iced 0.14 GPU UI)")
                                             .size(12)
-                                            .color(th::TEXT_MUTED),
+                                            .color(th::c().text_muted),
                                     ]
                                     .spacing(2),
                                 ]
@@ -13248,39 +14013,39 @@ impl RushHushApp {
                                 .align_y(Alignment::Center),
                                 text("零 WebView / 零 Electron / 零浏览器权限弹窗，内嵌原生 WASAPI 采集、DeepFilterNet3、RNNoise、纯 Rust WebRTC SFU 与双模 EasyTier P2P 语音传输。")
                                     .size(12)
-                                    .color(th::TEXT_SECONDARY),
+                                    .color(th::c().text_secondary),
                             ]
                             .spacing(12),
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::BORDER_SUBTLE));
+                        .style(th::card_style(th::c().border_subtle));
 
                         let lgpl_card = container(
                             column![
                                 row![
                                     text("EasyTier 独立 Sidecar 与 LGPL-3.0 合规声明")
                                         .size(15)
-                                        .color(th::TEXT_PRIMARY),
+                                        .color(th::c().text_primary),
                                     container("").width(Length::Fill),
-                                    pill("LGPL-3.0 隔离进程", th::STATUS_RELAY_SOFT, th::STATUS_RELAY),
+                                    pill("LGPL-3.0 隔离进程", th::c().status_relay_soft, th::c().status_relay),
                                 ]
                                 .align_y(Alignment::Center),
                                 text("1. RushHush Desktop 通过独立外部插件进程 rushhush-plugin-easytier（通过本机 IPC 管道通信）拉起 easytier-core / easytier-core.exe，不对其进行静态链接或代码合并。")
                                     .size(12)
-                                    .color(th::TEXT_SECONDARY),
+                                    .color(th::c().text_secondary),
                                 text("2. 插件仅通过版本化二进制帧协议与主程序交互，语音 (--no-tun) 与游戏联机 (TUN) 双会话独立隔离，满足 LGPL-3.0 对可替换独立组件的隔离要求。")
                                     .size(12)
-                                    .color(th::TEXT_SECONDARY),
+                                    .color(th::c().text_secondary),
                                 text("3. 用户可在 plugins/rushhush.easytier/ 目录自行替换或停用该插件；停用后主程序自动回落至 SFU 中转且不影响基础语音通话。")
                                     .size(12)
-                                    .color(th::TEXT_SECONDARY),
+                                    .color(th::c().text_secondary),
                             ]
                             .spacing(8),
                         )
                         .padding(18)
                         .width(Length::Fill)
-                        .style(th::card_style(th::STATUS_RELAY));
+                        .style(th::card_style(th::c().status_relay));
 
                         let licenses = [
                             ("iced 0.14", "MIT", "原生跨平台 GPU GUI 框架"),
@@ -13296,30 +14061,30 @@ impl RushHushApp {
                             ("EasyTier Core", "LGPL-3.0 (Plugin)", "rushhush-plugin-easytier 独立进程 P2P Mesh / 游戏局域网"),
                         ];
                         let mut lic_col =
-                            column![text("第三方开源组件与许可证").size(15).color(th::TEXT_PRIMARY)]
+                            column![text("第三方开源组件与许可证").size(15).color(th::c().text_primary)]
                                 .spacing(6);
                         for (name, lic, desc) in licenses {
                             lic_col = lic_col.push(
                                 container(
                                     row![
-                                        text(name).size(12).color(th::TEXT_PRIMARY).width(150),
-                                        pill(lic, th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                                        text(name).size(12).color(th::c().text_primary).width(150),
+                                        pill(lic, th::c().accent_sfu_soft, th::c().accent_sfu),
                                         container("").width(Length::Fill),
-                                        text(desc).size(11).color(th::TEXT_MUTED),
+                                        text(desc).size(11).color(th::c().text_muted),
                                     ]
                                     .spacing(10)
                                     .align_y(Alignment::Center),
                                 )
                                 .padding([7, 12])
                                 .width(Length::Fill)
-                                .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 6.0)),
+                                .style(th::box_style(th::c().bg_input, th::c().border_subtle, 6.0)),
                             );
                         }
 
                         let lic_card = container(lic_col)
                             .padding(18)
                             .width(Length::Fill)
-                            .style(th::card_style(th::BORDER_SUBTLE));
+                            .style(th::card_style(th::c().border_subtle));
 
                         column![about_card, lgpl_card, lic_card]
                             .spacing(14)
@@ -13331,13 +14096,10 @@ impl RushHushApp {
                     container(sub_tabs)
                         .padding([10, 20])
                         .width(Length::Fill)
-                        .style(th::box_style(th::BG_SIDEBAR, th::LINE_DIVIDER, 0.0)),
+                        .style(th::box_style(th::c().bg_sidebar, th::c().line_divider, 0.0)),
                 );
                 body = body.push(
-                    scrollable(container(tab_content).padding(20))
-                        .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
-                        .style(th::dark_scrollable)
-                        .height(Length::Fill),
+                    slim_scrollable(container(tab_content).padding(20)).height(Length::Fill),
                 );
             }
         }
@@ -13345,19 +14107,259 @@ impl RushHushApp {
         container(body)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(th::panel(th::BG_MAIN))
+            .style(th::panel(th::c().bg_main))
+            .into()
+    }
+
+    fn view_settings_appearance(&self) -> Element<'_, Message> {
+        let skins = self.skin_registry.list();
+        let mut grid = column![].spacing(12);
+        for pair in skins.chunks(2) {
+            let mut r = row![].spacing(12);
+            for skin in pair {
+                let active = skin.id() == self.active_skin_id;
+                let sw = skin.preview_swatches();
+                let preview = container(
+                    row![
+                        container("").width(16).height(46).style(th::panel(sw[0])),
+                        container("").width(34).height(46).style(th::panel(sw[1])),
+                        container(
+                            container("")
+                                .width(10)
+                                .height(10)
+                                .style(th::circle_fill(sw[3])),
+                        )
+                        .width(Length::Fill)
+                        .height(46)
+                        .align_x(Alignment::End)
+                        .align_y(Alignment::End)
+                        .padding(6)
+                        .style(th::panel(sw[2])),
+                    ],
+                )
+                .width(Length::Fill)
+                .clip(true)
+                .style(th::box_style(
+                    sw[0],
+                    th::c().border_subtle,
+                    th::c().radius_sm,
+                ));
+
+                let badge_txt = skin.category().label();
+                let (badge_bg, badge_fg) = match skin.category() {
+                    th::SkinStyleKind::Gaming => (th::c().status_p2p_soft, th::c().status_p2p),
+                    th::SkinStyleKind::Minimal => (th::c().accent_sfu_soft, th::c().accent_sfu),
+                    th::SkinStyleKind::Classic => (th::c().bg_elevated, th::c().text_secondary),
+                    th::SkinStyleKind::Custom => (th::c().status_relay_soft, th::c().status_relay),
+                };
+
+                let mut title_row = row![
+                    text(skin.name())
+                        .size(13)
+                        .font(th::UI_FONT_SEMIBOLD)
+                        .color(th::c().text_primary),
+                    pill(badge_txt, badge_bg, badge_fg),
+                    container("").width(Length::Fill),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if active {
+                    title_row = title_row.push(icon(Icon::Check, 15.0, th::c().status_p2p));
+                }
+
+                let card_body = column![
+                    preview,
+                    title_row,
+                    text(skin.description())
+                        .size(11)
+                        .color(th::c().text_muted),
+                ]
+                .spacing(8);
+
+                r = r.push(
+                    button(card_body)
+                        .padding(14)
+                        .width(Length::Fill)
+                        .style(th::btn_card_select(
+                            active,
+                            th::c().status_p2p,
+                            th::c().status_p2p_soft,
+                        ))
+                        .on_press(Message::SelectSkin(skin.id().to_string())),
+                );
+            }
+            if pair.len() == 1 {
+                r = r.push(container("").width(Length::Fill));
+            }
+            grid = grid.push(r);
+        }
+
+        let skins_card = container(
+            column![
+                row![
+                    column![
+                        text("界面皮肤与风格")
+                            .size(15)
+                            .font(th::UI_FONT_SEMIBOLD)
+                            .color(th::c().text_primary),
+                        text("在极简暗黑、电竞语聊、纯黑 OLED、午夜蓝、经典石墨灰及自定义皮肤间即时切换。")
+                            .size(12)
+                            .color(th::c().text_muted),
+                    ]
+                    .spacing(3),
+                    container("").width(Length::Fill),
+                    pill_mono(
+                        format!("{} 套皮肤", skins.len()),
+                        th::c().accent_sfu_soft,
+                        th::c().accent_sfu,
+                    ),
+                ]
+                .align_y(Alignment::Center),
+                grid,
+            ]
+            .spacing(14),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(th::card_style(th::c().border_subtle));
+
+        let layout_card = container(
+            column![
+                text("布局与密度")
+                    .size(15)
+                    .font(th::UI_FONT_SEMIBOLD)
+                    .color(th::c().text_primary),
+                row![
+                    column![
+                        text("紧凑间距模式").size(13).color(th::c().text_primary),
+                        text("略微收紧内边距与留白，适合小屏或高信息密度场景。")
+                            .size(11)
+                            .color(th::c().text_muted),
+                    ]
+                    .spacing(2),
+                    container("").width(Length::Fill),
+                    toggle_switch(
+                        self.ui_density_compact,
+                        Message::UiDensityChanged(!self.ui_density_compact),
+                    ),
+                ]
+                .align_y(Alignment::Center),
+                container("")
+                    .width(Length::Fill)
+                    .height(1)
+                    .style(th::panel(th::c().line_divider)),
+                row![
+                    column![
+                        text("默认展开右侧栏").size(13).color(th::c().text_primary),
+                        text("显示成员独立音量、隐私模式与在线列表（亦可在顶栏随时开关）。")
+                            .size(11)
+                            .color(th::c().text_muted),
+                    ]
+                    .spacing(2),
+                    container("").width(Length::Fill),
+                    toggle_switch(self.inspector_open, Message::ToggleInspector),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(th::card_style(th::c().border_subtle));
+
+        let skins_path = config_store::skins_dir();
+        let mut ext_col = column![
+            row![
+                text("自定义 JSON 皮肤扩展接口")
+                    .size(15)
+                    .font(th::UI_FONT_SEMIBOLD)
+                    .color(th::c().text_primary),
+                container("").width(Length::Fill),
+                pill(
+                    format!("自定义 {} 套", self.skin_registry.custom_count()),
+                    th::c().status_relay_soft,
+                    th::c().status_relay,
+                ),
+            ]
+            .align_y(Alignment::Center),
+            text(format!("皮肤目录：{}", skins_path.display()))
+                .size(11)
+                .font(th::MONO_FONT)
+                .color(th::c().text_muted),
+            text("将任意 *.json 皮肤文件放入上述目录（支持通过 base 字段继承内置皮肤，仅覆盖需要修改的颜色或圆角/阴影参数）。")
+                .size(11)
+                .color(th::c().text_secondary),
+            row![
+                button(
+                    row![
+                        icon(Icon::Download, 13.0, iced::Color::WHITE),
+                        text("导出当前皮肤 JSON 模板").size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 14])
+                .style(th::btn_primary)
+                .on_press(Message::ExportSkinTemplate),
+                button(
+                    row![
+                        icon(Icon::FolderOpen, 13.0, th::c().text_secondary),
+                        text("打开皮肤目录").size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 12])
+                .style(th::btn_secondary(false))
+                .on_press(Message::OpenSkinsFolder),
+                button(
+                    row![
+                        icon(Icon::Refresh, 13.0, th::c().text_secondary),
+                        text("重新扫描皮肤").size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 12])
+                .style(th::btn_secondary(false))
+                .on_press(Message::ReloadSkins),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10);
+
+        if let Some(msg) = &self.skin_notice {
+            ext_col = ext_col.push(
+                container(text(msg).size(11).color(th::c().status_p2p))
+                    .padding([7, 10])
+                    .width(Length::Fill)
+                    .style(th::box_style(
+                        th::c().status_p2p_soft,
+                        th::c().status_p2p,
+                        th::c().radius_sm,
+                    )),
+            );
+        }
+
+        let ext_card = container(ext_col)
+            .padding(18)
+            .width(Length::Fill)
+            .style(th::card_style(th::c().border_subtle));
+
+        column![skins_card, layout_card, ext_card]
+            .spacing(14)
             .into()
     }
 
     fn view_online_members_section(&self, compact_hint: bool) -> Element<'_, Message> {
         let mut mcol = column![
             row![
-                text("在线成员").size(13).color(th::TEXT_PRIMARY),
+                text("在线成员").size(13).color(th::c().text_primary),
                 container("").width(Length::Fill),
                 text(format!("{}", self.online_users.len()))
                     .size(11)
                     .font(th::MONO_FONT)
-                    .color(th::STATUS_P2P),
+                    .color(th::c().status_p2p),
             ]
             .align_y(Alignment::Center),
         ]
@@ -13367,13 +14369,13 @@ impl RushHushApp {
             mcol = mcol.push(
                 text("右键成员可 @TA、改名、角色管理或封禁")
                     .size(10)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             );
         }
 
         if self.online_users.is_empty() {
             mcol = mcol.push(
-                container(text("暂无在线成员").size(12).color(th::TEXT_MUTED)).padding([8, 0]),
+                container(text("暂无在线成员").size(12).color(th::c().text_muted)).padding([8, 0]),
             );
         } else {
             for u in &self.online_users {
@@ -13394,39 +14396,39 @@ impl RushHushApp {
                     .map(|(cid, sm)| (Some(cid), sm))
                     .unwrap_or((None, false));
                 let ring_color = if srv_muted {
-                    th::STATUS_DANGER
+                    th::c().status_danger
                 } else if speaking {
-                    th::STATUS_P2P
+                    th::c().status_p2p
                 } else {
                     iced::Color::TRANSPARENT
                 };
                 let role_tag = match u.role.as_str() {
-                    "owner" => Some(("房主", th::STATUS_RELAY, th::STATUS_RELAY_SOFT)),
-                    "admin" => Some(("管理", th::ACCENT_SFU, th::ACCENT_SFU_SOFT)),
-                    "moderator" => Some(("版主", th::STATUS_P2P, th::STATUS_P2P_SOFT)),
+                    "owner" => Some(("房主", th::c().status_relay, th::c().status_relay_soft)),
+                    "admin" => Some(("管理", th::c().accent_sfu, th::c().accent_sfu_soft)),
+                    "moderator" => Some(("版主", th::c().status_p2p, th::c().status_p2p_soft)),
                     _ => None,
                 };
                 let mut name_row = row![
                     dual_ring_avatar(
                         &u.display_name,
                         ring_color,
-                        th::BG_SIDEBAR,
+                        th::c().bg_sidebar,
                         if is_hovered {
-                            th::BG_ELEVATED
+                            th::c().bg_elevated
                         } else {
-                            th::BG_SURFACE
+                            th::c().bg_surface
                         },
                     ),
                     column![
                         text(&u.display_name).size(12).color(if is_hovered {
-                            th::TEXT_PRIMARY
+                            th::c().text_primary
                         } else {
-                            th::TEXT_SECONDARY
+                            th::c().text_secondary
                         }),
                         text(format!("@{}", u.username))
                             .size(10)
                             .font(th::MONO_FONT)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     ]
                     .spacing(1),
                     container("").width(Length::Fill),
@@ -13445,7 +14447,7 @@ impl RushHushApp {
                             .padding([5, 8])
                             .style(th::box_style(
                                 if is_hovered {
-                                    th::OPACITY_ACTIVE
+                                    th::c().opacity_active
                                 } else {
                                     iced::Color::TRANSPARENT
                                 },
@@ -13478,7 +14480,7 @@ impl RushHushApp {
             row![
                 text("确认信任服务器自定义插件公钥")
                     .size(16)
-                    .color(th::STATUS_RELAY),
+                    .color(th::c().status_relay),
                 container("").width(Length::Fill),
                 button(text("×").size(15))
                     .padding([2, 8])
@@ -13490,30 +14492,30 @@ impl RushHushApp {
                 "当前连接的服务器下发了一个非官方 Ed25519 签名公钥。确认后，仅对该服务器生效并持久化到本地信任列表；若不信任该服务器管理员，请点击拒绝。",
             )
             .size(12)
-            .color(th::TEXT_SECONDARY),
+            .color(th::c().text_secondary),
             container(
                 column![
                     text(format!("服务器：{} ({})", prompt.server_name, prompt.server_url))
                         .size(11)
-                        .color(th::TEXT_PRIMARY),
+                        .color(th::c().text_primary),
                     text(format!("插件库：{}", prompt.registry_url))
                         .size(11)
                         .font(th::MONO_FONT)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                     text(format!("密钥指纹 (keyId)：\n{}", prompt.key_id))
                         .size(11)
                         .font(th::MONO_FONT)
-                        .color(th::STATUS_RELAY),
+                        .color(th::c().status_relay),
                     text(format!("Ed25519 公钥 (Base64)：\n{}", prompt.public_key))
                         .size(11)
                         .font(th::MONO_FONT)
-                        .color(th::TEXT_SECONDARY),
+                        .color(th::c().text_secondary),
                 ]
                 .spacing(6),
             )
             .padding(12)
             .width(Length::Fill)
-            .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+            .style(th::box_style(th::c().bg_input, th::c().border_subtle, 8.0)),
         ]
         .spacing(12);
 
@@ -13524,7 +14526,7 @@ impl RushHushApp {
                     entry.name, entry.id, entry.version
                 ))
                 .size(12)
-                .color(th::ACCENT_SFU),
+                .color(th::c().accent_sfu),
             );
         }
         if let Some((_, rp)) = &prompt.pending_room_plugin {
@@ -13534,7 +14536,7 @@ impl RushHushApp {
                     rp.id, rp.version
                 ))
                 .size(12)
-                .color(th::ACCENT_SFU),
+                .color(th::c().accent_sfu),
             );
         }
 
@@ -13557,7 +14559,7 @@ impl RushHushApp {
             container(col)
                 .width(520)
                 .padding(22)
-                .style(th::box_style(th::BG_SIDEBAR, th::STATUS_RELAY, 10.0)),
+                .style(th::box_style(th::c().bg_sidebar, th::c().status_relay, 10.0)),
         )
         .on_press(Message::Noop);
 
@@ -13593,31 +14595,31 @@ impl RushHushApp {
             .is_some();
 
         let status_badge: Element<'a, Message> = if busy {
-            pill("验证中...", th::ACCENT_SFU_SOFT, th::ACCENT_SFU)
+            pill("验证中...", th::c().accent_sfu_soft, th::c().accent_sfu)
         } else if has_update {
-            pill("有新版本", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)
+            pill("有新版本", th::c().status_relay_soft, th::c().status_relay)
         } else if is_open_here {
-            pill("运行中", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+            pill("运行中", th::c().status_p2p_soft, th::c().status_p2p)
         } else if is_trusted {
-            pill_mono(format!("v{}", rp.version), th::STATUS_P2P_SOFT, th::STATUS_P2P)
+            pill_mono(format!("v{}", rp.version), th::c().status_p2p_soft, th::c().status_p2p)
         } else {
             pill_mono(
                 format!("v{}", rp.version),
-                th::BG_INPUT,
-                th::TEXT_MUTED,
+                th::c().bg_input,
+                th::c().text_muted,
             )
         };
 
         let open_btn = button(
             row![
-                text("🧩").size(11).color(th::ACCENT_SFU),
+                text("🧩").size(11).color(th::c().accent_sfu),
                 text(truncate_label(&rp.id, 16))
                     .size(11)
                     .font(th::MONO_FONT)
                     .color(if is_open_here {
-                        th::TEXT_PRIMARY
+                        th::c().text_primary
                     } else {
-                        th::TEXT_SECONDARY
+                        th::c().text_secondary
                     }),
                 container("").width(Length::Fill),
                 status_badge,
@@ -13674,12 +14676,12 @@ impl RushHushApp {
 
         let mut col = column![
             row![
-                text("房间插件").size(10).color(th::TEXT_MUTED),
+                text("房间插件").size(10).color(th::c().text_muted),
                 container("").width(Length::Fill),
                 text(format!("{} 项", rps.len()))
                     .size(10)
                     .font(th::MONO_FONT)
-                    .color(th::ACCENT_SFU),
+                    .color(th::c().accent_sfu),
             ]
             .align_y(Alignment::Center),
         ]
@@ -13711,9 +14713,9 @@ impl RushHushApp {
                         .size(11)
                         .font(th::MONO_FONT)
                         .color(if is_open_here {
-                            th::STATUS_P2P
+                            th::c().status_p2p
                         } else {
-                            th::TEXT_SECONDARY
+                            th::c().text_secondary
                         }),
                 )
                 .padding([4, 7])
@@ -13745,7 +14747,7 @@ impl RushHushApp {
         container(col)
             .padding(6)
             .width(Length::Fill)
-            .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 6.0))
+            .style(th::box_style(th::c().bg_recessed, th::c().border_subtle, 6.0))
             .into()
     }
 
@@ -13758,12 +14760,12 @@ impl RushHushApp {
             row![
                 text("频道推荐房间插件（点击后按需下载并校验，绝不自动运行）")
                     .size(11)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
                 container("").width(Length::Fill),
                 pill_mono(
                     format!("web-extension · {} 项", rps.len()),
-                    th::ACCENT_SFU_SOFT,
-                    th::ACCENT_SFU,
+                    th::c().accent_sfu_soft,
+                    th::c().accent_sfu,
                 ),
             ]
             .align_y(Alignment::Center),
@@ -13787,24 +14789,24 @@ impl RushHushApp {
                     text(format!("🧩 {}", rp.id))
                         .size(12)
                         .font(th::MONO_FONT)
-                        .color(th::TEXT_PRIMARY),
+                        .color(th::c().text_primary),
                     pill_mono(
                         format!("v{}", rp.version),
-                        th::BG_INPUT,
-                        th::TEXT_SECONDARY,
+                        th::c().bg_input,
+                        th::c().text_secondary,
                     ),
                     if has_update {
-                        pill("有新版本", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)
+                        pill("有新版本", th::c().status_relay_soft, th::c().status_relay)
                     } else if is_open_here {
-                        pill("已打开", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+                        pill("已打开", th::c().status_p2p_soft, th::c().status_p2p)
                     } else if let Some(perms) = &rp.permissions {
                         pill(
                             format!("{} 项权限", perms.len()),
-                            th::BG_INPUT,
-                            th::TEXT_MUTED,
+                            th::c().bg_input,
+                            th::c().text_muted,
                         )
                     } else {
-                        pill("沙箱插件", th::ACCENT_SFU_SOFT, th::ACCENT_SFU)
+                        pill("沙箱插件", th::c().accent_sfu_soft, th::c().accent_sfu)
                     },
                 ]
                 .spacing(6)
@@ -13817,7 +14819,7 @@ impl RushHushApp {
                     chip_col = chip_col.push(
                         text(format!("管理员备注（未验证）：{}", truncate_label(note, 48)))
                             .size(10)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     );
                 }
             }
@@ -13868,7 +14870,7 @@ impl RushHushApp {
             chips = chips.push(
                 container(chip_row)
                     .padding([6, 10])
-                    .style(th::box_style(th::BG_SIDEBAR, th::BORDER_SUBTLE, 8.0)),
+                    .style(th::box_style(th::c().bg_sidebar, th::c().border_subtle, 8.0)),
             );
         }
 
@@ -13882,7 +14884,7 @@ impl RushHushApp {
             container(bar_col)
                 .padding([8, 12])
                 .width(Length::Fill)
-                .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 8.0)),
+                .style(th::box_style(th::c().bg_recessed, th::c().border_subtle, 8.0)),
         )
         .padding(Padding {
             top: 8.0,
@@ -13920,9 +14922,9 @@ impl RushHushApp {
 
         let header = row![
             text(title_str).size(16).color(if is_reprompt {
-                th::STATUS_RELAY
+                th::c().status_relay
             } else {
-                th::TEXT_PRIMARY
+                th::c().text_primary
             }),
             container("").width(Length::Fill),
             button(text("×").size(15))
@@ -13939,7 +14941,7 @@ impl RushHushApp {
             let mut diff_col = column![
                 text("⚠ 检测到与上次批准记录存在安全差异，必须重新确认：")
                     .size(12)
-                    .color(th::STATUS_RELAY),
+                    .color(th::c().status_relay),
             ]
             .spacing(4);
             for reason in &modal.reasons {
@@ -13953,7 +14955,7 @@ impl RushHushApp {
                             ))
                             .size(11)
                             .font(th::MONO_FONT)
-                            .color(th::STATUS_DANGER),
+                            .color(th::c().status_danger),
                         );
                     }
                     RepromptReason::SignerKeyChanged {
@@ -13968,7 +14970,7 @@ impl RushHushApp {
                             ))
                             .size(11)
                             .font(th::MONO_FONT)
-                            .color(th::STATUS_DANGER),
+                            .color(th::c().status_danger),
                         );
                     }
                     RepromptReason::SignatureDowngraded { previous, current } => {
@@ -13979,7 +14981,7 @@ impl RushHushApp {
                                 current.as_str()
                             ))
                             .size(11)
-                            .color(th::STATUS_DANGER),
+                            .color(th::c().status_danger),
                         );
                     }
                     RepromptReason::PackageSourceChanged { previous, current } => {
@@ -13987,7 +14989,7 @@ impl RushHushApp {
                             text(format!("• 插件分发来源变化：\n  旧：{previous}\n  新：{current}"))
                                 .size(11)
                                 .font(th::MONO_FONT)
-                                .color(th::STATUS_RELAY),
+                                .color(th::c().status_relay),
                         );
                     }
                 }
@@ -13996,7 +14998,7 @@ impl RushHushApp {
                 container(diff_col)
                     .padding(10)
                     .width(Length::Fill)
-                    .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 8.0)),
+                    .style(th::box_style(th::c().status_relay_soft, th::c().status_relay, 8.0)),
             );
         }
 
@@ -14004,9 +15006,9 @@ impl RushHushApp {
         let host_mono = display_server_host(&modal.server_origin);
         let mut src_col = column![
             row![
-                text("来源服务器：").size(11).color(th::TEXT_MUTED),
-                text(&modal.server_name).size(12).color(th::TEXT_PRIMARY),
-                pill_mono(&host_mono, th::BG_SURFACE, th::ACCENT_SFU),
+                text("来源服务器：").size(11).color(th::c().text_muted),
+                text(&modal.server_name).size(12).color(th::c().text_primary),
+                pill_mono(&host_mono, th::c().bg_surface, th::c().accent_sfu),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -14018,18 +15020,18 @@ impl RushHushApp {
                 text(format!("服务端源：{}", modal.server_origin))
                     .size(10)
                     .font(th::MONO_FONT)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             );
         }
         if let (Some(ch_name), Some(ch_id)) = (&modal.channel_name, &modal.channel_id) {
             src_col = src_col.push(
                 row![
-                    text("声明频道：").size(11).color(th::TEXT_MUTED),
-                    text(ch_name).size(12).color(th::TEXT_PRIMARY),
+                    text("声明频道：").size(11).color(th::c().text_muted),
+                    text(ch_name).size(12).color(th::c().text_primary),
                     text(format!("({ch_id})"))
                         .size(10)
                         .font(th::MONO_FONT)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -14037,11 +15039,11 @@ impl RushHushApp {
         }
         src_col = src_col.push(
             row![
-                text("包来源：").size(11).color(th::TEXT_MUTED),
+                text("包来源：").size(11).color(th::c().text_muted),
                 pill(
                     modal.package_source.display_label(),
-                    th::ACCENT_SFU_SOFT,
-                    th::ACCENT_SFU,
+                    th::c().accent_sfu_soft,
+                    th::c().accent_sfu,
                 ),
             ]
             .spacing(6)
@@ -14051,14 +15053,14 @@ impl RushHushApp {
             text(modal.package_source.display_detail())
                 .size(10)
                 .font(th::MONO_FONT)
-                .color(th::TEXT_MUTED),
+                .color(th::c().text_muted),
         );
 
         content = content.push(
             container(src_col)
                 .padding(10)
                 .width(Length::Fill)
-                .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+                .style(th::box_style(th::c().bg_input, th::c().border_subtle, 8.0)),
         );
 
         // Signed manifest metadata block (spec §9.1: always from signed manifest.json!)
@@ -14066,16 +15068,16 @@ impl RushHushApp {
             row![
                 text(&modal.manifest.name)
                     .size(14)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                 pill_mono(
                     format!("v{}", modal.manifest.version),
-                    th::BG_SURFACE,
-                    th::TEXT_SECONDARY,
+                    th::c().bg_surface,
+                    th::c().text_secondary,
                 ),
                 pill(
                     "自定义界面插件（沙箱 WebView）",
-                    th::ACCENT_SFU_SOFT,
-                    th::ACCENT_SFU,
+                    th::c().accent_sfu_soft,
+                    th::c().accent_sfu,
                 ),
             ]
             .spacing(6)
@@ -14083,7 +15085,7 @@ impl RushHushApp {
             text(format!("插件 ID（已签名清单）：{}", modal.manifest.id))
                 .size(11)
                 .font(th::MONO_FONT)
-                .color(th::TEXT_SECONDARY),
+                .color(th::c().text_secondary),
         ]
         .spacing(4);
 
@@ -14092,21 +15094,21 @@ impl RushHushApp {
                 Some(u) => format!("作者：{} ({u})", author.name),
                 None => format!("作者：{}", author.name),
             };
-            meta_col = meta_col.push(text(author_line).size(11).color(th::TEXT_MUTED));
+            meta_col = meta_col.push(text(author_line).size(11).color(th::c().text_muted));
         }
         if let Some(hp) = &modal.manifest.homepage {
             meta_col = meta_col.push(
                 text(format!("主页：{hp}"))
                     .size(10)
                     .font(th::MONO_FONT)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             );
         }
         if !modal.manifest.description.trim().is_empty() {
             meta_col = meta_col.push(
                 text(&modal.manifest.description)
                     .size(11)
-                    .color(th::TEXT_SECONDARY),
+                    .color(th::c().text_secondary),
             );
         }
 
@@ -14114,43 +15116,43 @@ impl RushHushApp {
             container(meta_col)
                 .padding(10)
                 .width(Length::Fill)
-                .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 8.0)),
+                .style(th::box_style(th::c().bg_recessed, th::c().border_subtle, 8.0)),
         );
 
         // Signature status & signer block (spec §9.1)
         let (sig_badge, sig_warn, sig_border) = match modal.signature_status {
             SignatureStatus::Verified => (
-                pill("✓ 已验证签名", th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                pill("✓ 已验证签名", th::c().status_p2p_soft, th::c().status_p2p),
                 None,
-                th::BORDER_SUBTLE,
+                th::c().border_subtle,
             ),
             SignatureStatus::Untrusted => (
-                pill("⚠ 未验证签名", th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                pill("⚠ 未验证签名", th::c().status_danger_soft, th::c().status_danger),
                 Some("未验证 / 未签名，可能被篡改（仅开发者模式可达）"),
-                th::STATUS_DANGER,
+                th::c().status_danger,
             ),
             SignatureStatus::Unsigned => (
-                pill("⚠ 未签名插件", th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                pill("⚠ 未签名插件", th::c().status_danger_soft, th::c().status_danger),
                 Some("未验证 / 未签名，可能被篡改（仅开发者模式可达）"),
-                th::STATUS_DANGER,
+                th::c().status_danger,
             ),
         };
         let (signer_short, signer_label) =
             format_signer_display(modal.key_id.as_deref(), modal.signature_status);
         let mut sig_col = column![
             row![
-                text("签名校验状态：").size(11).color(th::TEXT_MUTED),
+                text("签名校验状态：").size(11).color(th::c().text_muted),
                 sig_badge,
             ]
             .spacing(6)
             .align_y(Alignment::Center),
             row![
-                text("签名者：").size(11).color(th::TEXT_MUTED),
+                text("签名者：").size(11).color(th::c().text_muted),
                 text(signer_short)
                     .size(11)
                     .font(th::MONO_FONT)
-                    .color(th::TEXT_PRIMARY),
-                pill(signer_label, th::BG_SURFACE, th::TEXT_SECONDARY),
+                    .color(th::c().text_primary),
+                pill(signer_label, th::c().bg_surface, th::c().text_secondary),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -14162,18 +15164,18 @@ impl RushHushApp {
                 text(format!("完整指纹：{full_kid}"))
                     .size(10)
                     .font(th::MONO_FONT)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             );
         }
         if let Some(warn) = sig_warn {
-            sig_col = sig_col.push(text(warn).size(11).color(th::STATUS_DANGER));
+            sig_col = sig_col.push(text(warn).size(11).color(th::c().status_danger));
         }
 
         content = content.push(
             container(sig_col)
                 .padding(10)
                 .width(Length::Fill)
-                .style(th::box_style(th::BG_INPUT, sig_border, 8.0)),
+                .style(th::box_style(th::c().bg_input, sig_border, 8.0)),
         );
 
         // Requested permissions block (spec §9.1 risk-labelled table)
@@ -14183,23 +15185,23 @@ impl RushHushApp {
                 modal.manifest.permissions.len()
             ))
             .size(12)
-            .color(th::TEXT_PRIMARY),
+            .color(th::c().text_primary),
         ]
         .spacing(6);
 
         if modal.manifest.permissions.is_empty() {
-            perm_col = perm_col.push(text("不请求任何权限").size(12).color(th::STATUS_P2P));
+            perm_col = perm_col.push(text("不请求任何权限").size(12).color(th::c().status_p2p));
         } else {
             for perm in &modal.manifest.permissions {
                 let info = permission_info(perm);
                 let (r_bg, r_fg) = match info.risk {
-                    PermissionRisk::High => (th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
-                    PermissionRisk::Medium => (th::STATUS_RELAY_SOFT, th::STATUS_RELAY),
-                    PermissionRisk::Low => (th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                    PermissionRisk::High => (th::c().status_danger_soft, th::c().status_danger),
+                    PermissionRisk::Medium => (th::c().status_relay_soft, th::c().status_relay),
+                    PermissionRisk::Low => (th::c().accent_sfu_soft, th::c().accent_sfu),
                 };
                 let is_added = added_perms.contains(perm.as_str());
                 let mut p_header = row![
-                    pill_mono(perm, th::BG_SURFACE, th::TEXT_PRIMARY),
+                    pill_mono(perm, th::c().bg_surface, th::c().text_primary),
                     pill(info.risk.label_zh(), r_bg, r_fg),
                 ]
                 .spacing(6)
@@ -14207,8 +15209,8 @@ impl RushHushApp {
                 if is_added {
                     p_header = p_header.push(pill(
                         "新增权限",
-                        th::STATUS_DANGER_SOFT,
-                        th::STATUS_DANGER,
+                        th::c().status_danger_soft,
+                        th::c().status_danger,
                     ));
                 }
                 perm_col = perm_col.push(
@@ -14217,18 +15219,18 @@ impl RushHushApp {
                             p_header,
                             text(info.description_zh)
                                 .size(11)
-                                .color(th::TEXT_SECONDARY),
+                                .color(th::c().text_secondary),
                         ]
                         .spacing(3),
                     )
                     .padding([6, 8])
                     .width(Length::Fill)
                     .style(th::box_style(
-                        th::BG_RECESSED,
+                        th::c().bg_recessed,
                         if is_added {
-                            th::STATUS_DANGER
+                            th::c().status_danger
                         } else {
-                            th::BORDER_SUBTLE
+                            th::c().border_subtle
                         },
                         6.0,
                     )),
@@ -14240,7 +15242,7 @@ impl RushHushApp {
             container(perm_col)
                 .padding(10)
                 .width(Length::Fill)
-                .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0)),
+                .style(th::box_style(th::c().bg_input, th::c().border_subtle, 8.0)),
         );
 
         // Untrusted admin note block (spec §9.1)
@@ -14250,14 +15252,14 @@ impl RushHushApp {
                     column![
                         text("管理员备注（来自服务器管理员，未经验证）")
                             .size(11)
-                            .color(th::STATUS_RELAY),
-                        text(note).size(12).color(th::TEXT_SECONDARY),
+                            .color(th::c().status_relay),
+                        text(note).size(12).color(th::c().text_secondary),
                     ]
                     .spacing(4),
                 )
                 .padding(10)
                 .width(Length::Fill)
-                .style(th::box_style(th::STATUS_RELAY_SOFT, th::BORDER_SUBTLE, 8.0)),
+                .style(th::box_style(th::c().status_relay_soft, th::c().border_subtle, 8.0)),
             );
         }
 
@@ -14271,7 +15273,7 @@ impl RushHushApp {
         .padding(2)
         .style(th::box_style(
             iced::Color::TRANSPARENT,
-            th::STATUS_DANGER,
+            th::c().status_danger,
             7.0,
         ));
 
@@ -14294,7 +15296,7 @@ impl RushHushApp {
         let footer = column![
             text("提示：按 Esc 或 Enter 将直接拒绝，拒绝后不会安装或执行任何插件代码。")
                 .size(10)
-                .color(th::TEXT_MUTED),
+                .color(th::c().text_muted),
             row![container("").width(Length::Fill), deny_btn, allow_btn]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -14306,7 +15308,7 @@ impl RushHushApp {
             container("")
                 .width(Length::Fill)
                 .height(1)
-                .style(th::panel(th::LINE_DIVIDER)),
+                .style(th::panel(th::c().line_divider)),
             scrollable(content)
                 .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
                 .style(th::dark_scrollable)
@@ -14315,17 +15317,17 @@ impl RushHushApp {
             container("")
                 .width(Length::Fill)
                 .height(1)
-                .style(th::panel(th::LINE_DIVIDER)),
+                .style(th::panel(th::c().line_divider)),
             footer,
         ]
         .spacing(12);
 
         let card_border = if modal.signature_status.is_dev_warning() {
-            th::STATUS_DANGER
+            th::c().status_danger
         } else if is_reprompt {
-            th::STATUS_RELAY
+            th::c().status_relay
         } else {
-            th::BORDER_STRONG
+            th::c().border_strong
         };
 
         let card = mouse_area(
@@ -14333,7 +15335,7 @@ impl RushHushApp {
                 .width(580)
                 .max_height(680)
                 .padding(20)
-                .style(th::box_style(th::BG_SIDEBAR, card_border, 12.0)),
+                .style(th::box_style(th::c().bg_sidebar, card_border, 12.0)),
         )
         .on_press(Message::Noop);
 
@@ -14352,12 +15354,12 @@ impl RushHushApp {
 
     fn view_settings_plugins(&self) -> Element<'_, Message> {
         let caps = self.plugin_host.active_capabilities();
-        let mut cap_pills = row![text("当前激活能力：").size(11).color(th::TEXT_MUTED)].spacing(6);
+        let mut cap_pills = row![text("当前激活能力：").size(11).color(th::c().text_muted)].spacing(6);
         if caps.is_empty() {
-            cap_pills = cap_pills.push(text("无").size(11).color(th::TEXT_MUTED));
+            cap_pills = cap_pills.push(text("无").size(11).color(th::c().text_muted));
         } else {
             for c in caps {
-                cap_pills = cap_pills.push(pill_mono(c, th::STATUS_P2P_SOFT, th::STATUS_P2P));
+                cap_pills = cap_pills.push(pill_mono(c, th::c().status_p2p_soft, th::c().status_p2p));
             }
         }
 
@@ -14365,8 +15367,8 @@ impl RushHushApp {
         let (source_pill, registry_url_line) = match &self.plugin_registry_resolved {
             Ok(resolved) => {
                 let (bg, fg) = match resolved.kind {
-                    RegistrySourceKind::Official => (th::STATUS_P2P_SOFT, th::STATUS_P2P),
-                    RegistrySourceKind::Custom { .. } => (th::STATUS_RELAY_SOFT, th::STATUS_RELAY),
+                    RegistrySourceKind::Official => (th::c().status_p2p_soft, th::c().status_p2p),
+                    RegistrySourceKind::Custom { .. } => (th::c().status_relay_soft, th::c().status_relay),
                 };
                 (
                     pill(resolved.source_badge(), bg, fg),
@@ -14374,25 +15376,25 @@ impl RushHushApp {
                 )
             }
             Err(err) => (
-                pill("插件库 URL 无效", th::STATUS_DANGER_SOFT, th::STATUS_DANGER),
+                pill("插件库 URL 无效", th::c().status_danger_soft, th::c().status_danger),
                 err.to_string(),
             ),
         };
 
         let mut source_row = row![
-            text("插件库来源：").size(11).color(th::TEXT_MUTED),
+            text("插件库来源：").size(11).color(th::c().text_muted),
             source_pill,
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
         if self.plugin_registry_loading {
-            source_row = source_row.push(pill("正在拉取索引...", th::ACCENT_SFU_SOFT, th::ACCENT_SFU));
+            source_row = source_row.push(pill("正在拉取索引...", th::c().accent_sfu_soft, th::c().accent_sfu));
         } else if self.plugin_registry_stale {
             source_row = source_row.push(pill(
                 "离线缓存 · 可能过期",
-                th::STATUS_RELAY_SOFT,
-                th::STATUS_RELAY,
+                th::c().status_relay_soft,
+                th::c().status_relay,
             ));
         }
 
@@ -14403,9 +15405,9 @@ impl RushHushApp {
                 .on_toggle(Message::TogglePluginDeveloperMode),
             container("").width(Length::Fill),
             if self.plugin_developer_mode {
-                pill("⚠ 开发者模式已开启", th::STATUS_DANGER_SOFT, th::STATUS_DANGER)
+                pill("⚠ 开发者模式已开启", th::c().status_danger_soft, th::c().status_danger)
             } else {
-                pill("严格验签模式", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+                pill("严格验签模式", th::c().status_p2p_soft, th::c().status_p2p)
             },
         ]
         .spacing(8)
@@ -14416,10 +15418,10 @@ impl RushHushApp {
                 column![
                     text("插件管理（Plugin V2 + V1 兼容宿主）")
                         .size(15)
-                        .color(th::TEXT_PRIMARY),
+                        .color(th::c().text_primary),
                     text("支持官方/服务器自定义插件库拉取、.rhplugin 安全解包与 Ed25519 严格验签。")
                         .size(12)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                 ]
                 .spacing(3),
                 container("").width(Length::Fill),
@@ -14449,7 +15451,7 @@ impl RushHushApp {
             text(format!("索引地址：{registry_url_line}"))
                 .size(11)
                 .font(th::MONO_FONT)
-                .color(th::TEXT_MUTED),
+                .color(th::c().text_muted),
             dev_toggle_row,
             cap_pills,
         ]
@@ -14460,19 +15462,19 @@ impl RushHushApp {
                 container(
                     text("⚠ 开发者模式已启用：可安装并加载未签名或未受信公钥签名的本地插件；但篡改文件、无效签名、路径穿越及已吊销公钥仍会被强制拒绝。")
                         .size(11)
-                        .color(th::STATUS_RELAY),
+                        .color(th::c().status_relay),
                 )
                 .padding(8)
                 .width(Length::Fill)
-                .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 6.0)),
+                .style(th::box_style(th::c().status_relay_soft, th::c().status_relay, 6.0)),
             );
         }
 
         if let Some((is_err, msg)) = &self.plugin_v2_notice {
             let (bg, fg) = if *is_err {
-                (th::STATUS_DANGER_SOFT, th::STATUS_DANGER)
+                (th::c().status_danger_soft, th::c().status_danger)
             } else {
-                (th::STATUS_P2P_SOFT, th::STATUS_P2P)
+                (th::c().status_p2p_soft, th::c().status_p2p)
             };
             header_col = header_col.push(
                 container(text(msg.as_str()).size(11).color(fg))
@@ -14485,7 +15487,7 @@ impl RushHushApp {
         let header_card = container(header_col)
             .padding(16)
             .width(Length::Fill)
-            .style(th::card_style(th::BORDER_SUBTLE));
+            .style(th::card_style(th::c().border_subtle));
 
         let mut list_col = column![header_card].spacing(12);
 
@@ -14515,7 +15517,7 @@ impl RushHushApp {
                     pending_keys.len()
                 ))
                 .size(12)
-                .color(th::STATUS_RELAY),
+                .color(th::c().status_relay),
             ]
             .spacing(8);
             for pk in pending_keys {
@@ -14529,7 +15531,7 @@ impl RushHushApp {
                         text(short_id)
                             .size(11)
                             .font(th::MONO_FONT)
-                            .color(th::TEXT_PRIMARY),
+                            .color(th::c().text_primary),
                         container("").width(Length::Fill),
                         button(text("查看并确认信任").size(11))
                             .padding([4, 10])
@@ -14544,7 +15546,7 @@ impl RushHushApp {
                 container(pk_col)
                     .padding(14)
                     .width(Length::Fill)
-                    .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 8.0)),
+                    .style(th::box_style(th::c().status_relay_soft, th::c().status_relay, 8.0)),
             );
         }
 
@@ -14559,7 +15561,7 @@ impl RushHushApp {
             let mut ck_col = column![
                 text("当前服务器已信任的自定义签名公钥")
                     .size(12)
-                    .color(th::TEXT_SECONDARY),
+                    .color(th::c().text_secondary),
             ]
             .spacing(6);
             for ck in confirmed_for_srv {
@@ -14573,10 +15575,10 @@ impl RushHushApp {
                         text(short_id)
                             .size(11)
                             .font(th::MONO_FONT)
-                            .color(th::TEXT_PRIMARY),
+                            .color(th::c().text_primary),
                         text(format!("确认于 {}", ck.confirmed_at))
                             .size(10)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                         container("").width(Length::Fill),
                         button(text("取消信任").size(11))
                             .padding([3, 8])
@@ -14598,7 +15600,7 @@ impl RushHushApp {
                 container(ck_col)
                     .padding(12)
                     .width(Length::Fill)
-                    .style(th::card_style(th::BORDER_SUBTLE)),
+                    .style(th::card_style(th::c().border_subtle)),
             );
         }
 
@@ -14607,11 +15609,11 @@ impl RushHushApp {
             let mut auth_header = row![
                 text("已授权房间插件（WebExtension 信任记录）")
                     .size(13)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                 container("").width(Length::Fill),
                 text(format!("{} 条", self.room_plugin_trust_store.records.len()))
                     .size(11)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -14636,7 +15638,7 @@ impl RushHushApp {
                 auth_section = auth_section.push(
                     text("尚未授权任何房间插件或沙箱 WebExtension。首次点击频道内房间插件时将弹出权限确认框。")
                         .size(12)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                 );
             } else {
                 for rec in &self.room_plugin_trust_store.records {
@@ -14646,17 +15648,17 @@ impl RushHushApp {
                         .is_some_and(|m| m.server_origin == rec.server_origin);
                     let (sig_lbl, sig_bg, sig_fg) = match rec.signature_status {
                         SignatureStatus::Verified => {
-                            ("已验签", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+                            ("已验签", th::c().status_p2p_soft, th::c().status_p2p)
                         }
                         SignatureStatus::Untrusted => (
                             "⚠ 未受信签名",
-                            th::STATUS_DANGER_SOFT,
-                            th::STATUS_DANGER,
+                            th::c().status_danger_soft,
+                            th::c().status_danger,
                         ),
                         SignatureStatus::Unsigned => (
                             "⚠ 未签名",
-                            th::STATUS_DANGER_SOFT,
-                            th::STATUS_DANGER,
+                            th::c().status_danger_soft,
+                            th::c().status_danger,
                         ),
                     };
                     let origin_label = if rec.server_origin == LOCAL_SERVER_ORIGIN {
@@ -14678,37 +15680,37 @@ impl RushHushApp {
                             } else {
                                 rec.package_source_label.as_str()
                             },
-                            th::ACCENT_SFU_SOFT,
-                            th::ACCENT_SFU,
+                            th::c().accent_sfu_soft,
+                            th::c().accent_sfu,
                         ),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center);
                     if is_open {
-                        badges = badges.push(pill("运行中", th::STATUS_P2P_SOFT, th::STATUS_P2P));
+                        badges = badges.push(pill("运行中", th::c().status_p2p_soft, th::c().status_p2p));
                     }
                     if let Some(kid) = &rec.key_id {
                         let (short_kid, _) =
                             format_signer_display(Some(kid.as_str()), rec.signature_status);
-                        badges = badges.push(pill_mono(short_kid, th::BG_INPUT, th::TEXT_MUTED));
+                        badges = badges.push(pill_mono(short_kid, th::c().bg_input, th::c().text_muted));
                     }
 
                     let mut rec_col = column![
                         row![
                             column![
                                 row![
-                                    text(display_name).size(13).color(th::TEXT_PRIMARY),
+                                    text(display_name).size(13).color(th::c().text_primary),
                                     text(format!("v{}", rec.version))
                                         .size(11)
                                         .font(th::MONO_FONT)
-                                        .color(th::TEXT_MUTED),
+                                        .color(th::c().text_muted),
                                 ]
                                 .spacing(6)
                                 .align_y(Alignment::Center),
                                 text(format!("{}  ·  {}", rec.plugin_id, origin_label))
                                     .size(11)
                                     .font(th::MONO_FONT)
-                                    .color(th::TEXT_MUTED),
+                                    .color(th::c().text_muted),
                             ]
                             .spacing(2),
                             container("").width(Length::Fill),
@@ -14730,13 +15732,13 @@ impl RushHushApp {
                         rec_col = rec_col.push(
                             text("已授权限：无权限")
                                 .size(11)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                         );
                     } else {
                         let mut p_row =
-                            row![text("已授权限：").size(11).color(th::TEXT_MUTED)].spacing(5);
+                            row![text("已授权限：").size(11).color(th::c().text_muted)].spacing(5);
                         for p in &rec.granted_permissions {
-                            p_row = p_row.push(pill_mono(p, th::BG_INPUT, th::TEXT_SECONDARY));
+                            p_row = p_row.push(pill_mono(p, th::c().bg_input, th::c().text_secondary));
                         }
                         rec_col = rec_col.push(p_row);
                     }
@@ -14749,7 +15751,7 @@ impl RushHushApp {
                         text(format!("批准时间：{}{}  ·  来源：{}", rec.approved_at, ch_summary, rec.package_source))
                             .size(10)
                             .font(th::MONO_FONT)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     );
 
                     auth_section = auth_section.push(
@@ -14757,11 +15759,11 @@ impl RushHushApp {
                             .padding(12)
                             .width(Length::Fill)
                             .style(th::box_style(
-                                th::BG_RECESSED,
+                                th::c().bg_recessed,
                                 if rec.signature_status.is_dev_warning() {
-                                    th::STATUS_DANGER
+                                    th::c().status_danger
                                 } else {
-                                    th::BORDER_SUBTLE
+                                    th::c().border_subtle
                                 },
                                 8.0,
                             )),
@@ -14773,7 +15775,7 @@ impl RushHushApp {
                 container(auth_section)
                     .padding(16)
                     .width(Length::Fill)
-                    .style(th::card_style(th::BORDER_SUBTLE)),
+                    .style(th::card_style(th::c().border_subtle)),
             );
         }
 
@@ -14791,11 +15793,11 @@ impl RushHushApp {
             row![
                 text("已安装插件包（.rhplugin）")
                     .size(13)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                 container("").width(Length::Fill),
                 text(format!("{} 个", self.installed_v2_plugins.len()))
                     .size(11)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             ]
             .align_y(Alignment::Center),
         ]
@@ -14805,7 +15807,7 @@ impl RushHushApp {
             installed_section = installed_section.push(
                 text("尚未安装任何 .rhplugin 插件包，可从下方插件库或本地文件安装。")
                     .size(12)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             );
         } else {
             for rec in &self.installed_v2_plugins {
@@ -14824,26 +15826,26 @@ impl RushHushApp {
                     .and_then(|s| s.signature_status)
                     .unwrap_or(rec.signature_status);
                 let (sig_label, sig_bg, sig_fg) = match effective_sig_status {
-                    SignatureStatus::Verified => ("已验签", th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                    SignatureStatus::Verified => ("已验签", th::c().status_p2p_soft, th::c().status_p2p),
                     SignatureStatus::Untrusted if self.plugin_developer_mode => (
                         "⚠ 未受信签名 · 开发者模式",
-                        th::STATUS_RELAY_SOFT,
-                        th::STATUS_RELAY,
+                        th::c().status_relay_soft,
+                        th::c().status_relay,
                     ),
                     SignatureStatus::Untrusted => (
                         "⛔ 未受信签名 · 已拦截（需开发者模式）",
-                        th::STATUS_DANGER_SOFT,
-                        th::STATUS_DANGER,
+                        th::c().status_danger_soft,
+                        th::c().status_danger,
                     ),
                     SignatureStatus::Unsigned if self.plugin_developer_mode => (
                         "⚠ 未签名插件 · 开发者模式风险",
-                        th::STATUS_DANGER_SOFT,
-                        th::STATUS_DANGER,
+                        th::c().status_danger_soft,
+                        th::c().status_danger,
                     ),
                     SignatureStatus::Unsigned => (
                         "⛔ 未签名 · 已拦截（需开发者模式）",
-                        th::STATUS_DANGER_SOFT,
-                        th::STATUS_DANGER,
+                        th::c().status_danger_soft,
+                        th::c().status_danger,
                     ),
                 };
 
@@ -14959,7 +15961,7 @@ impl RushHushApp {
                 );
 
                 let mut badges = row![
-                    pill(kind_label, th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                    pill(kind_label, th::c().accent_sfu_soft, th::c().accent_sfu),
                     pill(sig_label, sig_bg, sig_fg),
                 ]
                 .spacing(6)
@@ -14967,22 +15969,22 @@ impl RushHushApp {
                 if let Some(snap) = live_snap {
                     let (st_label, st_bg, st_fg) = match &snap.state {
                         PluginRuntimeState::Running => {
-                            ("运行中", th::STATUS_P2P_SOFT, th::STATUS_P2P)
+                            ("运行中", th::c().status_p2p_soft, th::c().status_p2p)
                         }
                         PluginRuntimeState::Starting => {
-                            ("启动中", th::ACCENT_SFU_SOFT, th::ACCENT_SFU)
+                            ("启动中", th::c().accent_sfu_soft, th::c().accent_sfu)
                         }
                         PluginRuntimeState::Stopped => {
-                            ("已停止", th::BG_ELEVATED, th::TEXT_MUTED)
+                            ("已停止", th::c().bg_elevated, th::c().text_muted)
                         }
                         PluginRuntimeState::Disabled => {
-                            ("已停用", th::BG_ELEVATED, th::TEXT_MUTED)
+                            ("已停用", th::c().bg_elevated, th::c().text_muted)
                         }
                         PluginRuntimeState::Crashed(_) => {
-                            ("已崩溃", th::STATUS_DANGER_SOFT, th::STATUS_DANGER)
+                            ("已崩溃", th::c().status_danger_soft, th::c().status_danger)
                         }
                         PluginRuntimeState::BuiltinActive => {
-                            ("内置兜底", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)
+                            ("内置兜底", th::c().status_relay_soft, th::c().status_relay)
                         }
                     };
                     badges = badges.push(pill(st_label, st_bg, st_fg));
@@ -14993,25 +15995,25 @@ impl RushHushApp {
                     } else {
                         kid.clone()
                     };
-                    badges = badges.push(pill_mono(short, th::BG_INPUT, th::TEXT_MUTED));
+                    badges = badges.push(pill_mono(short, th::c().bg_input, th::c().text_muted));
                 }
 
                 let mut card_col = column![
                     row![
                         column![
                             row![
-                                text(&rec.name).size(13).color(th::TEXT_PRIMARY),
+                                text(&rec.name).size(13).color(th::c().text_primary),
                                 text(format!("v{}", rec.version))
                                     .size(11)
                                     .font(th::MONO_FONT)
-                                    .color(th::TEXT_MUTED),
+                                    .color(th::c().text_muted),
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center),
                             text(&rec.id)
                                 .size(11)
                                 .font(th::MONO_FONT)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                         ]
                         .spacing(2),
                         container("").width(Length::Fill),
@@ -15027,13 +16029,13 @@ impl RushHushApp {
                     card_col = card_col.push(
                         text(&rec.description)
                             .size(11)
-                            .color(th::TEXT_SECONDARY),
+                            .color(th::c().text_secondary),
                     );
                 }
                 if !rec.permissions.is_empty() {
-                    let mut p_row = row![text("权限：").size(11).color(th::TEXT_MUTED)].spacing(5);
+                    let mut p_row = row![text("权限：").size(11).color(th::c().text_muted)].spacing(5);
                     for p in &rec.permissions {
-                        p_row = p_row.push(pill_mono(p, th::BG_INPUT, th::TEXT_SECONDARY));
+                        p_row = p_row.push(pill_mono(p, th::c().bg_input, th::c().text_secondary));
                     }
                     card_col = card_col.push(p_row);
                 }
@@ -15041,23 +16043,23 @@ impl RushHushApp {
                     text(format!("目录：{}", rec.package_dir.display()))
                         .size(10)
                         .font(th::MONO_FONT)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                 );
 
                 if let Some(snap) = live_snap {
                     if let Some(err) = &snap.error {
                         card_col = card_col.push(
-                            container(text(format!("运行错误：{err}")).size(11).color(th::STATUS_DANGER))
+                            container(text(format!("运行错误：{err}")).size(11).color(th::c().status_danger))
                                 .padding(8)
                                 .width(Length::Fill)
-                                .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+                                .style(th::box_style(th::c().status_danger_soft, th::c().status_danger, 6.0)),
                         );
                     } else if let PluginRuntimeState::Crashed(err) = &snap.state {
                         card_col = card_col.push(
-                            container(text(format!("崩溃原因：{err}")).size(11).color(th::STATUS_DANGER))
+                            container(text(format!("崩溃原因：{err}")).size(11).color(th::c().status_danger))
                                 .padding(8)
                                 .width(Length::Fill)
-                                .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+                                .style(th::box_style(th::c().status_danger_soft, th::c().status_danger, 6.0)),
                         );
                     }
                     if snap.state == PluginRuntimeState::Running {
@@ -15075,15 +16077,15 @@ impl RushHushApp {
                 }
 
                 let border = if effective_sig_status.is_dev_warning() {
-                    th::STATUS_DANGER
+                    th::c().status_danger
                 } else {
-                    th::BORDER_SUBTLE
+                    th::c().border_subtle
                 };
                 installed_section = installed_section.push(
                     container(card_col)
                         .padding(12)
                         .width(Length::Fill)
-                        .style(th::box_style(th::BG_RECESSED, border, 8.0)),
+                        .style(th::box_style(th::c().bg_recessed, border, 8.0)),
                 );
             }
         }
@@ -15092,7 +16094,7 @@ impl RushHushApp {
             container(installed_section)
                 .padding(16)
                 .width(Length::Fill)
-                .style(th::card_style(th::BORDER_SUBTLE)),
+                .style(th::card_style(th::c().border_subtle)),
         );
 
         // Section 2: Available Registry Plugins
@@ -15105,7 +16107,7 @@ impl RushHushApp {
                         .unwrap_or_else(|| "插件库可用插件".to_string())
                 )
                 .size(13)
-                .color(th::TEXT_PRIMARY),
+                .color(th::c().text_primary),
                 container("").width(Length::Fill),
                 text(
                     self.plugin_registry_index
@@ -15115,7 +16117,7 @@ impl RushHushApp {
                 )
                 .size(11)
                 .font(th::MONO_FONT)
-                .color(th::TEXT_MUTED),
+                .color(th::c().text_muted),
             ]
             .align_y(Alignment::Center),
         ]
@@ -15123,10 +16125,10 @@ impl RushHushApp {
 
         if let Some(err) = &self.plugin_registry_error {
             reg_section = reg_section.push(
-                container(text(format!("拉取插件库失败：{err}")).size(11).color(th::STATUS_DANGER))
+                container(text(format!("拉取插件库失败：{err}")).size(11).color(th::c().status_danger))
                     .padding(8)
                     .width(Length::Fill)
-                    .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+                    .style(th::box_style(th::c().status_danger_soft, th::c().status_danger, 6.0)),
             );
         } else if let Some(reason) = &self.plugin_registry_stale_reason {
             if self.plugin_registry_stale {
@@ -15134,11 +16136,11 @@ impl RushHushApp {
                     container(
                         text(format!("无法连接远端插件库（{reason}），当前展示本地隔离缓存。"))
                             .size(11)
-                            .color(th::STATUS_RELAY),
+                            .color(th::c().status_relay),
                     )
                     .padding(8)
                     .width(Length::Fill)
-                    .style(th::box_style(th::STATUS_RELAY_SOFT, th::STATUS_RELAY, 6.0)),
+                    .style(th::box_style(th::c().status_relay_soft, th::c().status_relay, 6.0)),
                 );
             }
         }
@@ -15153,7 +16155,7 @@ impl RushHushApp {
                         "当前插件库共 {total_entries} 条发布记录，但均与当前客户端版本 (v{host_version}) 或平台 ({target_key}) 不兼容或已撤回。"
                     )
                 };
-                reg_section = reg_section.push(text(msg).size(12).color(th::TEXT_MUTED));
+                reg_section = reg_section.push(text(msg).size(12).color(th::c().text_muted));
             } else {
                 let effective_ks = self.plugin_trust_store.effective_keyset_for_server(
                     if self.server_info.is_some() {
@@ -15185,25 +16187,25 @@ impl RushHushApp {
 
                     let (key_label, key_bg, key_fg, is_revoked) =
                         if effective_ks.revoked_keys.contains(&entry.key_id) {
-                            ("密钥已吊销", th::STATUS_DANGER_SOFT, th::STATUS_DANGER, true)
+                            ("密钥已吊销", th::c().status_danger_soft, th::c().status_danger, true)
                         } else if effective_ks.trusted_keys.contains_key(&entry.key_id) {
-                            ("签名密钥已受信", th::STATUS_P2P_SOFT, th::STATUS_P2P, false)
+                            ("签名密钥已受信", th::c().status_p2p_soft, th::c().status_p2p, false)
                         } else if pending_ids.contains(&entry.key_id) {
                             (
                                 "需确认服务器公钥",
-                                th::STATUS_RELAY_SOFT,
-                                th::STATUS_RELAY,
+                                th::c().status_relay_soft,
+                                th::c().status_relay,
                                 false,
                             )
                         } else if self.plugin_developer_mode {
                             (
                                 "未受信公钥（开发者模式可装）",
-                                th::STATUS_RELAY_SOFT,
-                                th::STATUS_RELAY,
+                                th::c().status_relay_soft,
+                                th::c().status_relay,
                                 false,
                             )
                         } else {
-                            ("公钥未受信", th::STATUS_DANGER_SOFT, th::STATUS_DANGER, false)
+                            ("公钥未受信", th::c().status_danger_soft, th::c().status_danger, false)
                         };
 
                     let action_btn = if is_revoked {
@@ -15240,22 +16242,22 @@ impl RushHushApp {
                         row![
                             column![
                                 row![
-                                    text(&entry.name).size(13).color(th::TEXT_PRIMARY),
+                                    text(&entry.name).size(13).color(th::c().text_primary),
                                     text(format!("v{}", entry.version))
                                         .size(11)
                                         .font(th::MONO_FONT)
-                                        .color(th::TEXT_MUTED),
+                                        .color(th::c().text_muted),
                                     text(api_client::format_file_size(entry.size))
                                         .size(11)
                                         .font(th::MONO_FONT)
-                                        .color(th::TEXT_MUTED),
+                                        .color(th::c().text_muted),
                                 ]
                                 .spacing(6)
                                 .align_y(Alignment::Center),
                                 text(&entry.id)
                                     .size(11)
                                     .font(th::MONO_FONT)
-                                    .color(th::TEXT_MUTED),
+                                    .color(th::c().text_muted),
                             ]
                             .spacing(2),
                             container("").width(Length::Fill),
@@ -15264,7 +16266,7 @@ impl RushHushApp {
                         .spacing(8)
                         .align_y(Alignment::Center),
                         row![
-                            pill(kind_label, th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                            pill(kind_label, th::c().accent_sfu_soft, th::c().accent_sfu),
                             pill(key_label, key_bg, key_fg),
                         ]
                         .spacing(6),
@@ -15272,14 +16274,14 @@ impl RushHushApp {
                     .spacing(6);
 
                     if let Some(desc) = entry.summary.as_deref().or(entry.description.as_deref()) {
-                        card_col = card_col.push(text(desc).size(11).color(th::TEXT_SECONDARY));
+                        card_col = card_col.push(text(desc).size(11).color(th::c().text_secondary));
                     }
                     if let Some(perms) = &entry.permissions {
                         if !perms.is_empty() {
                             let mut p_row =
-                                row![text("权限：").size(11).color(th::TEXT_MUTED)].spacing(5);
+                                row![text("权限：").size(11).color(th::c().text_muted)].spacing(5);
                             for p in perms {
-                                p_row = p_row.push(pill_mono(p, th::BG_INPUT, th::TEXT_SECONDARY));
+                                p_row = p_row.push(pill_mono(p, th::c().bg_input, th::c().text_secondary));
                             }
                             card_col = card_col.push(p_row);
                         }
@@ -15289,7 +16291,7 @@ impl RushHushApp {
                         container(card_col)
                             .padding(12)
                             .width(Length::Fill)
-                            .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 8.0)),
+                            .style(th::box_style(th::c().bg_recessed, th::c().border_subtle, 8.0)),
                     );
                 }
 
@@ -15300,7 +16302,7 @@ impl RushHushApp {
                             "另有 {skipped} 条发布记录因旧版本、已撤回或平台/最低版本不匹配而隐藏。"
                         ))
                         .size(11)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                     );
                 }
             }
@@ -15308,7 +16310,7 @@ impl RushHushApp {
             reg_section = reg_section.push(
                 text("点击「刷新插件库」拉取可用插件列表。")
                     .size(12)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             );
         }
 
@@ -15316,7 +16318,7 @@ impl RushHushApp {
             container(reg_section)
                 .padding(16)
                 .width(Length::Fill)
-                .style(th::card_style(th::BORDER_SUBTLE)),
+                .style(th::card_style(th::c().border_subtle)),
         );
 
         // Section 3: Legacy V1 Out-of-Process Host plugins (`rushhush.easytier` etc.)
@@ -15324,7 +16326,7 @@ impl RushHushApp {
             row![
                 text("内置与 V1 外部进程插件（Out-of-Process Host）")
                     .size(13)
-                    .color(th::TEXT_PRIMARY),
+                    .color(th::c().text_primary),
                 container("").width(Length::Fill),
                 button(text("刷新进程状态").size(11))
                     .padding([4, 10])
@@ -15342,10 +16344,10 @@ impl RushHushApp {
 
         if v1_snapshots.is_empty() {
             list_col = list_col.push(
-                container(text("未发现任何 V1 外部进程插件。").size(12).color(th::TEXT_MUTED))
+                container(text("未发现任何 V1 外部进程插件。").size(12).color(th::c().text_muted))
                     .padding(16)
                     .width(Length::Fill)
-                    .style(th::card_style(th::BORDER_SUBTLE)),
+                    .style(th::card_style(th::c().border_subtle)),
             );
             return list_col.into();
         }
@@ -15357,35 +16359,35 @@ impl RushHushApp {
                 PluginSource::BuiltinFallback => "内建兜底",
             };
             let (state_label, state_bg, state_fg) = match &snap.state {
-                PluginRuntimeState::Running => ("运行中", th::STATUS_P2P_SOFT, th::STATUS_P2P),
+                PluginRuntimeState::Running => ("运行中", th::c().status_p2p_soft, th::c().status_p2p),
                 PluginRuntimeState::BuiltinActive => {
-                    ("内置兜底", th::STATUS_RELAY_SOFT, th::STATUS_RELAY)
+                    ("内置兜底", th::c().status_relay_soft, th::c().status_relay)
                 }
-                PluginRuntimeState::Starting => ("启动中", th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
-                PluginRuntimeState::Stopped => ("已停止", th::BG_ELEVATED, th::TEXT_MUTED),
-                PluginRuntimeState::Disabled => ("已停用", th::BG_ELEVATED, th::TEXT_MUTED),
+                PluginRuntimeState::Starting => ("启动中", th::c().accent_sfu_soft, th::c().accent_sfu),
+                PluginRuntimeState::Stopped => ("已停止", th::c().bg_elevated, th::c().text_muted),
+                PluginRuntimeState::Disabled => ("已停用", th::c().bg_elevated, th::c().text_muted),
                 PluginRuntimeState::Crashed(_) => {
-                    ("已崩溃", th::STATUS_DANGER_SOFT, th::STATUS_DANGER)
+                    ("已崩溃", th::c().status_danger_soft, th::c().status_danger)
                 }
             };
 
             let mut badges = row![
-                pill(source_label, th::ACCENT_SFU_SOFT, th::ACCENT_SFU),
+                pill(source_label, th::c().accent_sfu_soft, th::c().accent_sfu),
                 pill(state_label, state_bg, state_fg),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
 
             if snap.sha256_verified {
-                badges = badges.push(pill("SHA-256 已校验", th::STATUS_P2P_SOFT, th::STATUS_P2P));
+                badges = badges.push(pill("SHA-256 已校验", th::c().status_p2p_soft, th::c().status_p2p));
             }
 
-            let mut cap_row = row![text("能力：").size(11).color(th::TEXT_MUTED)].spacing(6);
+            let mut cap_row = row![text("能力：").size(11).color(th::c().text_muted)].spacing(6);
             if snap.capabilities.is_empty() {
-                cap_row = cap_row.push(text("无").size(11).color(th::TEXT_MUTED));
+                cap_row = cap_row.push(text("无").size(11).color(th::c().text_muted));
             } else {
                 for c in &snap.capabilities {
-                    cap_row = cap_row.push(pill_mono(c, th::BG_INPUT, th::TEXT_SECONDARY));
+                    cap_row = cap_row.push(pill_mono(c, th::c().bg_input, th::c().text_secondary));
                 }
             }
 
@@ -15393,18 +16395,18 @@ impl RushHushApp {
                 row![
                     column![
                         row![
-                            text(&snap.name).size(14).color(th::TEXT_PRIMARY),
+                            text(&snap.name).size(14).color(th::c().text_primary),
                             text(format!("v{}", snap.version))
                                 .size(11)
                                 .font(th::MONO_FONT)
-                                .color(th::TEXT_MUTED),
+                                .color(th::c().text_muted),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
                         text(&snap.id)
                             .size(11)
                             .font(th::MONO_FONT)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     ]
                     .spacing(2),
                     container("").width(Length::Fill),
@@ -15432,23 +16434,23 @@ impl RushHushApp {
                 text(format!("路径：{}", snap.plugin_dir.display()))
                     .size(11)
                     .font(th::MONO_FONT)
-                    .color(th::TEXT_MUTED),
+                    .color(th::c().text_muted),
             ]
             .spacing(8);
 
             if let Some(err) = &snap.error {
                 card_col = card_col.push(
-                    container(text(format!("错误：{err}")).size(11).color(th::STATUS_DANGER))
+                    container(text(format!("错误：{err}")).size(11).color(th::c().status_danger))
                         .padding(8)
                         .width(Length::Fill)
-                        .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+                        .style(th::box_style(th::c().status_danger_soft, th::c().status_danger, 6.0)),
                 );
             } else if let PluginRuntimeState::Crashed(err) = &snap.state {
                 card_col = card_col.push(
-                    container(text(format!("崩溃原因：{err}")).size(11).color(th::STATUS_DANGER))
+                    container(text(format!("崩溃原因：{err}")).size(11).color(th::c().status_danger))
                         .padding(8)
                         .width(Length::Fill)
-                        .style(th::box_style(th::STATUS_DANGER_SOFT, th::STATUS_DANGER, 6.0)),
+                        .style(th::box_style(th::c().status_danger_soft, th::c().status_danger, 6.0)),
                 );
             }
 
@@ -15472,7 +16474,7 @@ impl RushHushApp {
                 container(card_col)
                     .padding(16)
                     .width(Length::Fill)
-                    .style(th::card_style(th::BORDER_SUBTLE)),
+                    .style(th::card_style(th::c().border_subtle)),
             );
         }
 
@@ -15527,7 +16529,7 @@ impl RushHushApp {
             UiNode::Card { title, children } => {
                 let mut col = column![].spacing(8);
                 if let Some(t) = title {
-                    col = col.push(text(t.as_str()).size(13).color(th::TEXT_PRIMARY));
+                    col = col.push(text(t.as_str()).size(13).color(th::c().text_primary));
                 }
                 for ch in children {
                     col = col.push(self.render_plugin_node(plugin_id, slot, ch, compact));
@@ -15535,13 +16537,13 @@ impl RushHushApp {
                 container(col)
                     .padding(12)
                     .width(Length::Fill)
-                    .style(th::box_style(th::BG_INPUT, th::BORDER_SUBTLE, 8.0))
+                    .style(th::box_style(th::c().bg_input, th::c().border_subtle, 8.0))
                     .into()
             }
             UiNode::Divider => container("")
                 .width(Length::Fill)
                 .height(1)
-                .style(th::panel(th::LINE_DIVIDER))
+                .style(th::panel(th::c().line_divider))
                 .into(),
             UiNode::Text { text: txt, tone } => {
                 let (fg, _) = ui_tone_colors(*tone);
@@ -15574,7 +16576,7 @@ impl RushHushApp {
                     container("")
                         .width(Length::Fill)
                         .height(8)
-                        .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 4.0))
+                        .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 4.0))
                         .into()
                 } else if empty == 0 {
                     container("")
@@ -15592,11 +16594,11 @@ impl RushHushApp {
                     ])
                     .width(Length::Fill)
                     .height(8)
-                    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 4.0))
+                    .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 4.0))
                     .into()
                 };
                 if let Some(lbl) = label {
-                    column![text(lbl.as_str()).size(11).color(th::TEXT_SECONDARY), track]
+                    column![text(lbl.as_str()).size(11).color(th::c().text_secondary), track]
                         .spacing(4)
                         .width(Length::Fill)
                         .into()
@@ -15660,7 +16662,7 @@ impl RushHushApp {
                     })
                 };
                 row![
-                    text(label.as_str()).size(12).color(th::TEXT_SECONDARY),
+                    text(label.as_str()).size(12).color(th::c().text_secondary),
                     container("").width(Length::Fill),
                     button(text(if cur { "开" } else { "关" }).size(10))
                         .padding([3, 10])
@@ -15706,12 +16708,12 @@ impl RushHushApp {
                 }
                 column![
                     row![
-                        text(label.as_str()).size(12).color(th::TEXT_SECONDARY),
+                        text(label.as_str()).size(12).color(th::c().text_secondary),
                         container("").width(Length::Fill),
                         text(format!("{cur:.2}"))
                             .size(11)
                             .font(th::MONO_FONT)
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     ],
                     sl,
                 ]
@@ -15734,10 +16736,10 @@ impl RushHushApp {
                 let pid = plugin_id.to_string();
                 let cid = id.clone();
                 let picker: Element<'a, Message> = if *disabled {
-                    container(text(cur).size(12).color(th::TEXT_MUTED))
+                    container(text(cur).size(12).color(th::c().text_muted))
                         .padding([6, 10])
                         .width(Length::Fill)
-                        .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0))
+                        .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 6.0))
                         .into()
                 } else {
                     pick_list(
@@ -15754,7 +16756,7 @@ impl RushHushApp {
                     .into()
                 };
                 column![
-                    text(label.as_str()).size(12).color(th::TEXT_SECONDARY),
+                    text(label.as_str()).size(12).color(th::c().text_secondary),
                     picker,
                 ]
                 .spacing(4)
@@ -15789,7 +16791,7 @@ impl RushHushApp {
                     })
                 };
                 column![
-                    text(label.as_str()).size(12).color(th::TEXT_SECONDARY),
+                    text(label.as_str()).size(12).color(th::c().text_secondary),
                     input,
                 ]
                 .spacing(4)
@@ -15811,7 +16813,7 @@ impl RushHushApp {
             ))
             .padding(2)
             .width(if compact { Length::Shrink } else { Length::Fill })
-            .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0))
+            .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 6.0))
             .into(),
             UiNode::TextureCanvas { id, width, height } => {
                 let key = (plugin_id.to_string(), id.clone());
@@ -15829,20 +16831,20 @@ impl RushHushApp {
                     } else {
                         Length::Fill
                     })
-                    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0))
+                    .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 6.0))
                     .into()
                 } else {
                     container(
                         text(format!("等待画面帧 ({width}x{height})..."))
                             .size(if compact { 10 } else { 11 })
-                            .color(th::TEXT_MUTED),
+                            .color(th::c().text_muted),
                     )
                     .padding(12)
                     .width(if compact { Length::Shrink } else { Length::Fill })
                     .height(Length::Fixed(if compact { 32.0 } else { 120.0 }))
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center)
-                    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 6.0))
+                    .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 6.0))
                     .into()
                 }
             }
@@ -15869,7 +16871,7 @@ impl RushHushApp {
 
             let mut peer_vol_col = column![text("成员独立音量（本地 0–150%）")
                 .size(11)
-                .color(th::TEXT_MUTED)]
+                .color(th::c().text_muted)]
             .spacing(8);
 
             let others: Vec<&VoiceMemberState> = active_members
@@ -15880,7 +16882,7 @@ impl RushHushApp {
                 peer_vol_col = peer_vol_col.push(
                     text("加入有其他成员的语音频道后可单独调节音量。")
                         .size(11)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                 );
             } else {
                 for m in others {
@@ -15889,16 +16891,17 @@ impl RushHushApp {
                     peer_vol_col = peer_vol_col.push(
                         column![
                             row![
-                                text(&m.display_name).size(12).color(th::TEXT_PRIMARY),
+                                text(&m.display_name).size(12).color(th::c().text_primary),
                                 container("").width(Length::Fill),
                                 text(format!("{}%", val.round() as u32))
                                     .size(11)
                                     .font(th::MONO_FONT)
-                                    .color(th::ACCENT_SFU),
+                                    .color(th::c().accent_sfu),
                             ],
                             slider(0.0..=150.0, val, move |v| {
                                 Message::PeerGainChanged(uid.clone(), v)
-                            }),
+                            })
+                            .style(th::slider_style),
                         ]
                         .spacing(4),
                     );
@@ -15907,27 +16910,28 @@ impl RushHushApp {
 
             let privacy_card = container(
                 column![
-                    text("隐私模式").size(12).color(th::TEXT_PRIMARY),
+                    text("隐私模式").size(12).color(th::c().text_primary),
                     checkbox(self.privacy_relay_only)
                         .label("隐私模式（隐藏公网 IP）")
                         .on_toggle(Message::PrivacyToggled)
-                        .text_size(12),
+                        .text_size(12)
+                        .style(th::checkbox_style),
                     text("启用后强制走 Server SFU 转发，不对其他成员暴露本机公网 IP。")
                         .size(10)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                 ]
                 .spacing(6),
             )
             .padding(12)
             .width(Length::Fill)
-            .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 8.0));
+            .style(th::box_style(th::c().bg_recessed, th::c().border_subtle, 8.0));
 
             let tun_card = container(
                 column![
-                    text("可选 TUN 扩展").size(12).color(th::TEXT_PRIMARY),
+                    text("可选 TUN 扩展").size(12).color(th::c().text_primary),
                     text("虚拟局域网联机 (TUN)，按当前语音频道隔离虚拟网段，仅桌面 / 移动端可用。")
                         .size(10)
-                        .color(th::TEXT_MUTED),
+                        .color(th::c().text_muted),
                     button(
                         container(text("配置游戏联机").size(12))
                             .width(Length::Fill)
@@ -15942,17 +16946,17 @@ impl RushHushApp {
             )
             .padding(12)
             .width(Length::Fill)
-            .style(th::box_style(th::BG_RECESSED, th::BORDER_SUBTLE, 8.0));
+            .style(th::box_style(th::c().bg_recessed, th::c().border_subtle, 8.0));
 
             column![
-                text("成员音量与隐私").size(14).color(th::TEXT_PRIMARY),
+                text("成员音量与隐私").size(14).color(th::c().text_primary),
                 peer_vol_col,
                 privacy_card,
                 tun_card,
                 container("")
                     .width(Length::Fill)
                     .height(1)
-                    .style(th::panel(th::LINE_DIVIDER)),
+                    .style(th::panel(th::c().line_divider)),
                 self.view_online_members_section(false),
             ]
             .spacing(12)
@@ -15960,26 +16964,23 @@ impl RushHushApp {
         };
 
         container(
-            scrollable(container(body_el).padding(14))
-                .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
-                .style(th::dark_scrollable)
-                .height(Length::Fill),
+            slim_scrollable(container(body_el).padding(14)).height(Length::Fill),
         )
         .width(276)
         .height(Length::Fill)
-        .style(th::panel(th::BG_SIDEBAR))
+        .style(th::panel(th::c().bg_sidebar))
         .into()
     }
 }
 
 fn ui_tone_colors(tone: UiTone) -> (iced::Color, iced::Color) {
     match tone {
-        UiTone::Primary => (th::TEXT_PRIMARY, th::BG_ELEVATED),
-        UiTone::Secondary => (th::TEXT_SECONDARY, th::BG_SURFACE),
-        UiTone::Muted => (th::TEXT_MUTED, th::BG_INPUT),
-        UiTone::Success => (th::STATUS_P2P, th::STATUS_P2P_SOFT),
-        UiTone::Warning => (th::STATUS_RELAY, th::STATUS_RELAY_SOFT),
-        UiTone::Danger => (th::STATUS_DANGER, th::STATUS_DANGER_SOFT),
+        UiTone::Primary => (th::c().text_primary, th::c().bg_elevated),
+        UiTone::Secondary => (th::c().text_secondary, th::c().bg_surface),
+        UiTone::Muted => (th::c().text_muted, th::c().bg_input),
+        UiTone::Success => (th::c().status_p2p, th::c().status_p2p_soft),
+        UiTone::Warning => (th::c().status_relay, th::c().status_relay_soft),
+        UiTone::Danger => (th::c().status_danger, th::c().status_danger_soft),
     }
 }
 
@@ -16012,7 +17013,7 @@ fn dual_ring_avatar<'a>(
     inner_bg: iced::Color,
 ) -> Element<'a, Message> {
     let ch: String = name.chars().take(1).collect();
-    let inner = container(text(ch.to_uppercase()).size(10).color(th::TEXT_PRIMARY))
+    let inner = container(text(ch.to_uppercase()).size(10).color(th::c().text_primary))
         .width(18)
         .height(18)
         .align_x(Alignment::Center)
@@ -16029,23 +17030,23 @@ fn dual_ring_avatar<'a>(
 
 fn signal_meter<'a>(active: bool, transport: &str, rtt_ms: Option<u32>) -> Element<'a, Message> {
     let (lit_bars, lit_color) = if !active {
-        (0, th::BG_ELEVATED)
+        (0, th::c().bg_elevated)
     } else {
         let color = if let Some(rtt) = rtt_ms {
             if rtt >= 150 {
-                th::STATUS_DANGER
+                th::c().status_danger
             } else if rtt >= 60 {
-                th::STATUS_RELAY
+                th::c().status_relay
             } else if transport == "sfu" {
-                th::ACCENT_SFU
+                th::c().accent_sfu
             } else {
-                th::STATUS_P2P
+                th::c().status_p2p
             }
         } else {
             match transport {
-                "p2p_direct" | "p2p" => th::STATUS_P2P,
-                "p2p_relayed" => th::STATUS_RELAY,
-                _ => th::ACCENT_SFU,
+                "p2p_direct" | "p2p" => th::c().status_p2p,
+                "p2p_relayed" => th::c().status_relay,
+                _ => th::c().accent_sfu,
             }
         };
         let bars = match rtt_ms {
@@ -16059,7 +17060,7 @@ fn signal_meter<'a>(active: bool, transport: &str, rtt_ms: Option<u32>) -> Eleme
         let c = if idx < lit_bars {
             lit_color
         } else {
-            th::BG_ELEVATED
+            th::c().bg_elevated
         };
         container("")
             .width(3.5)
@@ -16072,101 +17073,7 @@ fn signal_meter<'a>(active: bool, transport: &str, rtt_ms: Option<u32>) -> Eleme
         .into()
 }
 
-fn denoise_wave_icon<'a>(active: bool) -> Element<'a, Message> {
-    let heights = [5.0_f32, 9.0, 13.0, 9.0, 5.0];
-    let colors = [
-        iced::Color::from_rgb(0.463, 0.937, 0.490), // #76EF7D
-        iced::Color::from_rgb(0.596, 0.886, 0.369),
-        iced::Color::from_rgb(0.733, 0.835, 0.243), // #BBD53E
-        iced::Color::from_rgb(0.784, 0.788, 0.212),
-        iced::Color::from_rgb(0.839, 0.741, 0.180), // #D6BD2E
-    ];
-    let mut r = row![].spacing(1.5).align_y(Alignment::Center);
-    for (h, c) in heights.into_iter().zip(colors) {
-        let col = if active { c } else { th::TEXT_MUTED };
-        r = r.push(
-            container("")
-                .width(2.0)
-                .height(h)
-                .style(th::box_style(col, iced::Color::TRANSPARENT, 1.0)),
-        );
-    }
-    container(r)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
-}
-
-fn mic_glyph_icon<'a>(active: bool, muted: bool) -> Element<'a, Message> {
-    let fg = if muted {
-        th::STATUS_DANGER
-    } else if active {
-        th::STATUS_P2P
-    } else {
-        th::TEXT_SECONDARY
-    };
-    let glyph = column![
-        container("")
-            .width(6.0)
-            .height(9.0)
-            .style(th::box_style(fg, iced::Color::TRANSPARENT, 3.0)),
-        container("")
-            .width(2.0)
-            .height(2.5)
-            .style(th::panel(fg)),
-        container("")
-            .width(8.0)
-            .height(1.5)
-            .style(th::box_style(fg, iced::Color::TRANSPARENT, 1.0)),
-    ]
-    .align_x(Alignment::Center)
-    .spacing(0.5);
-    container(glyph)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
-}
-
-fn speaker_glyph_icon<'a>(deafened: bool) -> Element<'a, Message> {
-    let fg = if deafened {
-        th::STATUS_DANGER
-    } else {
-        th::TEXT_SECONDARY
-    };
-    let body = row![
-        container("")
-            .width(3.0)
-            .height(6.0)
-            .style(th::box_style(fg, iced::Color::TRANSPARENT, 1.0)),
-        container("")
-            .width(3.5)
-            .height(11.0)
-            .style(th::box_style(fg, iced::Color::TRANSPARENT, 1.0)),
-    ]
-    .spacing(1.0)
-    .align_y(Alignment::Center);
-    let waves: Element<'a, Message> = if deafened {
-        text("×").size(10).color(th::STATUS_DANGER).into()
-    } else {
-        row![
-            container("")
-                .width(1.5)
-                .height(6.0)
-                .style(th::box_style(fg, iced::Color::TRANSPARENT, 1.0)),
-            container("")
-                .width(1.5)
-                .height(10.0)
-                .style(th::box_style(fg, iced::Color::TRANSPARENT, 1.0)),
-        ]
-        .spacing(1.5)
-        .align_y(Alignment::Center)
-        .into()
-    };
-    container(row![body, waves].spacing(2.0).align_y(Alignment::Center))
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
-}
+    // Legacy glyph helpers removed in favor of `ui::icons::icon`.
 
 fn truncate_label(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
@@ -16181,14 +17088,14 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 fn meta_box<'a>(title: &'a str, val: &'a str, color: iced::Color) -> Element<'a, Message> {
     container(
         column![
-            text(title).size(10).color(th::TEXT_MUTED),
+            text(title).size(10).color(th::c().text_muted),
             text(val).size(12).color(color),
         ]
         .spacing(3),
     )
     .padding([8, 10])
     .width(Length::Fill)
-    .style(th::box_style(th::BG_RAIL, th::BORDER_SUBTLE, 8.0))
+    .style(th::box_style(th::c().bg_rail, th::c().border_subtle, 8.0))
     .into()
 }
 
@@ -16286,6 +17193,48 @@ fn resolve_center_tab_fallback(current: CenterTab, has_workspace_tab: bool) -> C
         CenterTab::Voice
     } else {
         current
+    }
+}
+
+fn message_date_key(ts: &str) -> &str {
+    ts.get(0..10)
+        .filter(|s| s.len() == 10 && s.as_bytes().get(4) == Some(&b'-'))
+        .unwrap_or("")
+}
+
+fn format_short_time(ts: &str) -> String {
+    if let Some(pos) = ts.find('T').or_else(|| ts.find(' ')) {
+        let rest = &ts[pos + 1..];
+        if rest.len() >= 5 {
+            return rest[..5].to_string();
+        }
+    }
+    ts.chars().take(16).collect()
+}
+
+fn parse_hm_minutes(ts: &str) -> Option<i32> {
+    let pos = ts.find('T').or_else(|| ts.find(' '))?;
+    let rest = &ts[pos + 1..];
+    if rest.len() < 5 {
+        return None;
+    }
+    let h: i32 = rest[0..2].parse().ok()?;
+    let m: i32 = rest[3..5].parse().ok()?;
+    Some(h * 60 + m)
+}
+
+fn should_group_messages(prev: &ChatMessage, curr: &ChatMessage) -> bool {
+    if prev.author_id != curr.author_id {
+        return false;
+    }
+    let d1 = message_date_key(&prev.created_at);
+    let d2 = message_date_key(&curr.created_at);
+    if d1.is_empty() || d1 != d2 {
+        return false;
+    }
+    match (parse_hm_minutes(&prev.created_at), parse_hm_minutes(&curr.created_at)) {
+        (Some(m1), Some(m2)) => (m2 - m1).abs() <= 5,
+        _ => false,
     }
 }
 
@@ -16434,5 +17383,34 @@ mod tests {
             resolve_center_tab_fallback(CenterTab::PluginWorkspace, true),
             CenterTab::PluginWorkspace
         );
+    }
+
+    fn mk_msg(author_id: &str, created_at: &str) -> ChatMessage {
+        ChatMessage {
+            id: "1".to_string(),
+            channel_id: "c1".to_string(),
+            author_id: author_id.to_string(),
+            author_display_name: "Tester".to_string(),
+            content: "hi".to_string(),
+            attachments: Vec::new(),
+            pinned: false,
+            created_at: created_at.to_string(),
+        }
+    }
+
+    #[test]
+    fn groups_same_author_within_five_minutes() {
+        let a = mk_msg("u1", "2026-12-24T04:00:10Z");
+        let b = mk_msg("u1", "2026-12-24T04:04:55Z");
+        let c = mk_msg("u1", "2026-12-24T04:06:00Z");
+        let d = mk_msg("u2", "2026-12-24T04:01:00Z");
+        let e = mk_msg("u1", "2026-12-25T04:01:00Z");
+
+        assert!(should_group_messages(&a, &b));
+        assert!(!should_group_messages(&a, &c));
+        assert!(!should_group_messages(&a, &d));
+        assert!(!should_group_messages(&a, &e));
+        assert_eq!(message_date_key(&a.created_at), "2026-12-24");
+        assert_eq!(format_short_time(&a.created_at), "04:00");
     }
 }
