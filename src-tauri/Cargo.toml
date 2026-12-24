@@ -27,7 +27,7 @@ futures-util = "0.3"
 getrandom = "0.2"
 hex = "0.4"
 http = "1"
-iced = { version = "0.14", features = ["tokio", "advanced-shaping", "image", "canvas"] }
+iced = { version = "0.14", features = ["tokio", "advanced-shaping", "image", "canvas", "svg"] }
 libc = "0.2"
 memmap2 = "0.9"
 mousiki = "0.2"

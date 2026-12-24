@@ -81,6 +81,15 @@ pub struct AppConfig {
     /// Independent linear gain `[0.0, 1.0]` for injected plugin audio clips (default `0.7`).
     #[serde(default = "default_plugin_audio_gain")]
     pub plugin_audio_gain: f32,
+
+    /// Pluggable UI skin identifier (e.g. `"minimal-obsidian"`, `"gaming-pulse"`).
+    pub ui_skin_id: String,
+    /// Compact UI spacing density preference.
+    pub ui_density_compact: bool,
+    /// Whether the right-side inspector drawer is open in the workspace.
+    pub inspector_open: bool,
+    /// Whether the voice channel stage grid is collapsed.
+    pub voice_stage_collapsed: bool,
 }
 
 fn default_plugin_audio_gain() -> f32 {
@@ -131,6 +140,10 @@ impl Default for AppConfig {
             plugin_developer_mode: false,
             allow_plugin_audio_inject: false,
             plugin_audio_gain: DEFAULT_PLUGIN_AUDIO_GAIN,
+            ui_skin_id: "minimal-obsidian".to_string(),
+            ui_density_compact: false,
+            inspector_open: true,
+            voice_stage_collapsed: false,
         }
     }
 }
@@ -243,6 +256,9 @@ impl AppConfig {
         } else {
             DEFAULT_PLUGIN_AUDIO_GAIN
         };
+        if self.ui_skin_id.trim().is_empty() {
+            self.ui_skin_id = "minimal-obsidian".to_string();
+        }
     }
 }
 
@@ -276,6 +292,15 @@ pub fn config_path() -> PathBuf {
         }
     }
     PathBuf::from("rushhush-config.json")
+}
+
+/// Directory storing user-provided custom JSON UI skins (`<config_parent>/skins`).
+pub fn skins_dir() -> PathBuf {
+    let cfg = config_path();
+    match cfg.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("skins"),
+        _ => PathBuf::from("skins"),
+    }
 }
 
 pub fn load_config() -> AppConfig {
@@ -455,6 +480,39 @@ mod tests {
         fs::write(&path, r#"{"pluginAudioGain": -0.5}"#).unwrap();
         let clamped_lo = load_config_from(&path);
         assert_eq!(clamped_lo.plugin_audio_gain, 0.0);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn ui_skin_fields_default_and_roundtrip() {
+        let path = temp_config_file("ui-legacy");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Legacy config missing new UI fields deserializes with modern defaults.
+        fs::write(&path, r#"{"lastUsername":"alice","inputVolume":90.0}"#).unwrap();
+        let legacy = load_config_from(&path);
+        assert_eq!(legacy.ui_skin_id, "minimal-obsidian");
+        assert!(!legacy.ui_density_compact);
+        assert!(legacy.inspector_open);
+        assert!(!legacy.voice_stage_collapsed);
+
+        let mut updated = legacy;
+        updated.ui_skin_id = "gaming-pulse".to_string();
+        updated.ui_density_compact = true;
+        updated.inspector_open = false;
+        updated.voice_stage_collapsed = true;
+        save_config_to(&path, &updated).expect("save updated ui config");
+
+        let reloaded = load_config_from(&path);
+        assert_eq!(reloaded.ui_skin_id, "gaming-pulse");
+        assert!(reloaded.ui_density_compact);
+        assert!(!reloaded.inspector_open);
+        assert!(reloaded.voice_stage_collapsed);
+
+        // Blank skin id sanitizes back to default.
+        fs::write(&path, r#"{"uiSkinId":"   "}"#).unwrap();
+        let blank = load_config_from(&path);
+        assert_eq!(blank.ui_skin_id, "minimal-obsidian");
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
