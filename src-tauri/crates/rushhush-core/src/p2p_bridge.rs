@@ -126,7 +126,7 @@ impl P2PBridgeHandle {
             let mut current_tier = AudioTier::from_u8(tier_clone.load(Ordering::Relaxed));
             let mut encoder = build_tier_encoder(current_tier).ok();
 
-            let mut decoders: HashMap<u32, (JitterBuffer, Decoder)> = HashMap::new();
+            let mut decoders: HashMap<u32, (JitterBuffer, Decoder, u64, usize)> = HashMap::new();
             let mut recv_buf = [0u8; 2048];
             let mut opus_buf = [0u8; 1500];
             let mut pcm_i16 = [0i16; OPUS_MAX_FRAME_SAMPLES];
@@ -134,6 +134,7 @@ impl P2PBridgeHandle {
             let mut filled_frames: usize = 0;
             let mut energy_sum = 0.0f32;
             let mut hangover_frames: u32 = 0;
+            let mut was_sending = false;
 
             let mut last_probe = Instant::now() - PROBE_INTERVAL;
             let mut last_status = Instant::now();
@@ -219,20 +220,53 @@ impl P2PBridgeHandle {
                                     let sh = frame.header.sender_hash;
                                     let entry = decoders.entry(sh).or_insert_with(|| {
                                         (
-                                            JitterBuffer::new(key_rev, 1),
+                                            JitterBuffer::new(key_rev, 2),
                                             Decoder::new(48000, Channels::Mono)
                                                 .expect("opus decoder"),
+                                            0u64,
+                                            FRAME_SAMPLES * 2,
                                         )
                                     });
                                     entry.0.push(frame);
                                     while let Some(ordered) = entry.0.pop() {
+                                        let peer_key = format!("p2p-{sh:08x}");
+                                        let cur_lost = entry.0.stats.lost_packets;
+                                        let lost_delta = cur_lost.saturating_sub(entry.2);
+                                        entry.2 = cur_lost;
+                                        if lost_delta > 0 && lost_delta <= 3 {
+                                            let plc_len = entry.3.clamp(FRAME_SAMPLES, pcm_out.len());
+                                            for _ in 0..lost_delta {
+                                                if let Ok(samples) =
+                                                    entry.1.conceal_float(&mut pcm_out[..plc_len])
+                                                {
+                                                    if samples > 0 {
+                                                        for s in pcm_out[..samples].iter_mut() {
+                                                            if !s.is_finite() {
+                                                                *s = 0.0;
+                                                            }
+                                                        }
+                                                        if let Ok(mut mx) = mixer.lock() {
+                                                            mx.push_peer_pcm_48k(
+                                                                &peer_key,
+                                                                &pcm_out[..samples],
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         if let Ok(samples) = entry.1.decode_float(
                                             &ordered.payload,
                                             &mut pcm_out,
                                             false,
                                         ) {
                                             if samples > 0 {
-                                                let peer_key = format!("p2p-{sh:08x}");
+                                                entry.3 = samples.min(pcm_out.len());
+                                                for s in pcm_out[..samples].iter_mut() {
+                                                    if !s.is_finite() {
+                                                        *s = 0.0;
+                                                    }
+                                                }
                                                 if let Ok(mut mx) = mixer.lock() {
                                                     mx.push_peer_pcm_48k(
                                                         &peer_key,
@@ -242,8 +276,10 @@ impl P2PBridgeHandle {
                                             }
                                         }
                                     }
-                                    let total_lost: u64 =
-                                        decoders.values().map(|(jb, _)| jb.stats.lost_packets).sum();
+                                    let total_lost: u64 = decoders
+                                        .values()
+                                        .map(|(jb, _, _, _)| jb.stats.lost_packets)
+                                        .sum();
                                     metrics_clone
                                         .lost_packets
                                         .store(total_lost, Ordering::Relaxed);
@@ -293,8 +329,10 @@ impl P2PBridgeHandle {
                     let target_samples = target_frames * FRAME_SAMPLES;
                     let offset = filled_frames * FRAME_SAMPLES;
                     for (i, s) in frame10.iter().enumerate() {
-                        energy_sum += s * s;
-                        pcm_i16[offset + i] = (s * 32_767.0).clamp(-32_768.0, 32_767.0) as i16;
+                        let limited = crate::native_audio::soft_limit(*s);
+                        energy_sum += limited * limited;
+                        pcm_i16[offset + i] =
+                            (limited * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
                     }
                     filled_frames += 1;
                     if filled_frames < target_frames {
@@ -305,13 +343,29 @@ impl P2PBridgeHandle {
                     let rms = (energy_sum / target_samples as f32).sqrt();
                     energy_sum = 0.0;
                     if !current_tier.is_music() {
-                        if rms >= 0.014 {
-                            hangover_frames = if target_frames == 4 { 8 } else { 15 };
+                        if rms >= 0.004 {
+                            hangover_frames = if target_frames == 4 { 13 } else { 25 };
+                            if !was_sending {
+                                let fade_len = 192.min(target_samples);
+                                for i in 0..fade_len {
+                                    let w = (i + 1) as f32 / fade_len as f32;
+                                    pcm_i16[i] = (pcm_i16[i] as f32 * w).round() as i16;
+                                }
+                                was_sending = true;
+                            }
                         } else if hangover_frames > 0 {
                             hangover_frames -= 1;
+                        } else if was_sending {
+                            for i in 0..target_samples {
+                                let w = 1.0 - (i + 1) as f32 / target_samples as f32;
+                                pcm_i16[i] = (pcm_i16[i] as f32 * w).round() as i16;
+                            }
+                            was_sending = false;
                         } else {
                             continue;
                         }
+                    } else {
+                        was_sending = true;
                     }
 
                     if let Some(enc) = encoder.as_mut() {

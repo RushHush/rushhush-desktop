@@ -1,6 +1,7 @@
 //! Pure-Rust WebRTC SFU voice & V2 screen-share client (`webrtc 0.17` + `mousiki 0.2` Opus)
 //! talking directly to RushHush's embedded pure-Go Pion WebRTC SFU over `/ws`.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -418,17 +419,84 @@ impl SfuClientHandle {
                                     return;
                                 };
                                 let mut pcm_out = vec![0.0f32; 2880]; // up to 60ms mono
+                                let mut reorder: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+                                let mut next_seq: Option<u16> = None;
+                                let mut last_frame_samples: usize = FRAME_SAMPLES * 2;
+                                const REORDER_DEPTH: usize = 2;
+
                                 while let Ok((pkt, _)) = track.read_rtp().await {
                                     if pkt.payload.is_empty() {
                                         continue;
                                     }
-                                    if let Ok(samples) =
-                                        decoder.decode_float(&pkt.payload, &mut pcm_out, false)
-                                    {
-                                        if samples > 0 {
-                                            if let Ok(mut mx) = mixer_track.lock() {
-                                                mx.push_peer_pcm_48k(&mixer_key, &pcm_out[..samples]);
+                                    let seq = pkt.header.sequence_number;
+                                    if let Some(expected) = next_seq {
+                                        if seq_less(seq, expected) {
+                                            continue;
+                                        }
+                                    }
+                                    reorder.entry(seq).or_insert_with(|| pkt.payload.to_vec());
+
+                                    loop {
+                                        if next_seq.is_none() {
+                                            if reorder.len() < REORDER_DEPTH {
+                                                break;
                                             }
+                                            next_seq = reorder.keys().next().copied();
+                                        }
+                                        let Some(expected) = next_seq else {
+                                            break;
+                                        };
+                                        if let Some(payload) = reorder.remove(&expected) {
+                                            if let Ok(samples) =
+                                                decoder.decode_float(&payload, &mut pcm_out, false)
+                                            {
+                                                if samples > 0 {
+                                                    last_frame_samples = samples.min(pcm_out.len());
+                                                    for s in pcm_out[..samples].iter_mut() {
+                                                        if !s.is_finite() {
+                                                            *s = 0.0;
+                                                        }
+                                                    }
+                                                    if let Ok(mut mx) = mixer_track.lock() {
+                                                        mx.push_peer_pcm_48k(
+                                                            &mixer_key,
+                                                            &pcm_out[..samples],
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            next_seq = Some(expected.wrapping_add(1));
+                                        } else if reorder.len() >= REORDER_DEPTH {
+                                            let Some(&avail_seq) = reorder.keys().next() else {
+                                                break;
+                                            };
+                                            let gap = avail_seq.wrapping_sub(expected);
+                                            if gap <= 3 {
+                                                let plc_len = last_frame_samples
+                                                    .clamp(FRAME_SAMPLES, pcm_out.len());
+                                                for _ in 0..gap {
+                                                    if let Ok(samples) = decoder
+                                                        .conceal_float(&mut pcm_out[..plc_len])
+                                                    {
+                                                        if samples > 0 {
+                                                            for s in pcm_out[..samples].iter_mut() {
+                                                                if !s.is_finite() {
+                                                                    *s = 0.0;
+                                                                }
+                                                            }
+                                                            if let Ok(mut mx) = mixer_track.lock() {
+                                                                mx.push_peer_pcm_48k(
+                                                                    &mixer_key,
+                                                                    &pcm_out[..samples],
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            next_seq = Some(avail_seq);
+                                        } else {
+                                            break;
                                         }
                                     }
                                 }
@@ -505,6 +573,7 @@ impl SfuClientHandle {
                 let mut filled_frames: usize = 0;
                 let mut energy_sum = 0.0f32;
                 let mut hangover_frames: u32 = 0;
+                let mut was_sending = false;
 
                 while !enc_stop_clone.load(Ordering::Relaxed) {
                     let Some(frame10) = mic_rx.recv().await else {
@@ -525,8 +594,10 @@ impl SfuClientHandle {
                     let target_samples = target_frames * FRAME_SAMPLES;
                     let offset = filled_frames * FRAME_SAMPLES;
                     for (i, s) in frame10.iter().enumerate() {
-                        energy_sum += s * s;
-                        pcm_i16[offset + i] = (s * 32_767.0).clamp(-32_768.0, 32_767.0) as i16;
+                        let limited = crate::native_audio::soft_limit(*s);
+                        energy_sum += limited * limited;
+                        pcm_i16[offset + i] =
+                            (limited * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
                     }
                     filled_frames += 1;
                     if filled_frames < target_frames {
@@ -537,16 +608,32 @@ impl SfuClientHandle {
                     let rms = (energy_sum / target_samples as f32).sqrt();
                     energy_sum = 0.0;
 
-                    // In speech tiers, apply client-side silence suppression (with ~300ms hangover)
-                    // so quiet background doesn't trigger false "speaking" indicators or waste bandwidth.
+                    // In speech tiers, apply gentle silence suppression with ~500ms hangover
+                    // plus smooth 4ms fade-in / full-frame fade-out so speech edges never click.
                     if !current_tier.is_music() {
-                        if rms >= 0.014 {
-                            hangover_frames = if target_frames == 4 { 8 } else { 15 };
+                        if rms >= 0.004 {
+                            hangover_frames = if target_frames == 4 { 13 } else { 25 };
+                            if !was_sending {
+                                let fade_len = 192.min(target_samples);
+                                for i in 0..fade_len {
+                                    let w = (i + 1) as f32 / fade_len as f32;
+                                    pcm_i16[i] = (pcm_i16[i] as f32 * w).round() as i16;
+                                }
+                                was_sending = true;
+                            }
                         } else if hangover_frames > 0 {
                             hangover_frames -= 1;
+                        } else if was_sending {
+                            for i in 0..target_samples {
+                                let w = 1.0 - (i + 1) as f32 / target_samples as f32;
+                                pcm_i16[i] = (pcm_i16[i] as f32 * w).round() as i16;
+                            }
+                            was_sending = false;
                         } else {
                             continue;
                         }
+                    } else {
+                        was_sending = true;
                     }
 
                     if let Ok(len) = encoder.encode(&pcm_i16[..target_samples], &mut opus_buf) {
@@ -1016,6 +1103,12 @@ async fn send_renegotiate_offer(
     }
 }
 
+#[inline]
+fn seq_less(a: u16, b: u16) -> bool {
+    let diff = b.wrapping_sub(a);
+    diff > 0 && diff < 32_768
+}
+
 fn send_ws_signal(tx: &mpsc::UnboundedSender<String>, event_type: &str, payload: serde_json::Value) {
     let msg = serde_json::json!({
         "id": "sfu",
@@ -1064,25 +1157,46 @@ mod tests {
         let mut pkt = [0u8; 1500];
         let mut decoded = [0.0f32; 2880]; // 60ms max
 
-        // 1. Test every tier independently (including 40ms low tier = 1920 samples).
+        // 1. Test every tier independently with a fresh decoder and continuous-phase sine wave.
         for tier in AudioTier::ALL {
             let mut enc = build_tier_encoder(tier).expect("encoder");
+            let mut tier_dec = Decoder::new(48000, Channels::Mono).expect("decoder");
             let frame_samples = tier.frame_10ms_count() * FRAME_SAMPLES;
             let mut pcm = vec![0i16; frame_samples];
             for frame_idx in 0..8 {
-                let freq = 440.0 + (frame_idx as f32) * 70.0;
                 for (i, s) in pcm.iter_mut().enumerate() {
                     let t = (frame_idx * frame_samples + i) as f32 / 48000.0;
-                    *s = ((2.0 * std::f32::consts::PI * freq * t).sin() * 12_000.0) as i16;
+                    *s = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 12_000.0) as i16;
                 }
                 let n = enc.encode(&pcm, &mut pkt).expect("encode");
                 assert!(n > 3, "tier {tier:?} frame {frame_idx} too small: {n}");
-                let samples = dec
+                let samples = tier_dec
                     .decode_float(&pkt[..n], &mut decoded, false)
                     .expect("decode");
                 assert_eq!(samples, frame_samples);
                 assert!(decoded[..samples].iter().all(|s| s.is_finite()));
+                let max_abs = decoded[..samples]
+                    .iter()
+                    .fold(0.0f32, |acc, s| acc.max(s.abs()));
+                let rms = (decoded[..samples].iter().map(|s| s * s).sum::<f32>() / samples as f32)
+                    .sqrt();
+                assert!(
+                    max_abs < 0.65,
+                    "tier {tier:?} frame {frame_idx} overshot: max_abs={max_abs} rms={rms}"
+                );
+                if frame_idx >= 1 {
+                    assert!(
+                        rms > 0.15,
+                        "tier {tier:?} frame {frame_idx} too quiet/attenuated: rms={rms} max_abs={max_abs}"
+                    );
+                }
             }
+            // Verify Opus PLC conceal_float produces bounded finite samples.
+            let plc_samples = tier_dec
+                .conceal_float(&mut decoded[..960])
+                .expect("conceal_float");
+            assert_eq!(plc_samples, 960);
+            assert!(decoded[..plc_samples].iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         }
 
         // 2. Test live hot-switching Low(40ms) -> Voice(20ms) -> High(20ms) -> Music(20ms) -> Low(40ms)

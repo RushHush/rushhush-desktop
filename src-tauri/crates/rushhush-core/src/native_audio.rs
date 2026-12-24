@@ -356,10 +356,190 @@ pub struct NativeAudioMetrics {
     pub last_error: Option<String>,
 }
 
-/// Multi-peer playback mixer holding per-user jitter queues (at output device rate) and local gains (0.0..=2.0).
+/// C¹-smooth soft limiter that stays strictly linear up to `KNEE = 0.85` and smoothly
+/// approaches `±1.0` via `tanh` above it — eliminating the hard `0.95 -> 0.74` discontinuity
+/// cliff that causes harsh crackling and tearing on loud speech or multi-peer mixing.
+#[inline]
+pub fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f32 = 0.85;
+    const HEADROOM: f32 = 0.15;
+    let abs_x = x.abs();
+    if abs_x <= KNEE {
+        x
+    } else {
+        x.signum() * (KNEE + HEADROOM * ((abs_x - KNEE) / HEADROOM).tanh())
+    }
+}
+
+/// Gentle peak-protective limiter for uplink microphone audio.
+/// Only attenuates loud peaks above `ceiling`; never boosts quiet background noise.
+#[derive(Debug, Clone)]
+pub struct PeakLimiter {
+    env: f32,
+    ceiling: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+}
+
+impl Default for PeakLimiter {
+    fn default() -> Self {
+        Self::new(0.88, SAMPLE_RATE_HZ)
+    }
+}
+
+impl PeakLimiter {
+    pub fn new(ceiling: f32, sample_rate_hz: f32) -> Self {
+        let sr = sample_rate_hz.max(8_000.0);
+        Self {
+            env: 0.0,
+            ceiling: ceiling.clamp(0.1, 0.99),
+            attack_coeff: (-1.0 / (0.001 * sr)).exp(),
+            release_coeff: (-1.0 / (0.080 * sr)).exp(),
+        }
+    }
+
+    pub fn process_frame(&mut self, frame: &mut [f32]) {
+        for s in frame.iter_mut() {
+            let x = if s.is_finite() { *s } else { 0.0 };
+            let abs_x = x.abs();
+            if abs_x > self.env {
+                self.env = self.attack_coeff * self.env + (1.0 - self.attack_coeff) * abs_x;
+            } else {
+                self.env = self.release_coeff * self.env + (1.0 - self.release_coeff) * abs_x;
+            }
+            let gain = if self.env > self.ceiling {
+                self.ceiling / self.env
+            } else {
+                1.0
+            };
+            *s = soft_limit(x * gain);
+        }
+    }
+}
+
+/// Stateful phase-continuous Catmull-Rom cubic resampler.
+/// Preserves the trailing 4 input samples and fractional phase across arbitrary chunk
+/// boundaries so non-48 kHz devices (44.1 kHz / 16 kHz Bluetooth headsets, USB mics)
+/// never suffer periodic click/zipper artifacts at callback edges.
+#[derive(Debug, Clone)]
+pub struct StreamingResampler {
+    from_hz: u32,
+    to_hz: u32,
+    phase: f64,
+    prev: [f32; 4],
+    initialized: bool,
+}
+
+impl StreamingResampler {
+    pub fn new(from_hz: u32, to_hz: u32) -> Self {
+        Self {
+            from_hz,
+            to_hz,
+            phase: 4.0,
+            prev: [0.0; 4],
+            initialized: false,
+        }
+    }
+
+    pub fn set_rates(&mut self, from_hz: u32, to_hz: u32) {
+        if self.from_hz != from_hz || self.to_hz != to_hz {
+            self.from_hz = from_hz;
+            self.to_hz = to_hz;
+            self.phase = 4.0;
+            self.prev = [0.0; 4];
+            self.initialized = false;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = 4.0;
+        self.prev = [0.0; 4];
+        self.initialized = false;
+    }
+
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        if self.from_hz == self.to_hz || self.from_hz == 0 || self.to_hz == 0 {
+            return input
+                .iter()
+                .map(|&s| if s.is_finite() { s } else { 0.0 })
+                .collect();
+        }
+
+        if !self.initialized {
+            let first = if input[0].is_finite() { input[0] } else { 0.0 };
+            self.prev = [first; 4];
+            self.phase = 4.0;
+            self.initialized = true;
+        }
+
+        let mut buf = Vec::with_capacity(4 + input.len());
+        buf.extend_from_slice(&self.prev);
+        for &s in input {
+            buf.push(if s.is_finite() { s } else { 0.0 });
+        }
+
+        let step = self.from_hz as f64 / self.to_hz as f64;
+        let est_out = ((input.len() as f64) / step).ceil() as usize + 2;
+        let mut out = Vec::with_capacity(est_out);
+
+        while self.phase >= 1.0 {
+            let idx = self.phase.floor() as usize;
+            if idx + 2 >= buf.len() {
+                break;
+            }
+            let t = (self.phase - idx as f64) as f32;
+            let p0 = buf[idx - 1];
+            let p1 = buf[idx];
+            let p2 = buf[idx + 1];
+            let p3 = buf[idx + 2];
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let val = 0.5
+                * ((2.0 * p1)
+                    + (-p0 + p2) * t
+                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+            out.push(soft_limit(val));
+            self.phase += step;
+        }
+
+        self.phase -= input.len() as f64;
+        let start = buf.len() - 4;
+        self.prev.copy_from_slice(&buf[start..]);
+        out
+    }
+}
+
+struct PeerStreamState {
+    queue: VecDeque<f32>,
+    resampler: StreamingResampler,
+    primed: bool,
+    last_sample: f32,
+}
+
+impl PeerStreamState {
+    fn new(out_rate: u32, capacity: usize) -> Self {
+        Self {
+            queue: VecDeque::with_capacity(capacity),
+            resampler: StreamingResampler::new(SAMPLE_RATE_HZ as u32, out_rate),
+            primed: false,
+            last_sample: 0.0,
+        }
+    }
+}
+
+/// Multi-peer playback mixer holding per-user jitter queues (at output device rate),
+/// phase-continuous resamplers, prebuffering, smooth underrun fade, and local gains (0.0..=2.0).
 pub struct PeerMixer {
     out_rate: u32,
-    peers: HashMap<String, VecDeque<f32>>,
+    prebuffer_ms: u32,
+    peers: HashMap<String, PeerStreamState>,
     gains: HashMap<String, f32>,
 }
 
@@ -367,6 +547,7 @@ impl PeerMixer {
     pub fn new(out_rate: u32) -> Self {
         Self {
             out_rate: out_rate.max(8000),
+            prebuffer_ms: 60,
             peers: HashMap::new(),
             gains: HashMap::new(),
         }
@@ -374,6 +555,13 @@ impl PeerMixer {
 
     pub fn set_output_rate(&mut self, out_rate: u32) {
         self.out_rate = out_rate.max(8000);
+        for peer in self.peers.values_mut() {
+            peer.resampler.set_rates(SAMPLE_RATE_HZ as u32, self.out_rate);
+        }
+    }
+
+    pub fn set_prebuffer_ms(&mut self, ms: u32) {
+        self.prebuffer_ms = ms.min(200);
     }
 
     pub fn set_gain(&mut self, user_id: String, gain: f32) {
@@ -384,37 +572,81 @@ impl PeerMixer {
         self.peers.remove(user_id);
     }
 
-    /// Pushes decoded 48kHz mono PCM samples from a remote SFU track into this peer's playback queue.
+    /// Pushes decoded 48kHz mono PCM samples from a remote track into this peer's playback queue.
     pub fn push_peer_pcm_48k(&mut self, user_id: &str, pcm_48k: &[f32]) {
         if pcm_48k.is_empty() {
             return;
         }
-        let resampled = resample_linear(pcm_48k, SAMPLE_RATE_HZ as u32, self.out_rate);
-        let max_samples = (self.out_rate as usize * 180) / 1000;
-        let q = self
+        let max_samples = (self.out_rate as usize * 240) / 1000;
+        let target_trim = (self.out_rate as usize * 100) / 1000;
+        let prebuffer_samples = (self.out_rate as usize * self.prebuffer_ms as usize) / 1000;
+        let out_rate = self.out_rate;
+
+        let peer = self
             .peers
             .entry(user_id.to_string())
-            .or_insert_with(|| VecDeque::with_capacity(max_samples));
-        while q.len() + resampled.len() > max_samples {
-            q.pop_front();
-        }
-        q.extend(resampled);
-    }
+            .or_insert_with(|| PeerStreamState::new(out_rate, max_samples));
 
-    /// Pops one mixed sample across all active remote peers with soft limiting.
-    pub fn next_mixed_sample(&mut self) -> f32 {
-        let mut sum = 0.0f32;
-        for (uid, q) in self.peers.iter_mut() {
-            if let Some(s) = q.pop_front() {
-                let g = *self.gains.get(uid).unwrap_or(&1.0);
-                sum += s * g;
+        let sanitized: Vec<f32> = pcm_48k
+            .iter()
+            .map(|&s| if s.is_finite() { s } else { 0.0 })
+            .collect();
+        let resampled = peer.resampler.process(&sanitized);
+        if resampled.is_empty() {
+            return;
+        }
+
+        peer.queue.extend(resampled);
+        if peer.queue.len() > max_samples {
+            let drop_count = peer.queue.len().saturating_sub(target_trim);
+            for _ in 0..drop_count {
+                peer.queue.pop_front();
+            }
+            let fade_len = 48.min(peer.queue.len());
+            for i in 0..fade_len {
+                if let Some(s) = peer.queue.get_mut(i) {
+                    *s *= (i + 1) as f32 / fade_len as f32;
+                }
             }
         }
-        if sum.abs() > 0.95 {
-            sum.tanh()
-        } else {
-            sum
+
+        if !peer.primed && peer.queue.len() >= prebuffer_samples.max(1) {
+            peer.primed = true;
+            if peer.last_sample.abs() < 1e-4 && self.prebuffer_ms > 0 {
+                let fade_len = ((out_rate as usize * 3) / 1000).max(1).min(peer.queue.len());
+                for i in 0..fade_len {
+                    if let Some(s) = peer.queue.get_mut(i) {
+                        *s *= (i + 1) as f32 / fade_len as f32;
+                    }
+                }
+            }
         }
+    }
+
+    /// Pops one mixed sample across all active remote peers with smooth C¹ soft limiting.
+    pub fn next_mixed_sample(&mut self) -> f32 {
+        let mut sum = 0.0f32;
+        for (uid, peer) in self.peers.iter_mut() {
+            let g = *self.gains.get(uid).unwrap_or(&1.0);
+            if peer.primed {
+                if let Some(s) = peer.queue.pop_front() {
+                    peer.last_sample = s;
+                    sum += s * g;
+                } else {
+                    // Temporary underrun: decay smoothly instead of snapping straight to 0.0.
+                    peer.last_sample *= 0.96;
+                    sum += peer.last_sample * g;
+                    if peer.last_sample.abs() < 1e-4 {
+                        peer.last_sample = 0.0;
+                        peer.primed = false;
+                    }
+                }
+            } else if peer.last_sample.abs() >= 1e-4 {
+                peer.last_sample *= 0.96;
+                sum += peer.last_sample * g;
+            }
+        }
+        soft_limit(sum)
     }
 
     pub fn clear_queues(&mut self) {
@@ -940,6 +1172,8 @@ fn spawn_audio_worker(
 
         let mut cur_cfg = initial_cfg;
         let mut chain = DspChain::new(to_dsp_config(&cur_cfg), create_suppressor(cur_cfg.noise_mode));
+        let mut uplink_limiter = PeakLimiter::default();
+        let mut loopback_resampler = StreamingResampler::new(SAMPLE_RATE_HZ as u32, out_rate);
         metrics.active.store(true, Ordering::SeqCst);
 
         let mut frame = [0.0f32; FRAME_SAMPLES];
@@ -992,11 +1226,12 @@ fn spawn_audio_worker(
             let in_gain = metrics.input_gain_pct.load(Ordering::Relaxed) as f32 / 100.0;
             if (in_gain - 1.0).abs() > 0.001 {
                 for s in frame.iter_mut() {
-                    *s = (*s * in_gain).clamp(-1.0, 1.0);
+                    *s = soft_limit(*s * in_gain);
                 }
             }
 
             let (vad, open) = chain.process_frame(&mut frame);
+            uplink_limiter.process_frame(&mut frame);
             let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
             let norm_rms = (rms * 3.5).clamp(0.0, 1.0);
             metrics.rms_bits.store(norm_rms.to_bits(), Ordering::Relaxed);
@@ -1004,7 +1239,7 @@ fn spawn_audio_worker(
             metrics.gate_open.store(open, Ordering::Relaxed);
 
             if metrics.loopback.load(Ordering::Relaxed) {
-                let resampled = resample_linear(&frame, SAMPLE_RATE_HZ as u32, out_rate);
+                let resampled = loopback_resampler.process(&frame);
                 if let Ok(mut oq) = loopback_queue.lock() {
                     let max_samples = (out_rate as usize * 160) / 1000;
                     while oq.len() + resampled.len() > max_samples {
@@ -1044,9 +1279,14 @@ fn build_input_stream(
 ) -> Result<cpal::Stream, cpal::Error> {
     match fmt {
         SampleFormat::F32 => build_in_typed::<f32>(dev, cfg, channels, in_rate, queue_notify),
+        SampleFormat::F64 => build_in_typed::<f64>(dev, cfg, channels, in_rate, queue_notify),
+        SampleFormat::I8 => build_in_typed::<i8>(dev, cfg, channels, in_rate, queue_notify),
         SampleFormat::I16 => build_in_typed::<i16>(dev, cfg, channels, in_rate, queue_notify),
+        SampleFormat::I24 => build_in_typed::<cpal::I24>(dev, cfg, channels, in_rate, queue_notify),
         SampleFormat::I32 => build_in_typed::<i32>(dev, cfg, channels, in_rate, queue_notify),
+        SampleFormat::U8 => build_in_typed::<u8>(dev, cfg, channels, in_rate, queue_notify),
         SampleFormat::U16 => build_in_typed::<u16>(dev, cfg, channels, in_rate, queue_notify),
+        SampleFormat::U24 => build_in_typed::<cpal::U24>(dev, cfg, channels, in_rate, queue_notify),
         _ => build_in_typed::<f32>(dev, cfg, channels, in_rate, queue_notify),
     }
 }
@@ -1063,6 +1303,7 @@ where
     f32: FromSample<T>,
 {
     let ch = channels.max(1);
+    let mut resampler = StreamingResampler::new(in_rate, SAMPLE_RATE_HZ as u32);
     dev.build_input_stream(
         cfg.clone(),
         move |data: &[T], _| {
@@ -1070,11 +1311,12 @@ where
             for frame in data.chunks(ch) {
                 let mut sum = 0.0f32;
                 for s in frame {
-                    sum += f32::from_sample(*s);
+                    let v = f32::from_sample(*s);
+                    sum += if v.is_finite() { v } else { 0.0 };
                 }
                 mono.push(sum / frame.len() as f32);
             }
-            let at_48k = resample_linear(&mono, in_rate, SAMPLE_RATE_HZ as u32);
+            let at_48k = resampler.process(&mono);
             let (lock, cvar) = &*queue_notify;
             if let Ok(mut q) = lock.lock() {
                 while q.len() + at_48k.len() > 9600 {
@@ -1101,52 +1343,30 @@ fn build_output_stream(
     cue_queue: Arc<Mutex<VecDeque<f32>>>,
     metrics: Arc<SharedMetrics>,
 ) -> Result<cpal::Stream, cpal::Error> {
+    macro_rules! build_out {
+        ($t:ty) => {
+            build_out_typed::<$t>(
+                dev,
+                cfg,
+                channels,
+                loopback_queue,
+                mixer,
+                cue_queue,
+                metrics,
+            )
+        };
+    }
     match fmt {
-        SampleFormat::F32 => build_out_typed::<f32>(
-            dev,
-            cfg,
-            channels,
-            loopback_queue,
-            mixer,
-            cue_queue,
-            metrics,
-        ),
-        SampleFormat::I16 => build_out_typed::<i16>(
-            dev,
-            cfg,
-            channels,
-            loopback_queue,
-            mixer,
-            cue_queue,
-            metrics,
-        ),
-        SampleFormat::I32 => build_out_typed::<i32>(
-            dev,
-            cfg,
-            channels,
-            loopback_queue,
-            mixer,
-            cue_queue,
-            metrics,
-        ),
-        SampleFormat::U16 => build_out_typed::<u16>(
-            dev,
-            cfg,
-            channels,
-            loopback_queue,
-            mixer,
-            cue_queue,
-            metrics,
-        ),
-        _ => build_out_typed::<f32>(
-            dev,
-            cfg,
-            channels,
-            loopback_queue,
-            mixer,
-            cue_queue,
-            metrics,
-        ),
+        SampleFormat::F32 => build_out!(f32),
+        SampleFormat::F64 => build_out!(f64),
+        SampleFormat::I8 => build_out!(i8),
+        SampleFormat::I16 => build_out!(i16),
+        SampleFormat::I24 => build_out!(cpal::I24),
+        SampleFormat::I32 => build_out!(i32),
+        SampleFormat::U8 => build_out!(u8),
+        SampleFormat::U16 => build_out!(u16),
+        SampleFormat::U24 => build_out!(cpal::U24),
+        _ => build_out!(f32),
     }
 }
 
@@ -1163,15 +1383,16 @@ where
     T: SizedSample + Sample + FromSample<f32>,
 {
     let ch = channels.max(1);
+    let mut last_mixed = 0.0f32;
     dev.build_output_stream(
         cfg.clone(),
         move |data: &mut [T], _| {
             let deafened = metrics.deafened.load(Ordering::Relaxed);
             let loopback = metrics.loopback.load(Ordering::Relaxed);
             let out_vol = metrics.output_volume_pct.load(Ordering::Relaxed) as f32 / 100.0;
-            let mut lb_q = loopback_queue.lock().ok();
-            let mut mx = mixer.lock().ok();
-            let mut cq = cue_queue.lock().ok();
+            let mut lb_q = loopback_queue.try_lock().ok();
+            let mut mx = mixer.try_lock().ok();
+            let mut cq = cue_queue.try_lock().ok();
             for frame in data.chunks_mut(ch) {
                 let mut sample = 0.0f32;
                 if loopback {
@@ -1181,15 +1402,20 @@ where
                 }
                 if !deafened {
                     if let Some(m) = mx.as_deref_mut() {
-                        sample += m.next_mixed_sample() * out_vol;
+                        last_mixed = m.next_mixed_sample();
+                    } else {
+                        last_mixed *= 0.96;
                     }
+                    sample += last_mixed * out_vol;
+                } else {
+                    last_mixed = 0.0;
                 }
                 if let Some(q) = cq.as_deref_mut() {
                     if let Some(c) = q.pop_front() {
                         sample += c * out_vol.max(0.25);
                     }
                 }
-                let converted = T::from_sample(sample.clamp(-1.0, 1.0));
+                let converted = T::from_sample(soft_limit(sample));
                 for s in frame.iter_mut() {
                     *s = converted;
                 }
@@ -1200,6 +1426,7 @@ where
     )
 }
 
+#[cfg(test)]
 fn resample_linear(input: &[f32], from_hz: u32, to_hz: u32) -> Vec<f32> {
     if input.is_empty() || from_hz == to_hz || from_hz == 0 || to_hz == 0 {
         return input.to_vec();
@@ -1234,12 +1461,105 @@ mod tests {
     #[test]
     fn peer_mixer_applies_gain_and_limits() {
         let mut mixer = PeerMixer::new(48000);
+        mixer.set_prebuffer_ms(0);
         mixer.set_gain("u_a".to_string(), 1.5);
         mixer.push_peer_pcm_48k("u_a", &[0.2, 0.4]);
         let s1 = mixer.next_mixed_sample();
         let s2 = mixer.next_mixed_sample();
         assert!((s1 - 0.3).abs() < 1e-4);
         assert!((s2 - 0.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn soft_limit_is_continuous_and_bounded() {
+        assert!((soft_limit(0.85) - 0.85).abs() < 1e-6);
+        assert!((soft_limit(-0.85) + 0.85).abs() < 1e-6);
+        assert_eq!(soft_limit(f32::NAN), 0.0);
+        assert_eq!(soft_limit(f32::INFINITY), 0.0);
+        assert_eq!(soft_limit(f32::NEG_INFINITY), 0.0);
+
+        // No discontinuous jump near 0.95 (previously dropped 0.95 -> 0.74).
+        let diff = (soft_limit(0.95) - soft_limit(0.949)).abs();
+        assert!(diff < 0.002, "discontinuity near 0.95: diff={diff}");
+
+        let mut prev = -1.0f32;
+        for i in -300..=300 {
+            let x = i as f32 / 100.0;
+            let y = soft_limit(x);
+            assert!(y.is_finite() && y >= -1.0 && y <= 1.0, "out of range at {x}: {y}");
+            assert!(y >= prev - 1e-6, "non-monotonic at {x}: {y} < {prev}");
+            prev = y;
+        }
+        assert!(soft_limit(10.0) <= 1.0);
+        assert!(soft_limit(-10.0) >= -1.0);
+    }
+
+    #[test]
+    fn streaming_resampler_preserves_phase_across_chunks() {
+        for (from_hz, to_hz) in [(44100u32, 48000u32), (48000u32, 44100u32)] {
+            let mut r = StreamingResampler::new(from_hz, to_hz);
+            let chunk_len = (from_hz / 100) as usize; // 10ms chunks
+            let freq = 440.0f64;
+            let mut all_out = Vec::new();
+            let mut sample_idx = 0usize;
+            for _ in 0..20 {
+                let mut chunk = Vec::with_capacity(chunk_len);
+                for _ in 0..chunk_len {
+                    let t = sample_idx as f64 / from_hz as f64;
+                    chunk.push((2.0 * std::f64::consts::PI * freq * t).sin() as f32 * 0.5);
+                    sample_idx += 1;
+                }
+                all_out.extend(r.process(&chunk));
+            }
+            assert!(all_out.len() > 1000);
+            // Theoretical max adjacent step for 0.5 * sin(2*pi*440*t) at to_hz:
+            let theoretical_max =
+                0.5 * (2.0 * std::f64::consts::PI * freq / to_hz as f64) as f32;
+            let mut max_step = 0.0f32;
+            for w in all_out.windows(2).skip(20) {
+                max_step = max_step.max((w[1] - w[0]).abs());
+            }
+            assert!(
+                max_step < theoretical_max * 1.35,
+                "phase discontinuity detected {from_hz}->{to_hz}: max_step={max_step} vs theoretical={theoretical_max}"
+            );
+        }
+    }
+
+    #[test]
+    fn peak_limiter_tames_hot_peaks_without_boosting_silence() {
+        let mut lim = PeakLimiter::default();
+        let mut silent = [0.001f32; FRAME_SAMPLES];
+        lim.process_frame(&mut silent);
+        assert!(silent.iter().all(|&s| (s - 0.001).abs() < 1e-5));
+
+        let mut hot = [1.8f32; FRAME_SAMPLES];
+        lim.process_frame(&mut hot);
+        assert!(hot.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(hot[FRAME_SAMPLES - 1] < 0.96, "tail not attenuated: {}", hot[FRAME_SAMPLES - 1]);
+    }
+
+    #[test]
+    fn peer_mixer_prebuffers_and_fades_smoothly_on_underrun() {
+        let mut mixer = PeerMixer::new(48000);
+        mixer.set_prebuffer_ms(60); // 2880 samples
+        // First 20ms packet should stay buffered (not emitted yet).
+        mixer.push_peer_pcm_48k("u_a", &vec![0.5f32; 960]);
+        assert_eq!(mixer.next_mixed_sample(), 0.0);
+        // Push 2 more 20ms packets (total 60ms) -> primes playback with fade-in.
+        mixer.push_peer_pcm_48k("u_a", &vec![0.5f32; 960]);
+        mixer.push_peer_pcm_48k("u_a", &vec![0.5f32; 960]);
+        let first = mixer.next_mixed_sample();
+        assert!(first > 0.0 && first < 0.1, "expected smooth fade-in, got {first}");
+        // Drain to steady state
+        let mut last = first;
+        for _ in 0..2879 {
+            last = mixer.next_mixed_sample();
+        }
+        assert!((last - 0.5).abs() < 0.02, "expected steady 0.5, got {last}");
+        // Next sample is underrun: should decay smoothly instead of jumping to 0.0.
+        let underrun = mixer.next_mixed_sample();
+        assert!(underrun > 0.4 && underrun < last, "expected smooth decay, got {underrun}");
     }
 
     #[test]

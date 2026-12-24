@@ -137,7 +137,13 @@ impl NoiseSuppressor for DeepFilterNetSuppressor {
             .process(self.noisy.view(), self.enhanced.view_mut())
             .unwrap_or(-15.0);
         if let Some(out_slice) = self.enhanced.as_slice() {
-            frame.copy_from_slice(&out_slice[..FRAME_SAMPLES]);
+            for (dst, &src) in frame.iter_mut().zip(out_slice[..FRAME_SAMPLES].iter()) {
+                *dst = if src.is_finite() {
+                    crate::native_audio::soft_limit(src)
+                } else {
+                    0.0
+                };
+            }
         }
         // Map DeepFilterNet local SNR (roughly -15dB silence .. +25dB clean speech) to 0..1 VAD prob.
         ((lsnr + 5.0) / 25.0).clamp(0.0, 1.0)
