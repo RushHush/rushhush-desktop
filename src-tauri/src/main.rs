@@ -72,7 +72,7 @@ use rushhush_core::plugin_trust::{PendingServerKey, TrustStore};
 use rushhush_core::plugin_ui::{
     PluginSlot, PluginUiDrafts, UiButtonStyle, UiNode, UiTone,
 };
-use rushhush_core::plugin_wasm::WasmEventKind;
+use rushhush_core::plugin_wasm::{WasmEventKind, MAX_MESSAGE_BYTES};
 use rushhush_core::ptt;
 use rushhush_core::sfu_client::{SfuClientHandle, SfuClientOptions};
 use rushhush_core::sidecar::PortForward;
@@ -120,6 +120,7 @@ enum CenterTab {
     Topo,
     GameLan,
     Settings,
+    PluginWorkspace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3078,6 +3079,39 @@ impl RushHushApp {
                             sfu.unpublish_screen_audio();
                         }
                     }
+                    "message.send" => match extract_plugin_message_send(
+                        &value,
+                        self.active_channel_id.as_deref(),
+                        MAX_MESSAGE_BYTES,
+                    ) {
+                        Ok(req) => {
+                            let server_url = self.server_url.trim().to_string();
+                            let token = self.access_token.trim().to_string();
+                            if server_url.is_empty() || token.is_empty() {
+                                let msg = format!(
+                                    "插件 {plugin_id} 发送消息失败：当前未登录或缺少服务器地址"
+                                );
+                                eprintln!("[plugin:{plugin_id}] {msg}");
+                                self.notice = Some(msg);
+                            } else {
+                                tasks.push(Task::perform(
+                                    api_client::send_message(
+                                        server_url,
+                                        token,
+                                        req.channel_id,
+                                        req.content,
+                                        Vec::new(),
+                                    ),
+                                    Message::MessageSent,
+                                ));
+                            }
+                        }
+                        Err(reason) => {
+                            let msg = format!("插件 {plugin_id} 发送消息被拒绝：{reason}");
+                            eprintln!("[plugin:{plugin_id}] {msg}");
+                            self.notice = Some(msg);
+                        }
+                    },
                     _ => {}
                 },
             }
@@ -3089,6 +3123,10 @@ impl RushHushApp {
         if need_refresh_easytier {
             self.easytier_status = self.plugin_host.easytier_cached_status();
         }
+        self.center_tab = resolve_center_tab_fallback(
+            self.center_tab,
+            has_workspace_custom_tab(&self.plugin_snapshots),
+        );
         tasks
     }
 
@@ -4918,10 +4956,13 @@ impl RushHushApp {
             }
 
             Message::CenterTabChanged(t) => {
-                self.center_tab = t;
                 self.plugin_snapshots = self.plugin_host.snapshots();
+                self.center_tab = resolve_center_tab_fallback(
+                    t,
+                    has_workspace_custom_tab(&self.plugin_snapshots),
+                );
                 self.easytier_status = self.plugin_host.easytier_cached_status();
-                if matches!(t, CenterTab::Topo | CenterTab::GameLan) {
+                if matches!(self.center_tab, CenterTab::Topo | CenterTab::GameLan) {
                     return self.refresh_easytier_task();
                 }
                 Task::none()
@@ -11210,9 +11251,11 @@ impl RushHushApp {
 
     fn view_center(&self) -> Element<'_, Message> {
         let active_ch = self.active_channel();
+        let has_workspace_tab = has_workspace_custom_tab(&self.plugin_snapshots);
         let ch_title = match self.center_tab {
             CenterTab::Settings => "客户端设置",
             CenterTab::GameLan => "虚拟局域网联机 (TUN)",
+            CenterTab::PluginWorkspace => "插件面板",
             _ => active_ch.map(|c| c.name.as_str()).unwrap_or("请选择频道"),
         };
         let active_members = self
@@ -11248,9 +11291,9 @@ impl RushHushApp {
                         .on_press(Message::CenterTabChanged(CenterTab::Voice)),
                 );
             }
-            CenterTab::Voice | CenterTab::Topo => {
+            CenterTab::Voice | CenterTab::Topo | CenterTab::PluginWorkspace => {
                 let is_voice_ch = active_ch.map(|c| c.kind == "voice").unwrap_or(false);
-                if self.is_admin() {
+                if self.is_admin() && self.center_tab != CenterTab::PluginWorkspace {
                     if let Some(ch) = active_ch {
                         header_actions = header_actions.push(
                             button(text("⚙ 频道设置").size(12))
@@ -11260,20 +11303,31 @@ impl RushHushApp {
                         );
                     }
                 }
+                if is_voice_ch || has_workspace_tab {
+                    header_actions = header_actions.push(
+                        button(text("语音与聊天").size(12))
+                            .padding([6, 10])
+                            .style(th::btn_secondary(self.center_tab == CenterTab::Voice))
+                            .on_press(Message::CenterTabChanged(CenterTab::Voice)),
+                    );
+                }
                 if is_voice_ch {
-                    header_actions = header_actions
-                        .push(
-                            button(text("语音与聊天").size(12))
-                                .padding([6, 10])
-                                .style(th::btn_secondary(self.center_tab == CenterTab::Voice))
-                                .on_press(Message::CenterTabChanged(CenterTab::Voice)),
-                        )
-                        .push(
-                            button(text("连接拓扑").size(12))
-                                .padding([6, 10])
-                                .style(th::btn_secondary(self.center_tab == CenterTab::Topo))
-                                .on_press(Message::CenterTabChanged(CenterTab::Topo)),
-                        );
+                    header_actions = header_actions.push(
+                        button(text("连接拓扑").size(12))
+                            .padding([6, 10])
+                            .style(th::btn_secondary(self.center_tab == CenterTab::Topo))
+                            .on_press(Message::CenterTabChanged(CenterTab::Topo)),
+                    );
+                }
+                if has_workspace_tab {
+                    header_actions = header_actions.push(
+                        button(text("插件面板").size(12))
+                            .padding([6, 10])
+                            .style(th::btn_secondary(
+                                self.center_tab == CenterTab::PluginWorkspace,
+                            ))
+                            .on_press(Message::CenterTabChanged(CenterTab::PluginWorkspace)),
+                    );
                 }
             }
         }
@@ -12065,6 +12119,64 @@ impl RushHushApp {
                         container(column![topo_card, mesh_card, dsp_card].spacing(14)).padding(20),
                     )
                     .height(Length::Fill),
+                );
+            }
+
+            CenterTab::PluginWorkspace => {
+                let mut panels_col = column![].spacing(14);
+                let mut panel_count = 0usize;
+                for snap in &self.plugin_snapshots {
+                    let Some(nodes) = snapshot_workspace_nodes(snap) else {
+                        continue;
+                    };
+                    panel_count += 1;
+                    let header_row = row![
+                        text(&snap.name).size(14).color(th::TEXT_PRIMARY),
+                        pill_mono(snap.id.clone(), th::BG_RAIL, th::TEXT_MUTED),
+                        container("").width(Length::Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    panels_col = panels_col.push(
+                        container(
+                            column![
+                                header_row,
+                                self.render_plugin_nodes(
+                                    &snap.id,
+                                    PluginSlot::WorkspaceCustomTab,
+                                    nodes,
+                                    false,
+                                ),
+                            ]
+                            .spacing(12),
+                        )
+                        .padding(16)
+                        .width(Length::Fill)
+                        .style(th::card_style(th::BORDER_SUBTLE)),
+                    );
+                }
+                if panel_count == 0 {
+                    panels_col = panels_col.push(
+                        container(
+                            column![
+                                text("当前没有已启用插件提供工作区面板。")
+                                    .size(13)
+                                    .color(th::TEXT_MUTED),
+                                button(text("← 返回频道").size(12))
+                                    .padding([6, 12])
+                                    .style(th::btn_secondary(false))
+                                    .on_press(Message::CenterTabChanged(CenterTab::Voice)),
+                            ]
+                            .spacing(10),
+                        )
+                        .padding(18)
+                        .width(Length::Fill)
+                        .style(th::card_style(th::BORDER_SUBTLE)),
+                    );
+                }
+                body = body.push(
+                    scrollable(container(panels_col).padding(20).width(Length::Fill))
+                        .height(Length::Fill),
                 );
             }
 
@@ -16069,6 +16181,78 @@ fn load_device_choices(runtime: &AppRuntime) -> (Vec<DeviceChoice>, Vec<DeviceCh
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PluginSendMessageRequest {
+    channel_id: String,
+    content: String,
+}
+
+fn extract_plugin_message_send(
+    value: &serde_json::Value,
+    active_channel_id: Option<&str>,
+    max_bytes: usize,
+) -> Result<PluginSendMessageRequest, String> {
+    let explicit_channel = value
+        .get("channelId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let channel_id = explicit_channel
+        .or_else(|| active_channel_id.map(str::trim).filter(|s| !s.is_empty()))
+        .ok_or_else(|| "未指定目标频道且当前无活跃频道".to_string())?
+        .to_string();
+
+    let raw_content = value
+        .get("content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "缺少消息内容".to_string())?;
+    let content = raw_content.trim();
+    if content.is_empty() {
+        return Err("消息内容不能为空".to_string());
+    }
+    if content.len() > max_bytes {
+        return Err(format!(
+            "消息内容超过长度上限（{} > {} 字节）",
+            content.len(),
+            max_bytes
+        ));
+    }
+
+    Ok(PluginSendMessageRequest {
+        channel_id,
+        content: content.to_string(),
+    })
+}
+
+fn snapshot_workspace_nodes(snap: &PluginStatusSnapshot) -> Option<&[UiNode]> {
+    if !snap.enabled
+        || !matches!(
+            snap.state,
+            PluginRuntimeState::Running | PluginRuntimeState::BuiltinActive
+        )
+    {
+        return None;
+    }
+    snap.ui_specs
+        .get(&PluginSlot::WorkspaceCustomTab)
+        .map(|v| v.as_slice())
+        .filter(|nodes| !nodes.is_empty())
+}
+
+fn has_workspace_custom_tab(snapshots: &[PluginStatusSnapshot]) -> bool {
+    snapshots
+        .iter()
+        .any(|snap| snapshot_workspace_nodes(snap).is_some())
+}
+
+fn resolve_center_tab_fallback(current: CenterTab, has_workspace_tab: bool) -> CenterTab {
+    if current == CenterTab::PluginWorkspace && !has_workspace_tab {
+        CenterTab::Voice
+    } else {
+        current
+    }
+}
+
 pub fn main() -> iced::Result {
     // Self-reexec elevated sidecar helper mode (Windows UAC for TUN adapter).
     if let Some(code) = rushhush_core::sidecar::maybe_run_elevated_sidecar_helper() {
@@ -16087,4 +16271,132 @@ pub fn main() -> iced::Result {
         .font(NOTO_SANS_SC_REGULAR)
         .default_font(th::UI_FONT)
         .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn make_snapshot(
+        id: &str,
+        enabled: bool,
+        state: PluginRuntimeState,
+        workspace_nodes: Vec<UiNode>,
+    ) -> PluginStatusSnapshot {
+        let mut ui_specs = BTreeMap::new();
+        if !workspace_nodes.is_empty() {
+            ui_specs.insert(PluginSlot::WorkspaceCustomTab, workspace_nodes);
+        }
+        PluginStatusSnapshot {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: "1.0.0".to_string(),
+            source: PluginSource::UserDir,
+            plugin_dir: PathBuf::from("."),
+            binary_path: None,
+            sha256_verified: true,
+            enabled,
+            state,
+            capabilities: Vec::new(),
+            ui_slots: vec!["WorkspaceCustomTab".to_string()],
+            error: None,
+            ui_specs,
+            kind: PluginKind::Wasm,
+            api_version: 2,
+            ui_mode: rushhush_core::plugin_package::PluginUiMode::Declarative,
+            permissions: Vec::new(),
+            signature_status: None,
+            key_id: None,
+            recent_logs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn message_send_uses_explicit_channel_id() {
+        let value = serde_json::json!({
+            "channelId": "ch-explicit",
+            "content": "  hello squad  ",
+        });
+        let req = extract_plugin_message_send(&value, Some("ch-active"), MAX_MESSAGE_BYTES)
+            .expect("should parse explicit channelId");
+        assert_eq!(req.channel_id, "ch-explicit");
+        assert_eq!(req.content, "hello squad");
+    }
+
+    #[test]
+    fn message_send_falls_back_to_active_channel() {
+        let missing = serde_json::json!({ "content": "ping" });
+        let req = extract_plugin_message_send(&missing, Some("ch-active"), MAX_MESSAGE_BYTES)
+            .expect("should fall back when channelId missing");
+        assert_eq!(req.channel_id, "ch-active");
+        assert_eq!(req.content, "ping");
+
+        let blank = serde_json::json!({ "channelId": "   ", "content": "pong" });
+        let req = extract_plugin_message_send(&blank, Some(" ch-active "), MAX_MESSAGE_BYTES)
+            .expect("should fall back when channelId blank");
+        assert_eq!(req.channel_id, "ch-active");
+        assert_eq!(req.content, "pong");
+    }
+
+    #[test]
+    fn message_send_rejects_missing_channel() {
+        let value = serde_json::json!({ "channelId": "", "content": "hello" });
+        let err = extract_plugin_message_send(&value, None, MAX_MESSAGE_BYTES)
+            .expect_err("should reject missing channel");
+        assert!(err.contains("频道"));
+    }
+
+    #[test]
+    fn message_send_rejects_empty_or_missing_content() {
+        let empty = serde_json::json!({ "channelId": "ch-1", "content": "   " });
+        assert!(extract_plugin_message_send(&empty, Some("ch-1"), MAX_MESSAGE_BYTES).is_err());
+
+        let missing = serde_json::json!({ "channelId": "ch-1" });
+        assert!(extract_plugin_message_send(&missing, Some("ch-1"), MAX_MESSAGE_BYTES).is_err());
+    }
+
+    #[test]
+    fn message_send_rejects_over_4000_bytes() {
+        let exact = "a".repeat(MAX_MESSAGE_BYTES);
+        let ok = serde_json::json!({ "channelId": "ch-1", "content": exact });
+        assert!(extract_plugin_message_send(&ok, None, MAX_MESSAGE_BYTES).is_ok());
+
+        let over = "a".repeat(MAX_MESSAGE_BYTES + 1);
+        let err = serde_json::json!({ "channelId": "ch-1", "content": over });
+        assert!(extract_plugin_message_send(&err, None, MAX_MESSAGE_BYTES).is_err());
+
+        // Multibyte UTF-8: 1334 * 3 = 4002 bytes > 4000 bytes
+        let utf8_over = "中".repeat(1334);
+        assert!(utf8_over.len() > MAX_MESSAGE_BYTES);
+        let err = serde_json::json!({ "channelId": "ch-1", "content": utf8_over });
+        assert!(extract_plugin_message_send(&err, None, MAX_MESSAGE_BYTES).is_err());
+    }
+
+    #[test]
+    fn workspace_tab_detection_and_fallback() {
+        let node = UiNode::Text {
+            text: "hi".to_string(),
+            tone: UiTone::Primary,
+        };
+        let disabled = make_snapshot("p1", false, PluginRuntimeState::Running, vec![node.clone()]);
+        let stopped = make_snapshot("p2", true, PluginRuntimeState::Stopped, vec![node.clone()]);
+        let empty = make_snapshot("p3", true, PluginRuntimeState::Running, Vec::new());
+        assert!(!has_workspace_custom_tab(&[disabled, stopped, empty]));
+        assert_eq!(
+            resolve_center_tab_fallback(CenterTab::PluginWorkspace, false),
+            CenterTab::Voice
+        );
+        assert_eq!(
+            resolve_center_tab_fallback(CenterTab::Topo, false),
+            CenterTab::Topo
+        );
+
+        let active = make_snapshot("p4", true, PluginRuntimeState::Running, vec![node]);
+        assert!(has_workspace_custom_tab(&[active]));
+        assert_eq!(
+            resolve_center_tab_fallback(CenterTab::PluginWorkspace, true),
+            CenterTab::PluginWorkspace
+        );
+    }
 }
