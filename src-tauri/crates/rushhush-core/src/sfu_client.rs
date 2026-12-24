@@ -1,13 +1,13 @@
-//! Pure-Rust WebRTC SFU voice & V2 screen-share client (`webrtc 0.17` + `mousiki 0.2` Opus)
+//! Pure-Rust WebRTC SFU voice & V2 screen-share client (`webrtc 0.17` + static `libopus` via `opus2 0.4`)
 //! talking directly to RushHush's embedded pure-Go Pion WebRTC SFU over `/ws`.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use mousiki::{Application, Bitrate, Channels, Decoder, Encoder};
+use opus2::{Application, Bitrate, Channels, Decoder, Encoder};
 use tokio::sync::{mpsc, Mutex};
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_VP8};
@@ -391,7 +391,7 @@ impl SfuClientHandle {
             }));
 
             // Receive remote peer tracks:
-            // - Audio (legacy mic): decode via pure-Rust mousiki -> PeerMixer(user_id)
+            // - Audio (legacy mic): decode via libopus (opus2 0.4) -> PeerMixer(user_id)
             // - ScreenAudio (when media.screen enabled): decode -> PeerMixer("screen-audio:<uid>")
             // - ScreenVideo (when media.screen enabled): forward RTP packets to screen_video_tx
             let mixer_rx = Arc::clone(&mixer);
@@ -419,10 +419,11 @@ impl SfuClientHandle {
                                     return;
                                 };
                                 let mut pcm_out = vec![0.0f32; 2880]; // up to 60ms mono
-                                let mut reorder: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+                                let mut reorder: HashMap<u16, Vec<u8>> = HashMap::new();
                                 let mut next_seq: Option<u16> = None;
                                 let mut last_frame_samples: usize = FRAME_SAMPLES * 2;
                                 const REORDER_DEPTH: usize = 2;
+                                const REORDER_CAP: usize = 64;
 
                                 while let Ok((pkt, _)) = track.read_rtp().await {
                                     if pkt.payload.is_empty() {
@@ -434,50 +435,44 @@ impl SfuClientHandle {
                                             continue;
                                         }
                                     }
+                                    if reorder.len() >= REORDER_CAP && !reorder.contains_key(&seq) {
+                                        if let Some(oldest) = next_available_seq(&reorder, next_seq.unwrap_or(seq)) {
+                                            reorder.remove(&oldest);
+                                        }
+                                    }
                                     reorder.entry(seq).or_insert_with(|| pkt.payload.to_vec());
 
-                                    loop {
-                                        if next_seq.is_none() {
-                                            if reorder.len() < REORDER_DEPTH {
-                                                break;
-                                            }
-                                            next_seq = reorder.keys().next().copied();
-                                        }
-                                        let Some(expected) = next_seq else {
-                                            break;
-                                        };
-                                        if let Some(payload) = reorder.remove(&expected) {
-                                            if let Ok(samples) =
-                                                decoder.decode_float(&payload, &mut pcm_out, false)
-                                            {
-                                                if samples > 0 {
-                                                    last_frame_samples = samples.min(pcm_out.len());
-                                                    for s in pcm_out[..samples].iter_mut() {
-                                                        if !s.is_finite() {
-                                                            *s = 0.0;
+                                    for action in drain_reorder_buffer(&mut reorder, &mut next_seq, REORDER_DEPTH) {
+                                        match action {
+                                            ReorderAction::Packet(payload) => {
+                                                if let Ok(samples) =
+                                                    decoder.decode_float(&payload, &mut pcm_out, false)
+                                                {
+                                                    if samples > 0 {
+                                                        last_frame_samples = samples.min(pcm_out.len());
+                                                        for s in pcm_out[..samples].iter_mut() {
+                                                            if !s.is_finite() {
+                                                                *s = 0.0;
+                                                            }
                                                         }
-                                                    }
-                                                    if let Ok(mut mx) = mixer_track.lock() {
-                                                        mx.push_peer_pcm_48k(
-                                                            &mixer_key,
-                                                            &pcm_out[..samples],
-                                                        );
+                                                        if let Ok(mut mx) = mixer_track.lock() {
+                                                            mx.push_peer_pcm_48k(
+                                                                &mixer_key,
+                                                                &pcm_out[..samples],
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
-                                            next_seq = Some(expected.wrapping_add(1));
-                                        } else if reorder.len() >= REORDER_DEPTH {
-                                            let Some(&avail_seq) = reorder.keys().next() else {
-                                                break;
-                                            };
-                                            let gap = avail_seq.wrapping_sub(expected);
-                                            if gap <= 3 {
+                                            ReorderAction::Conceal(gap) => {
                                                 let plc_len = last_frame_samples
                                                     .clamp(FRAME_SAMPLES, pcm_out.len());
-                                                for _ in 0..gap {
-                                                    if let Ok(samples) = decoder
-                                                        .conceal_float(&mut pcm_out[..plc_len])
-                                                    {
+                                                for _ in 0..gap.min(3) {
+                                                    if let Ok(samples) = decoder.decode_float(
+                                                        &[],
+                                                        &mut pcm_out[..plc_len],
+                                                        false,
+                                                    ) {
                                                         if samples > 0 {
                                                             for s in pcm_out[..samples].iter_mut() {
                                                                 if !s.is_finite() {
@@ -494,9 +489,6 @@ impl SfuClientHandle {
                                                     }
                                                 }
                                             }
-                                            next_seq = Some(avail_seq);
-                                        } else {
-                                            break;
                                         }
                                     }
                                 }
@@ -560,9 +552,8 @@ impl SfuClientHandle {
             let enc_tier_arc = Arc::clone(&tier_arc);
             let out_track = Arc::clone(&local_track);
             tokio::spawn(async move {
-                // Use RestrictedLowDelay (pure fullband CELT 48kHz) for voice tiers so we get lower
-                // latency, fullband clarity, and avoid mousiki 0.2.1's hybrid-mode debug assert
-                // in celt/bands.rs (`lowband input/output windows unexpectedly overlap`).
+                // Use RestrictedLowDelay (pure fullband CELT 48kHz) for voice tiers for lower
+                // latency and fullband clarity via bundled libopus (opus2 0.4).
                 let mut current_tier = AudioTier::from_u8(enc_tier_arc.load(Ordering::Relaxed));
                 let Ok(mut encoder) = build_tier_encoder(current_tier) else {
                     return;
@@ -1109,6 +1100,61 @@ fn seq_less(a: u16, b: u16) -> bool {
     diff > 0 && diff < 32_768
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReorderAction {
+    Packet(Vec<u8>),
+    Conceal(u16),
+}
+
+fn pick_initial_seq(reorder: &HashMap<u16, Vec<u8>>) -> Option<u16> {
+    reorder
+        .keys()
+        .copied()
+        .reduce(|best, s| if seq_less(s, best) { s } else { best })
+}
+
+fn next_available_seq(reorder: &HashMap<u16, Vec<u8>>, expected: u16) -> Option<u16> {
+    reorder
+        .keys()
+        .copied()
+        .min_by_key(|&s| s.wrapping_sub(expected))
+}
+
+fn drain_reorder_buffer(
+    reorder: &mut HashMap<u16, Vec<u8>>,
+    next_seq: &mut Option<u16>,
+    depth: usize,
+) -> Vec<ReorderAction> {
+    let mut actions = Vec::new();
+    loop {
+        if next_seq.is_none() {
+            if reorder.len() < depth {
+                break;
+            }
+            *next_seq = pick_initial_seq(reorder);
+        }
+        let Some(expected) = *next_seq else {
+            break;
+        };
+        if let Some(payload) = reorder.remove(&expected) {
+            actions.push(ReorderAction::Packet(payload));
+            *next_seq = Some(expected.wrapping_add(1));
+        } else if reorder.len() >= depth {
+            let Some(avail_seq) = next_available_seq(reorder, expected) else {
+                break;
+            };
+            let gap = avail_seq.wrapping_sub(expected);
+            if gap <= 3 {
+                actions.push(ReorderAction::Conceal(gap));
+            }
+            *next_seq = Some(avail_seq);
+        } else {
+            break;
+        }
+    }
+    actions
+}
+
 fn send_ws_signal(tx: &mpsc::UnboundedSender<String>, event_type: &str, payload: serde_json::Value) {
     let msg = serde_json::json!({
         "id": "sfu",
@@ -1125,23 +1171,25 @@ fn set_label(arc: &Arc<StdMutex<String>>, text: String) {
     }
 }
 
-pub(crate) fn build_tier_encoder(tier: AudioTier) -> Result<Encoder, mousiki::EncoderBuilderError> {
+pub(crate) fn build_tier_encoder(tier: AudioTier) -> Result<Encoder, opus2::Error> {
     let app = if tier.is_music() {
         Application::Audio
     } else {
         Application::LowDelay
     };
-    Encoder::builder(48000, Channels::Mono, app)
-        .bitrate(Bitrate::Bits(tier.bitrate_bps()))
-        .inband_fec(tier.use_inband_fec())
-        .dtx(false)
-        .build()
+    let mut enc = Encoder::new(48000, Channels::Mono, app)?;
+    enc.set_bitrate(Bitrate::Bits(tier.bitrate_bps()))?;
+    enc.set_inband_fec(tier.use_inband_fec())?;
+    enc.set_packet_loss_perc(if tier.use_inband_fec() { 10 } else { 0 })?;
+    enc.set_dtx(false)?;
+    Ok(enc)
 }
 
 pub(crate) fn apply_tier_to_encoder(encoder: &mut Encoder, current: AudioTier, desired: AudioTier) {
     if current.is_music() == desired.is_music() {
         let _ = encoder.set_bitrate(Bitrate::Bits(desired.bitrate_bps()));
         let _ = encoder.set_inband_fec(desired.use_inband_fec());
+        let _ = encoder.set_packet_loss_perc(if desired.use_inband_fec() { 10 } else { 0 });
     } else if let Ok(rebuilt) = build_tier_encoder(desired) {
         *encoder = rebuilt;
     }
@@ -1151,22 +1199,52 @@ pub(crate) fn apply_tier_to_encoder(encoder: &mut Encoder, current: AudioTier, d
 mod tests {
     use super::*;
 
+    fn sinad_1khz(samples: &[f32]) -> f64 {
+        let n = samples.len();
+        let freq = 1000.0f64;
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, &x) in samples.iter().enumerate() {
+            let ang = 2.0 * std::f64::consts::PI * freq * (i as f64) / 48000.0;
+            re += (x as f64) * ang.cos();
+            im += (x as f64) * ang.sin();
+        }
+        let a = 2.0 * re / n as f64;
+        let b = 2.0 * im / n as f64;
+        let sig_pow = 0.5 * (a * a + b * b);
+        let mut err_pow = 0.0f64;
+        for (i, &x) in samples.iter().enumerate() {
+            let ang = 2.0 * std::f64::consts::PI * freq * (i as f64) / 48000.0;
+            let fit = a * ang.cos() + b * ang.sin();
+            let e = (x as f64) - fit;
+            err_pow += e * e;
+        }
+        err_pow /= n as f64;
+        10.0 * (sig_pow / err_pow.max(1e-18)).log10()
+    }
+
     #[test]
-    fn pure_rust_opus_four_tiers_and_live_hot_switch() {
+    fn libopus_four_tiers_quality_and_live_hot_switch() {
         let mut dec = Decoder::new(48000, Channels::Mono).expect("decoder");
         let mut pkt = [0u8; 1500];
         let mut decoded = [0.0f32; 2880]; // 60ms max
 
-        // 1. Test every tier independently with a fresh decoder and continuous-phase sine wave.
-        for tier in AudioTier::ALL {
+        // 1. Test every tier independently with a continuous-phase 1kHz sine wave and assert SINAD.
+        let cases = [
+            (AudioTier::Low, 32.0),
+            (AudioTier::Voice, 38.0),
+            (AudioTier::High, 40.0),
+            (AudioTier::Music, 42.0),
+        ];
+        for (tier, min_sinad_db) in cases {
             let mut enc = build_tier_encoder(tier).expect("encoder");
             let mut tier_dec = Decoder::new(48000, Channels::Mono).expect("decoder");
             let frame_samples = tier.frame_10ms_count() * FRAME_SAMPLES;
             let mut pcm = vec![0i16; frame_samples];
-            for frame_idx in 0..8 {
+            let mut steady = Vec::new();
+            for frame_idx in 0..30 {
                 for (i, s) in pcm.iter_mut().enumerate() {
-                    let t = (frame_idx * frame_samples + i) as f32 / 48000.0;
-                    *s = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 12_000.0) as i16;
+                    let t = (frame_idx * frame_samples + i) as f64 / 48000.0;
+                    *s = ((2.0 * std::f64::consts::PI * 1000.0 * t).sin() * 16_384.0).round() as i16;
                 }
                 let n = enc.encode(&pcm, &mut pkt).expect("encode");
                 assert!(n > 3, "tier {tier:?} frame {frame_idx} too small: {n}");
@@ -1190,13 +1268,23 @@ mod tests {
                         "tier {tier:?} frame {frame_idx} too quiet/attenuated: rms={rms} max_abs={max_abs}"
                     );
                 }
+                if frame_idx >= 5 {
+                    steady.extend_from_slice(&decoded[..samples]);
+                }
             }
-            // Verify Opus PLC conceal_float produces bounded finite samples.
+            let sinad = sinad_1khz(&steady);
+            assert!(
+                sinad > min_sinad_db,
+                "tier {tier:?} SINAD too low: {sinad:.2} dB (expected > {min_sinad_db:.1} dB)"
+            );
+            // Verify libopus PLC decode_float(&[]) produces bounded finite samples.
             let plc_samples = tier_dec
-                .conceal_float(&mut decoded[..960])
-                .expect("conceal_float");
+                .decode_float(&[], &mut decoded[..960], false)
+                .expect("plc decode_float");
             assert_eq!(plc_samples, 960);
-            assert!(decoded[..plc_samples].iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            assert!(decoded[..plc_samples]
+                .iter()
+                .all(|s| s.is_finite() && s.abs() <= 1.0));
         }
 
         // 2. Test live hot-switching Low(40ms) -> Voice(20ms) -> High(20ms) -> Music(20ms) -> Low(40ms)
@@ -1227,6 +1315,35 @@ mod tests {
                 .expect("hot-switch decode");
             assert_eq!(samples, frame_samples);
             assert!(decoded[..samples].iter().all(|s| s.is_finite()));
+        }
+    }
+
+    #[test]
+    fn rtp_reorder_handles_u16_wraparound() {
+        for input in [vec![65534u16, 65535, 0, 1], vec![65535u16, 65534, 1, 0]] {
+            let mut reorder: HashMap<u16, Vec<u8>> = HashMap::new();
+            let mut next_seq: Option<u16> = None;
+            let mut emitted: Vec<u16> = Vec::new();
+            for seq in input {
+                if let Some(expected) = next_seq {
+                    if seq_less(seq, expected) {
+                        continue;
+                    }
+                }
+                reorder.entry(seq).or_insert_with(|| seq.to_be_bytes().to_vec());
+                for action in drain_reorder_buffer(&mut reorder, &mut next_seq, 2) {
+                    if let ReorderAction::Packet(p) = action {
+                        emitted.push(u16::from_be_bytes([p[0], p[1]]));
+                    }
+                }
+            }
+            // Flush final buffered packet for assertion completeness.
+            for action in drain_reorder_buffer(&mut reorder, &mut next_seq, 1) {
+                if let ReorderAction::Packet(p) = action {
+                    emitted.push(u16::from_be_bytes([p[0], p[1]]));
+                }
+            }
+            assert_eq!(emitted, vec![65534, 65535, 0, 1]);
         }
     }
 

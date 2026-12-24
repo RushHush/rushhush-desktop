@@ -14056,7 +14056,7 @@ impl RushHushApp {
                                 "MIT / Apache-2.0",
                                 "纯 Rust DeepFilterNet3 神经降噪",
                             ),
-                            ("mousiki 0.2", "BSD-3 / MIT", "纯 Rust Opus 编解码（LowDelay/Audio）"),
+                            ("libopus (opus2 0.4)", "BSD-3-Clause", "官方 Xiph libopus 静态编解码（LowDelay/Audio）"),
                             ("webrtc 0.17", "MIT / Apache-2.0", "纯 Rust WebRTC SFU 协议栈"),
                             ("EasyTier Core", "LGPL-3.0 (Plugin)", "rushhush-plugin-easytier 独立进程 P2P Mesh / 游戏局域网"),
                         ];

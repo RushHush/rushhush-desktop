@@ -30,7 +30,7 @@ http = "1"
 iced = { version = "0.14", features = ["tokio", "advanced-shaping", "image", "canvas", "svg"] }
 libc = "0.2"
 memmap2 = "0.9"
-mousiki = "0.2"
+opus2 = { version = "0.4", features = ["bundled"] }
 ndarray = "0.17"
 nnnoiseless = "0.5"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "multipart"] }

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mousiki::{Channels, Decoder};
+use opus2::{Channels, Decoder};
 use tokio::sync::mpsc;
 
 use crate::audio_dsp::FRAME_SAMPLES;
@@ -236,9 +236,11 @@ impl P2PBridgeHandle {
                                         if lost_delta > 0 && lost_delta <= 3 {
                                             let plc_len = entry.3.clamp(FRAME_SAMPLES, pcm_out.len());
                                             for _ in 0..lost_delta {
-                                                if let Ok(samples) =
-                                                    entry.1.conceal_float(&mut pcm_out[..plc_len])
-                                                {
+                                                if let Ok(samples) = entry.1.decode_float(
+                                                    &[],
+                                                    &mut pcm_out[..plc_len],
+                                                    false,
+                                                ) {
                                                     if samples > 0 {
                                                         for s in pcm_out[..samples].iter_mut() {
                                                             if !s.is_finite() {
