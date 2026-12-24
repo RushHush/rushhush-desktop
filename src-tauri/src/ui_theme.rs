@@ -2,8 +2,8 @@
 
 use iced::border::Radius;
 use iced::gradient::Linear;
-use iced::widget::{button, container, slider, text_input};
-use iced::{Background, Border, Color, Font, Gradient, Radians, Theme};
+use iced::widget::{button, container, scrollable, slider, text_input};
+use iced::{Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector};
 use std::f32::consts::FRAC_PI_2;
 
 pub const BG_RAIL: Color = Color::from_rgb(0.102, 0.110, 0.122); // #1A1C1F
@@ -537,6 +537,135 @@ pub fn slider_disabled(_theme: &Theme, _status: slider::Status) -> slider::Style
             background: Background::Color(TEXT_DISABLED),
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+pub fn thin_scrollbar() -> scrollable::Scrollbar {
+    scrollable::Scrollbar::new()
+        .width(6)
+        .margin(2)
+        .scroller_width(6)
+        .spacing(8)
+}
+
+pub fn thin_h_scrollbar() -> scrollable::Scrollbar {
+    scrollable::Scrollbar::new()
+        .width(4)
+        .margin(1)
+        .scroller_width(4)
+        .spacing(4)
+}
+
+pub fn dark_scrollable(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let make_rail = |disabled: bool, bar_hovered: bool, bar_dragged: bool, area_hovered: bool| {
+        if disabled {
+            return scrollable::Rail {
+                background: None,
+                border: Border::default(),
+                scroller: scrollable::Scroller {
+                    background: Background::Color(Color::TRANSPARENT),
+                    border: Border::default(),
+                },
+            };
+        }
+        let rail_bg = if bar_dragged {
+            Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.24)))
+        } else if bar_hovered {
+            Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.16)))
+        } else {
+            None
+        };
+        let thumb_color = if bar_dragged {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.48)
+        } else if bar_hovered {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.34)
+        } else if area_hovered {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+        };
+        let pill = Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 999.0.into(),
+        };
+        scrollable::Rail {
+            background: rail_bg,
+            border: pill,
+            scroller: scrollable::Scroller {
+                background: Background::Color(thumb_color),
+                border: pill,
+            },
+        }
+    };
+
+    let (vertical_rail, horizontal_rail) = match status {
+        scrollable::Status::Active {
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+        } => (
+            make_rail(is_vertical_scrollbar_disabled, false, false, false),
+            make_rail(is_horizontal_scrollbar_disabled, false, false, false),
+        ),
+        scrollable::Status::Hovered {
+            is_horizontal_scrollbar_hovered,
+            is_vertical_scrollbar_hovered,
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+        } => (
+            make_rail(
+                is_vertical_scrollbar_disabled,
+                is_vertical_scrollbar_hovered,
+                false,
+                true,
+            ),
+            make_rail(
+                is_horizontal_scrollbar_disabled,
+                is_horizontal_scrollbar_hovered,
+                false,
+                true,
+            ),
+        ),
+        scrollable::Status::Dragged {
+            is_horizontal_scrollbar_dragged,
+            is_vertical_scrollbar_dragged,
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+        } => (
+            make_rail(
+                is_vertical_scrollbar_disabled,
+                false,
+                is_vertical_scrollbar_dragged,
+                true,
+            ),
+            make_rail(
+                is_horizontal_scrollbar_disabled,
+                false,
+                is_horizontal_scrollbar_dragged,
+                true,
+            ),
+        ),
+    };
+
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail,
+        horizontal_rail,
+        gap: None,
+        auto_scroll: scrollable::AutoScroll {
+            background: Background::Color(BG_POPOVER),
+            border: Border {
+                color: BORDER_STRONG,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+                offset: Vector::ZERO,
+                blur_radius: 4.0,
+            },
+            icon: TEXT_SECONDARY,
         },
     }
 }

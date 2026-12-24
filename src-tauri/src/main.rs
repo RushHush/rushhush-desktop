@@ -2198,9 +2198,9 @@ impl RushHushApp {
                         .on_press(Message::EtAddPeer),
                 ]
                 .spacing(8),
-                scrollable(peer_chips).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(4).scroller_width(4),
-                )),
+                scrollable(peer_chips)
+                    .direction(scrollable::Direction::Horizontal(th::thin_h_scrollbar()))
+                    .style(th::dark_scrollable),
             ]
             .spacing(6),
         );
@@ -8310,9 +8310,9 @@ impl RushHushApp {
                 left_card,
                 column![
                     text("已保存的服务器实例").size(11).color(th::TEXT_MUTED),
-                    scrollable(saved_row).direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::default(),
-                    )),
+                    scrollable(saved_row)
+                        .direction(scrollable::Direction::Horizontal(th::thin_h_scrollbar()))
+                        .style(th::dark_scrollable),
                 ]
                 .spacing(6),
                 container("").height(Length::Fill),
@@ -9139,7 +9139,10 @@ impl RushHushApp {
                     .width(Length::Fill)
                     .height(1)
                     .style(th::panel(th::LINE_DIVIDER)),
-                scrollable(container(ch_col).padding(10)).height(Length::Fill),
+                scrollable(container(ch_col).padding(10))
+                    .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
+                    .style(th::dark_scrollable)
+                    .height(Length::Fill),
                 container("")
                     .width(Length::Fill)
                     .height(1)
@@ -10982,7 +10985,14 @@ impl RushHushApp {
             content = content.push(text(err).size(12).color(th::STATUS_DANGER));
         }
 
-        let mut right_col = column![right_head, scrollable(content).height(Length::Fill)].spacing(16);
+        let mut right_col = column![
+            right_head,
+            scrollable(content)
+                .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
+                .style(th::dark_scrollable)
+                .height(Length::Fill)
+        ]
+        .spacing(16);
         if dirty {
             right_col = right_col.push(
                 container(
@@ -11498,9 +11508,9 @@ impl RushHushApp {
                         container(
                             column![
                                 text("实时语音成员").size(11).color(th::TEXT_MUTED),
-                                scrollable(tile_row).direction(scrollable::Direction::Horizontal(
-                                    scrollable::Scrollbar::default(),
-                                )),
+                                scrollable(tile_row)
+                                    .direction(scrollable::Direction::Horizontal(th::thin_h_scrollbar()))
+                                    .style(th::dark_scrollable),
                             ]
                             .spacing(10),
                         )
@@ -11565,7 +11575,10 @@ impl RushHushApp {
                 }
 
                 body = body.push(
-                    scrollable(container(msg_col).padding([14, 18])).height(Length::Fill),
+                    scrollable(container(msg_col).padding([14, 18]))
+                        .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
+                        .style(th::dark_scrollable)
+                        .height(Length::Fill),
                 );
 
                 let mut composer_col = column![].spacing(8);
@@ -11620,9 +11633,9 @@ impl RushHushApp {
                             );
                         }
                         composer_col = composer_col.push(
-                            scrollable(strip_row).direction(scrollable::Direction::Horizontal(
-                                scrollable::Scrollbar::default(),
-                            )),
+                            scrollable(strip_row)
+                                .direction(scrollable::Direction::Horizontal(th::thin_h_scrollbar()))
+                                .style(th::dark_scrollable),
                         );
                     }
                 }
@@ -12118,6 +12131,8 @@ impl RushHushApp {
                     scrollable(
                         container(column![topo_card, mesh_card, dsp_card].spacing(14)).padding(20),
                     )
+                    .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
+                    .style(th::dark_scrollable)
                     .height(Length::Fill),
                 );
             }
@@ -12176,6 +12191,8 @@ impl RushHushApp {
                 }
                 body = body.push(
                     scrollable(container(panels_col).padding(20).width(Length::Fill))
+                        .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
+                        .style(th::dark_scrollable)
                         .height(Length::Fill),
                 );
             }
@@ -12202,6 +12219,8 @@ impl RushHushApp {
                             container(column![sub_bar, self.view_easytier_config_tab()].spacing(14))
                                 .padding(20),
                         )
+                        .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
+                        .style(th::dark_scrollable)
                         .height(Length::Fill),
                     );
                 } else {
@@ -12506,6 +12525,8 @@ impl RushHushApp {
                             )
                             .padding(20),
                         )
+                        .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
+                        .style(th::dark_scrollable)
                         .height(Length::Fill),
                     );
                 }
@@ -13313,7 +13334,10 @@ impl RushHushApp {
                         .style(th::box_style(th::BG_SIDEBAR, th::LINE_DIVIDER, 0.0)),
                 );
                 body = body.push(
-                    scrollable(container(tab_content).padding(20)).height(Length::Fill),
+                    scrollable(container(tab_content).padding(20))
+                        .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
+                        .style(th::dark_scrollable)
+                        .height(Length::Fill),
                 );
             }
         }
@@ -13849,9 +13873,9 @@ impl RushHushApp {
         }
 
         bar_col = bar_col.push(
-            scrollable(chips).direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(4).scroller_width(4),
-            )),
+            scrollable(chips)
+                .direction(scrollable::Direction::Horizontal(th::thin_h_scrollbar()))
+                .style(th::dark_scrollable),
         );
 
         container(
@@ -13894,22 +13918,21 @@ impl RushHushApp {
             "首次打开自定义界面插件 — 信任与权限确认"
         };
 
-        let mut content = column![
-            row![
-                text(title_str).size(16).color(if is_reprompt {
-                    th::STATUS_RELAY
-                } else {
-                    th::TEXT_PRIMARY
-                }),
-                container("").width(Length::Fill),
-                button(text("×").size(15))
-                    .padding([2, 8])
-                    .style(th::btn_secondary(false))
-                    .on_press(Message::DenyPluginTrust),
-            ]
-            .align_y(Alignment::Center),
+        let header = row![
+            text(title_str).size(16).color(if is_reprompt {
+                th::STATUS_RELAY
+            } else {
+                th::TEXT_PRIMARY
+            }),
+            container("").width(Length::Fill),
+            button(text("×").size(15))
+                .padding([2, 8])
+                .style(th::btn_secondary(false))
+                .on_press(Message::DenyPluginTrust),
         ]
-        .spacing(10);
+        .align_y(Alignment::Center);
+
+        let mut content = column![].spacing(10);
 
         // Re-prompt diff banner (spec §9.1 & §9.4)
         if is_reprompt {
@@ -14279,7 +14302,16 @@ impl RushHushApp {
         .spacing(8);
 
         let outer = column![
-            scrollable(content).height(Length::Shrink),
+            header,
+            container("")
+                .width(Length::Fill)
+                .height(1)
+                .style(th::panel(th::LINE_DIVIDER)),
+            scrollable(content)
+                .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
+                .style(th::dark_scrollable)
+                .width(Length::Fill)
+                .height(Length::Fill),
             container("")
                 .width(Length::Fill)
                 .height(1)
@@ -14309,6 +14341,7 @@ impl RushHushApp {
             container(card)
                 .width(Length::Fill)
                 .height(Length::Fill)
+                .padding(24)
                 .center_x(Length::Fill)
                 .center_y(Length::Fill)
                 .style(th::panel(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.74))),
@@ -15927,7 +15960,10 @@ impl RushHushApp {
         };
 
         container(
-            scrollable(container(body_el).padding(14)).height(Length::Fill),
+            scrollable(container(body_el).padding(14))
+                .direction(scrollable::Direction::Vertical(th::thin_scrollbar()))
+                .style(th::dark_scrollable)
+                .height(Length::Fill),
         )
         .width(276)
         .height(Length::Fill)
